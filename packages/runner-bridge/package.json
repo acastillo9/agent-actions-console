@@ -1,0 +1,32 @@
+{
+  "name": "@agent-actions-console/runner-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "agent-actions-console-bridge": "./dist/cli.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/cli.ts --cwd ../../tests/fixtures/target-repo --port 4310 --extension ../../tests/fixtures/extensions/rpc-dialogs.ts"
+  },
+  "dependencies": {
+    "@agent-actions-console/protocol": "workspace:*",
+    "@fastify/static": "11.0.0",
+    "@fastify/websocket": "11.3.8",
+    "fastify": "5.12.10",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2",
+    "tsx": "4.23.16"
+  }
+}

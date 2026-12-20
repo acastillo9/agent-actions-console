@@ -1,0 +1,40 @@
+{
+  "name": "agent-actions-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.5.3",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build:packages": "tsc -b packages/protocol packages/runner-bridge",
+    "build": "pnpm build:packages && pnpm --filter @agent-actions-console/web build",
+    "dev": "pnpm build:packages && pnpm --parallel --stream --filter @agent-actions-console/runner-bridge --filter @agent-actions-console/web dev",
+    "start:bridge": "node packages/runner-bridge/dist/cli.js",
+    "lint": "eslint .",
+    "typecheck": "tsc -b packages/protocol packages/runner-bridge && tsc -p apps/web/tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:e2e": "pnpm --filter @agent-actions-console/web test:e2e",
+    "live:smoke": "pnpm build && tsx scripts/live-smoke.ts"
+  },
+  "devDependencies": {
+    "@agent-actions-console/protocol": "workspace:*",
+    "@agent-actions-console/runner-bridge": "workspace:*",
+    "@eslint/js": "9.39.5",
+    "@playwright/test": "1.66.1",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "24.19.5",
+    "@types/ws": "8.18.2",
+    "eslint": "9.39.5",
+    "globals": "17.15.0",
+    "jsdom": "31.3.0",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
+    "vitest": "5.1.2",
+    "ws": "8.23.4"
+  }
+}

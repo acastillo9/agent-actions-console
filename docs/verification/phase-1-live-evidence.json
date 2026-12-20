@@ -1,0 +1,63 @@
+{
+  "run": "live-smoke",
+  "startedAt": "2026-12-20T18:45:44.340Z",
+  "finishedAt": "2026-12-20T18:47:08.088Z",
+  "platform": "macOS arm64 (local)",
+  "node": "v22.23.1",
+  "pnpm": "11.5.3",
+  "piVersion": "1.10.0",
+  "provider": "locally configured Pi provider (credentials not recorded)",
+  "superpowersVersion": "7.1.0",
+  "superpowersCommit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+  "loopbackVerified": true,
+  "steps": [
+    {
+      "name": "open browser and start real Pi",
+      "status": "passed",
+      "durationMs": 411,
+      "assertions": { "browserConnected": true, "piReady": true, "loopbackUrl": true }
+    },
+    {
+      "name": "real Superpowers brainstorming asks requirements questions",
+      "status": "passed",
+      "durationMs": 24291,
+      "assertions": { "askedQuestion": true, "targetRepoFilesUnchanged": true }
+    },
+    {
+      "name": "answer through browser and verify Pi receives it",
+      "status": "passed",
+      "durationMs": 13950,
+      "assertions": { "userMessageVisible": true, "responseReferencesAnswer": true, "targetRepoFilesUnchanged": true }
+    },
+    {
+      "name": "real confirm and select dialogs through the browser",
+      "status": "passed",
+      "durationMs": 207,
+      "assertions": { "confirmDialogAnsweredYes": true, "selectDialogAnsweredHi": true }
+    },
+    {
+      "name": "steer and queued follow-up preserve ordering on a real run",
+      "status": "passed",
+      "durationMs": 18148,
+      "assertions": { "steerBeforeFollowUp": true, "orderedAssistantText": "STEERED then FOLLOWED" }
+    },
+    {
+      "name": "refresh during streaming keeps history without duplicate prompts",
+      "status": "passed",
+      "durationMs": 123,
+      "assertions": { "historyRestored": true, "duplicatePrompts": 0, "stillStreamingAfterRefresh": true }
+    },
+    {
+      "name": "abort active run and confirm Pi bridge stays usable",
+      "status": "passed",
+      "durationMs": 24945,
+      "assertions": { "agentStopped": true, "bridgeConnected": true, "piAliveAfterAbort": true, "postAbortResponse": "OK", "targetRepoFilesUnchanged": true }
+    },
+    {
+      "name": "shutdown leaves no Pi child process",
+      "status": "passed",
+      "durationMs": 210,
+      "assertions": { "bridgeDisconnected": true, "serverClosed": true, "piExited": true }
+    }
+  ]
+}

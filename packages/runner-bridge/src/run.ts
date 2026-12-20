@@ -1,0 +1,1390 @@
+import { randomUUID } from "node:crypto";
+import {
+  COMMAND_TYPES,
+  CONNECTION_SCOPED_EVENTS,
+  EVENT_LIMITS,
+  LIMITS,
+  PROTOCOL_VERSION,
+  parseCommandBytes,
+  type BridgeEvent,
+  type BridgeEventFor,
+  type BrowserCommand,
+  type CommandType,
+  type DialogMethod,
+  type DialogResponse,
+  type ErrorCode,
+  type EventPayloads,
+  type EventType,
+  type ExtensionUiRequestPayload,
+  type QueueSnapshot,
+  type RunStatePayload,
+  type StreamingMode,
+} from "@agent-actions-console/protocol";
+import {
+  PiCommandError,
+  PiClientUnavailableError,
+  PiRequestTimeoutError,
+  PiProcessExitError,
+  type PiDiagnostic,
+} from "./pi/client.js";
+import type { PiAssistantMessageEvent, PiExtensionUiRequest, PiMessage, PiSessionEvent } from "./pi/types.js";
+import {
+  PiSession,
+  PiSessionStateError,
+  type PiSessionExit,
+} from "./pi/session.js";
+import type { BridgeConfig } from "./config.js";
+import { EventLog } from "./event-log.js";
+import { redactError, redactText, redactValue } from "./redact.js";
+import {
+  RunCommandError,
+  dialogResponseToPi,
+  executeCommand,
+  validateDialogResponse,
+  type CommandClientContext,
+  type CommandHost,
+} from "./commands.js";
+
+export interface RunOptions {
+  config: BridgeConfig;
+  runId?: string;
+  env?: NodeJS.ProcessEnv;
+  onShutdownRequested?: () => void;
+}
+
+interface DialogRecord {
+  requestId: string;
+  method: DialogMethod;
+  status: "pending" | "answered" | "cancelled" | "expired";
+  timer?: NodeJS.Timeout;
+}
+
+type StoredOutcome =
+  | { commandType: CommandType; ok: true; data?: unknown }
+  | {
+      commandType: CommandType;
+      ok: false;
+      error: { code: ErrorCode; message: string; details?: unknown };
+    };
+
+interface ActiveMessage {
+  id: string;
+  role: string;
+  timestamp?: number;
+}
+
+const DIALOG_METHODS: ReadonlySet<string> = new Set(["select", "confirm", "input", "editor"]);
+const SUPPORTED_UI_METHODS: ReadonlySet<string> = new Set([
+  "select",
+  "confirm",
+  "input",
+  "editor",
+  "notify",
+  "setStatus",
+  "setWidget",
+  "setTitle",
+  "set_editor_text",
+]);
+
+export class LocalRun implements CommandHost {
+  readonly runId: string;
+  private readonly config: BridgeConfig;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly redactEnv: NodeJS.ProcessEnv;
+  private readonly eventLog: EventLog;
+  private readonly session: PiSession;
+  private readonly onShutdownRequested?: () => void;
+
+  private state: RunStatePayload;
+  private readonly subscribers = new Set<(event: BridgeEvent) => void>();
+  private readonly dialogs = new Map<string, DialogRecord>();
+  private readonly commandOutcomes = new Map<string, StoredOutcome>();
+  private readonly inFlightCommands = new Map<string, Promise<void>>();
+  private readonly laneQueues: Record<"session" | "dialog" | "control", Promise<void>> = {
+    session: Promise.resolve(),
+    dialog: Promise.resolve(),
+    control: Promise.resolve(),
+  };
+  private activeMessage: ActiveMessage | null = null;
+  private messageCounter = 0;
+  private toolCounter = 0;
+  private settledCount = 0;
+  private shutdownCompleted = false;
+
+  constructor(options: RunOptions) {
+    this.config = options.config;
+    this.runId = options.runId ?? randomUUID();
+    this.env = options.env ?? {};
+    this.redactEnv = { ...process.env, ...this.env };
+    if (options.onShutdownRequested !== undefined) {
+      this.onShutdownRequested = options.onShutdownRequested;
+    }
+
+    this.eventLog = new EventLog({
+      maxEvents: this.config.replayBufferEvents,
+      maxBytes: this.config.replayBufferBytes,
+    });
+
+    this.state = {
+      status: "not_started",
+      agentActive: false,
+      sessionId: null,
+      sessionFile: null,
+      model: null,
+      cwd: this.config.cwd,
+      queue: { steering: [], followUp: [] },
+      pendingDialogIds: [],
+      lastError: null,
+    };
+
+    this.session = new PiSession({
+      config: this.config,
+      env: this.env,
+    });
+    this.session.onEvent((event) => this.onPiEvent(event));
+    this.session.onUiRequest((request) => this.onPiUiRequest(request));
+    this.session.onDiagnostic((diagnostic) => this.onPiDiagnostic(diagnostic));
+    this.session.onExit((exit) => this.onPiExit(exit));
+
+    // Initial state is part of replay so a fresh browser always learns run status.
+    this.appendEvent("run_state", this.copyState());
+  }
+
+  get latestSequence(): number {
+    return this.eventLog.latestSequence;
+  }
+
+  get oldestSequence(): number | null {
+    return this.eventLog.oldestSequence;
+  }
+
+  get activeClientCount(): number {
+    return this.subscribers.size;
+  }
+
+  get pid(): number | undefined {
+    return this.session.getPid();
+  }
+
+  subscribe(listener: (event: BridgeEvent) => void): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  createConnectionStateEvent(): BridgeEventFor<"connection_state"> {
+    return this.makeControlEvent("connection_state", {
+      connected: true,
+      activeClients: this.subscribers.size,
+      latestSequence: this.eventLog.latestSequence,
+      oldestSequence: this.eventLog.oldestSequence,
+    });
+  }
+
+  async handleClientMessage(
+    raw: string | Uint8Array,
+    client?: CommandClientContext,
+  ): Promise<void> {
+    const parsed = parseCommandBytes(raw);
+    if (!parsed.ok) {
+      this.appendCommandError(
+        parsed.error.commandId,
+        parsed.error.commandType,
+        parsed.error.code,
+        parsed.error.message,
+      );
+      return;
+    }
+    await this.enqueueCommand(parsed.command, client);
+  }
+
+  /**
+   * CLI / signal-driven shutdown. Not serialized behind browser commands by
+   * design: it is used when the host process itself is going away.
+   */
+  async shutdownDirect(): Promise<unknown> {
+    return this.shutdown();
+  }
+
+  // -------------------------------------------------------------------------
+  // CommandHost implementation
+  // -------------------------------------------------------------------------
+
+  async start(): Promise<unknown> {
+    const status = this.state.status;
+    if (status === "starting" || status === "ready" || status === "streaming") {
+      return {
+        alreadyStarted: true,
+        status,
+        sessionId: this.state.sessionId,
+        model: this.state.model,
+      };
+    }
+    if (status !== "not_started") {
+      throw new RunCommandError("RUN_NOT_STARTABLE", `Cannot start run in status ${status}`);
+    }
+
+    this.updateState({ status: "starting", lastError: null });
+    try {
+      const piState = await this.session.start();
+      const model = extractModel(piState.model);
+      this.updateState({
+        status: "ready",
+        agentActive: false,
+        sessionId: typeof piState.sessionId === "string" ? piState.sessionId : null,
+        sessionFile: typeof piState.sessionFile === "string" ? piState.sessionFile : null,
+        model,
+        queue: this.session.getQueue(),
+        lastError: null,
+      });
+      return {
+        alreadyStarted: false,
+        status: "ready",
+        sessionId: this.state.sessionId,
+        sessionFile: this.state.sessionFile,
+        model,
+      };
+    } catch (error) {
+      this.updateState({
+        status: "failed",
+        agentActive: false,
+        lastError: redactError(error, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      });
+      throw error;
+    }
+  }
+
+  async prompt(message: string, streamingMode?: StreamingMode): Promise<unknown> {
+    this.requireReadyOrStreaming();
+    const streaming =
+      this.state.status === "streaming" || this.state.agentActive || this.session.isStreaming();
+    if (streaming && streamingMode === undefined) {
+      throw new RunCommandError(
+        "STREAMING_MODE_REQUIRED",
+        "Agent is streaming; choose steer or follow_up explicitly",
+      );
+    }
+    const effectiveMode = streaming ? streamingMode : undefined;
+    const settledBefore = this.settledCount;
+    const response = await this.session.prompt(message, effectiveMode);
+    const disposition =
+      typeof response.data?.disposition === "string" ? response.data.disposition : "unknown";
+
+    if (
+      disposition === "started" &&
+      this.settledCount === settledBefore &&
+      this.state.status === "ready"
+    ) {
+      this.updateState({ status: "streaming", agentActive: true });
+    }
+
+    return { disposition, streamingMode: effectiveMode ?? null };
+  }
+
+  async steer(message: string): Promise<unknown> {
+    this.requireReadyOrStreaming();
+    const response = await this.session.steer(message);
+    return {
+      disposition:
+        typeof response.data?.disposition === "string" ? response.data.disposition : "unknown",
+    };
+  }
+
+  async followUp(message: string): Promise<unknown> {
+    this.requireReadyOrStreaming();
+    const response = await this.session.followUp(message);
+    return {
+      disposition:
+        typeof response.data?.disposition === "string" ? response.data.disposition : "unknown",
+    };
+  }
+
+  async abort(clearQueue: boolean): Promise<unknown> {
+    this.requireReadyOrStreaming();
+    let cleared: { steering: string[]; followUp: string[] } | null = null;
+    if (clearQueue) {
+      const data = await this.session.clearQueue();
+      this.applyQueue({ steering: [], followUp: [] });
+      cleared = {
+        steering: boundedStringArray(
+          data?.steering,
+          EVENT_LIMITS.maxQueueItemChars,
+          this.redactEnv,
+        ),
+        followUp: boundedStringArray(
+          data?.followUp,
+          EVENT_LIMITS.maxQueueItemChars,
+          this.redactEnv,
+        ),
+      };
+    }
+    await this.session.abort();
+    return { cleared };
+  }
+
+  async dialogResponse(requestId: string, response: DialogResponse): Promise<unknown> {
+    const dialog = this.dialogs.get(requestId);
+    if (!dialog) {
+      throw new RunCommandError("DIALOG_NOT_FOUND", `Unknown dialog request: ${requestId}`, {
+        requestId,
+      });
+    }
+    if (dialog.status !== "pending") {
+      throw new RunCommandError(
+        "DIALOG_ALREADY_RESOLVED",
+        `Dialog ${requestId} is already ${dialog.status}`,
+        { requestId, status: dialog.status },
+      );
+    }
+    const invalid = validateDialogResponse(dialog.method, response);
+    if (invalid !== null) {
+      throw new RunCommandError("INVALID_DIALOG_RESPONSE", invalid, {
+        requestId,
+        method: dialog.method,
+      });
+    }
+
+    await this.session.sendDialogResponse(dialogResponseToPi(requestId, response));
+    const resolution = "cancelled" in response ? "cancelled" : "answered";
+    dialog.status = resolution;
+    if (dialog.timer) {
+      clearTimeout(dialog.timer);
+      delete dialog.timer;
+    }
+    this.appendEvent("dialog_resolved", { requestId, resolution });
+    this.syncPendingDialogs();
+    return { requestId, resolution };
+  }
+
+  async resume(
+    afterSequence: number,
+    runId: string | undefined,
+    client: CommandClientContext | undefined,
+  ): Promise<unknown> {
+    const latest = this.eventLog.latestSequence;
+    const oldest = this.eventLog.oldestSequence;
+    let effectiveAfter = afterSequence;
+    let gapSent = false;
+
+    if (runId !== undefined && runId !== this.runId && afterSequence > 0) {
+      client?.sendDirect(
+        this.makeControlEvent("replay_gap", {
+          reason: "run_changed",
+          requestedAfterSequence: afterSequence,
+          oldestSequence: oldest,
+          latestSequence: latest,
+          previousRunId: runId,
+        }),
+      );
+      effectiveAfter = 0;
+      gapSent = true;
+    } else if (afterSequence > latest) {
+      client?.sendDirect(
+        this.makeControlEvent("replay_gap", {
+          reason: "cursor_ahead",
+          requestedAfterSequence: afterSequence,
+          oldestSequence: oldest,
+          latestSequence: latest,
+        }),
+      );
+      effectiveAfter = 0;
+      gapSent = true;
+    }
+
+    const replay = this.eventLog.eventsAfter(effectiveAfter);
+    if (replay.gap && !gapSent) {
+      client?.sendDirect(
+        this.makeControlEvent("replay_gap", {
+          reason: "cursor_before_oldest",
+          requestedAfterSequence: afterSequence,
+          oldestSequence: replay.oldestSequence,
+          latestSequence: replay.latestSequence,
+        }),
+      );
+    }
+
+    if (client) {
+      for (const event of replay.events) {
+        client.sendDirect(event);
+      }
+    }
+
+    return {
+      replayed: replay.events.length,
+      oldestSequence: replay.oldestSequence,
+      latestSequence: replay.latestSequence,
+      gap: replay.gap,
+    };
+  }
+
+  async ping(nonce: string | undefined): Promise<unknown> {
+    return { nonce: nonce ?? null, latestSequence: this.eventLog.latestSequence };
+  }
+
+  async shutdown(): Promise<unknown> {
+    if (this.shutdownCompleted || this.state.status === "stopped") {
+      this.shutdownCompleted = true;
+      return { alreadyStopped: true, status: "stopped" };
+    }
+
+    if (this.state.status === "not_started") {
+      this.updateState({ status: "stopped", agentActive: false });
+      this.shutdownCompleted = true;
+      return { alreadyStopped: false, status: "stopped" };
+    }
+
+    this.updateState({ status: "stopping", agentActive: false });
+    let exit: unknown = null;
+    try {
+      exit = await this.session.shutdown();
+    } catch (error) {
+      this.appendDiagnostic(
+        "process",
+        "warn",
+        `Shutdown completed with error: ${redactError(error, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv)}`,
+      );
+    }
+    this.updateState({ status: "stopped", agentActive: false, pendingDialogIds: [] });
+    this.shutdownCompleted = true;
+    return { alreadyStopped: false, status: "stopped", exit };
+  }
+
+  // -------------------------------------------------------------------------
+  // Command queue, validation errors and acknowledgements
+  // -------------------------------------------------------------------------
+
+  private enqueueCommand(
+    command: BrowserCommand,
+    client: CommandClientContext | undefined,
+  ): Promise<void> {
+    // Session mutations are serialized. Dialog responses use their own lane so
+    // an extension command whose Pi response waits on a dialog cannot deadlock
+    // the response that resolves it. Read-only control commands must not queue
+    // behind a long-running session command.
+    const lane: "session" | "dialog" | "control" =
+      command.type === "dialog_response"
+        ? "dialog"
+        : command.type === "resume" || command.type === "ping"
+          ? "control"
+          : "session";
+
+    const previous = this.inFlightCommands.get(command.commandId);
+    const lanePromise = this.laneQueues[lane];
+    const task = lanePromise.then(async () => {
+      if (previous) await previous.catch(() => undefined);
+      await this.processCommand(command, client);
+    });
+    const settle = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.laneQueues[lane] = settle;
+    this.inFlightCommands.set(command.commandId, settle);
+    void settle.finally(() => {
+      if (this.inFlightCommands.get(command.commandId) === settle) {
+        this.inFlightCommands.delete(command.commandId);
+      }
+    });
+    return task;
+  }
+
+  private async processCommand(
+    command: BrowserCommand,
+    client: CommandClientContext | undefined,
+  ): Promise<void> {
+    const previous = this.commandOutcomes.get(command.commandId);
+    if (previous) {
+      if (previous.commandType !== command.type) {
+        this.appendCommandError(
+          command.commandId,
+          command.type,
+          "DUPLICATE_COMMAND_ID",
+          "commandId was already used for a different command",
+        );
+        return;
+      }
+      if (previous.ok) {
+        this.appendEvent("command_ack", {
+          commandId: command.commandId,
+          commandType: command.type,
+          duplicate: true,
+          ...(previous.data !== undefined ? { data: previous.data } : {}),
+        });
+      } else {
+        this.appendEvent("command_error", {
+          commandId: command.commandId,
+          commandType: command.type,
+          code: previous.error.code,
+          message: previous.error.message,
+          ...(previous.error.details !== undefined
+            ? { details: previous.error.details }
+            : {}),
+        });
+      }
+      return;
+    }
+
+    try {
+      const data = await executeCommand(this, command, client);
+      this.rememberOutcome(command.commandId, {
+        commandType: command.type,
+        ok: true,
+        ...(data !== undefined ? { data } : {}),
+      });
+      this.appendEvent("command_ack", {
+        commandId: command.commandId,
+        commandType: command.type,
+        ...(data !== undefined ? { data } : {}),
+      });
+      if (command.type === "shutdown") {
+        this.onShutdownRequested?.();
+      }
+    } catch (error) {
+      const mapped = this.mapCommandError(error);
+      this.rememberOutcome(command.commandId, {
+        commandType: command.type,
+        ok: false,
+        error: mapped,
+      });
+      this.appendEvent("command_error", {
+        commandId: command.commandId,
+        commandType: command.type,
+        code: mapped.code,
+        message: mapped.message,
+        ...(mapped.details !== undefined ? { details: mapped.details } : {}),
+      });
+    }
+  }
+
+  private rememberOutcome(commandId: string, outcome: StoredOutcome): void {
+    this.commandOutcomes.delete(commandId);
+    this.commandOutcomes.set(commandId, outcome);
+    while (this.commandOutcomes.size > LIMITS.maxCommandDedupeEntries) {
+      const oldest = this.commandOutcomes.keys().next();
+      if (oldest.done) break;
+      this.commandOutcomes.delete(oldest.value);
+    }
+  }
+
+  private mapCommandError(error: unknown): {
+    code: ErrorCode;
+    message: string;
+    details?: unknown;
+  } {
+    if (error instanceof RunCommandError) {
+      return {
+        code: error.code,
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    if (error instanceof PiCommandError) {
+      return {
+        code: "PI_COMMAND_FAILED",
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      };
+    }
+    if (error instanceof PiRequestTimeoutError) {
+      return {
+        code: "PI_TIMEOUT",
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      };
+    }
+    if (error instanceof PiProcessExitError) {
+      return {
+        code: "PI_UNAVAILABLE",
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      };
+    }
+    if (error instanceof PiClientUnavailableError || error instanceof PiSessionStateError) {
+      return {
+        code: "PI_UNAVAILABLE",
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      };
+    }
+    return {
+      code: "INTERNAL_ERROR",
+      message: redactError(error, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+    };
+  }
+
+  private appendCommandError(
+    commandId: string | undefined,
+    commandType: string | undefined,
+    code: ErrorCode,
+    message: string,
+    details?: unknown,
+  ): void {
+    this.appendEvent("command_error", {
+      ...(commandId !== undefined ? { commandId } : {}),
+      ...(commandType !== undefined ? { commandType } : {}),
+      code,
+      message: redactError(message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+      ...(details !== undefined ? { details } : {}),
+    });
+  }
+
+  private requireReadyOrStreaming(): void {
+    const status = this.state.status;
+    if (status === "not_started") {
+      throw new RunCommandError("RUN_NOT_STARTED", "Run has not been started");
+    }
+    if (status === "failed") {
+      throw new RunCommandError(
+        "PI_UNAVAILABLE",
+        this.state.lastError ?? "Pi process is not available",
+      );
+    }
+    if (status === "stopping" || status === "stopped") {
+      throw new RunCommandError("RUN_STOPPING", `Run is ${status}`);
+    }
+    if (status !== "ready" && status !== "streaming") {
+      throw new RunCommandError("PI_UNAVAILABLE", `Run is ${status}`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Event log, subscriptions and state snapshots
+  // -------------------------------------------------------------------------
+
+  private appendEvent<T extends EventType>(
+    type: T,
+    payload: EventPayloads[T],
+  ): BridgeEventFor<T> {
+    const sequence = this.eventLog.latestSequence + 1;
+    const event = {
+      protocolVersion: PROTOCOL_VERSION,
+      runId: this.runId,
+      sequence,
+      timestamp: new Date().toISOString(),
+      type,
+      payload,
+    } as BridgeEventFor<T>;
+    this.eventLog.append(event);
+    for (const subscriber of [...this.subscribers]) {
+      try {
+        subscriber(event);
+      } catch {
+        // A failed subscriber must not interrupt event persistence or Pi draining.
+      }
+    }
+    return event;
+  }
+
+  private makeControlEvent<T extends "connection_state" | "replay_gap">(
+    type: T,
+    payload: EventPayloads[T],
+  ): BridgeEventFor<T> {
+    if (!CONNECTION_SCOPED_EVENTS.has(type)) {
+      throw new Error(`${type} is not a connection-scoped event`);
+    }
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      runId: this.runId,
+      sequence: 0,
+      timestamp: new Date().toISOString(),
+      type,
+      payload,
+    } as BridgeEventFor<T>;
+  }
+
+  private copyState(): RunStatePayload {
+    return {
+      ...this.state,
+      queue: {
+        steering: [...this.state.queue.steering],
+        followUp: [...this.state.queue.followUp],
+      },
+      pendingDialogIds: [...this.state.pendingDialogIds],
+    };
+  }
+
+  private updateState(patch: Partial<RunStatePayload>): void {
+    const next: RunStatePayload = {
+      ...this.state,
+      ...patch,
+      queue:
+        patch.queue !== undefined
+          ? {
+              steering: [...patch.queue.steering],
+              followUp: [...patch.queue.followUp],
+            }
+          : this.state.queue,
+      pendingDialogIds:
+        patch.pendingDialogIds !== undefined
+          ? [...patch.pendingDialogIds]
+          : this.state.pendingDialogIds,
+    };
+    if (JSON.stringify(next) === JSON.stringify(this.state)) return;
+    this.state = next;
+    this.appendEvent("run_state", this.copyState());
+  }
+
+  private appendDiagnostic(
+    source: "stderr" | "protocol" | "process" | "extension",
+    level: "debug" | "info" | "warn" | "error",
+    message: string,
+  ): void {
+    const bounded = redactText(message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv).text;
+    this.appendEvent("diagnostic", { level, source, message: bounded });
+  }
+
+  private applyQueue(queue: QueueSnapshot): void {
+    const normalized: QueueSnapshot = {
+      steering: boundedStringArray(queue.steering, EVENT_LIMITS.maxQueueItemChars, this.redactEnv),
+      followUp: boundedStringArray(queue.followUp, EVENT_LIMITS.maxQueueItemChars, this.redactEnv),
+    };
+    this.appendEvent("queue_update", normalized);
+    this.updateState({ queue: normalized });
+  }
+
+  private pendingDialogIds(): string[] {
+    const ids: string[] = [];
+    for (const dialog of this.dialogs.values()) {
+      if (dialog.status === "pending") ids.push(dialog.requestId);
+    }
+    return ids;
+  }
+
+  private syncPendingDialogs(): void {
+    this.updateState({ pendingDialogIds: this.pendingDialogIds() });
+  }
+
+  // -------------------------------------------------------------------------
+  // Pi event translation
+  // -------------------------------------------------------------------------
+
+  private onPiDiagnostic(diagnostic: PiDiagnostic): void {
+    const source: "stderr" | "protocol" | "process" =
+      diagnostic.source === "stderr" || diagnostic.source === "process"
+        ? diagnostic.source
+        : "protocol";
+    this.appendDiagnostic(source, diagnostic.level, diagnostic.message);
+  }
+
+  private onPiExit(exit: PiSessionExit): void {
+    this.expirePendingDialogs();
+    this.activeMessage = null;
+
+    const payload: EventPayloads["process_exit"] = {
+      code: exit.info.code,
+      signal: exit.info.signal,
+      expected: exit.expected,
+      ...(exit.info.error !== undefined
+        ? {
+            error: redactError(
+              exit.info.error,
+              EVENT_LIMITS.maxDiagnosticChars,
+              this.redactEnv,
+            ),
+          }
+        : {}),
+    };
+    this.appendEvent("process_exit", payload);
+
+    if (exit.expected) {
+      if (this.state.status === "stopping" || this.state.status === "stopped") {
+        this.updateState({ status: "stopped", agentActive: false, pendingDialogIds: [] });
+      }
+      return;
+    }
+
+    const detail =
+      exit.info.error ??
+      `code ${exit.info.code ?? "null"}, signal ${exit.info.signal ?? "null"}`;
+    this.updateState({
+      status: "failed",
+      agentActive: false,
+      pendingDialogIds: [],
+      lastError: redactError(
+        `Pi process exited unexpectedly (${detail})`,
+        EVENT_LIMITS.maxDiagnosticChars,
+        this.redactEnv,
+      ),
+    });
+  }
+
+  private onPiEvent(event: PiSessionEvent): void {
+    switch (event.type) {
+      case "message_start":
+        this.handleMessageStart(event);
+        break;
+      case "message_update":
+        this.handleMessageUpdate(event);
+        break;
+      case "message_end":
+        this.handleMessageEnd(event);
+        break;
+      case "tool_execution_start":
+        this.handleToolStart(event);
+        break;
+      case "tool_execution_update":
+        this.handleToolUpdate(event);
+        break;
+      case "tool_execution_end":
+        this.handleToolEnd(event);
+        break;
+      case "queue_update":
+        this.handleQueueUpdate(event);
+        break;
+      case "agent_start":
+        this.appendEvent("agent_start", {});
+        this.updateState({ status: "streaming", agentActive: true });
+        break;
+      case "agent_end":
+        this.appendEvent("agent_end", { willRetry: event.willRetry === true });
+        break;
+      case "agent_settled": {
+        const aborted = event.aborted === true;
+        this.settledCount += 1;
+        this.activeMessage = null;
+        this.appendEvent("agent_settled", { aborted });
+        this.updateState({
+          status: this.state.status === "stopping" ? "stopping" : "ready",
+          agentActive: false,
+        });
+        if (this.state.queue.steering.length > 0 || this.state.queue.followUp.length > 0) {
+          this.applyQueue({ steering: [], followUp: [] });
+        }
+        break;
+      }
+      case "auto_retry_start":
+        this.appendEvent("retry", {
+          phase: "start",
+          ...(numberOrUndefined(event.attempt) !== undefined
+            ? { attempt: numberOrUndefined(event.attempt) }
+            : {}),
+          ...(numberOrUndefined(event.maxAttempts) !== undefined
+            ? { maxAttempts: numberOrUndefined(event.maxAttempts) }
+            : {}),
+          ...(numberOrUndefined(event.delayMs) !== undefined
+            ? { delayMs: numberOrUndefined(event.delayMs) }
+            : {}),
+          ...(typeof event.errorMessage === "string"
+            ? {
+                errorMessage: redactText(
+                  event.errorMessage,
+                  EVENT_LIMITS.maxDiagnosticChars,
+                  this.redactEnv,
+                ).text,
+              }
+            : {}),
+        });
+        break;
+      case "auto_retry_end":
+        this.appendEvent("retry", {
+          phase: "end",
+          ...(numberOrUndefined(event.attempt) !== undefined
+            ? { attempt: numberOrUndefined(event.attempt) }
+            : {}),
+          ...(typeof event.success === "boolean" ? { success: event.success } : {}),
+          ...(typeof event.finalError === "string"
+            ? {
+                finalError: redactText(
+                  event.finalError,
+                  EVENT_LIMITS.maxDiagnosticChars,
+                  this.redactEnv,
+                ).text,
+              }
+            : {}),
+        });
+        break;
+      case "compaction_start":
+        this.appendEvent("compaction", {
+          phase: "start",
+          ...(typeof event.reason === "string" ? { reason: event.reason.slice(0, 64) } : {}),
+        });
+        break;
+      case "compaction_end":
+        this.appendEvent("compaction", {
+          phase: "end",
+          ...(typeof event.reason === "string" ? { reason: event.reason.slice(0, 64) } : {}),
+          ...(typeof event.aborted === "boolean" ? { aborted: event.aborted } : {}),
+          ...(typeof event.willRetry === "boolean" ? { willRetry: event.willRetry } : {}),
+          ...(typeof event.errorMessage === "string"
+            ? {
+                errorMessage: redactText(
+                  event.errorMessage,
+                  EVENT_LIMITS.maxDiagnosticChars,
+                  this.redactEnv,
+                ).text,
+              }
+            : {}),
+        });
+        break;
+      case "extension_error": {
+        const pathText = typeof event.extensionPath === "string" ? event.extensionPath : "extension";
+        const eventName = typeof event.event === "string" ? event.event : "unknown";
+        const errorText = typeof event.error === "string" ? event.error : String(event.error);
+        this.appendDiagnostic(
+          "extension",
+          "error",
+          `${pathText} (${eventName}): ${errorText}`,
+        );
+        break;
+      }
+      case "turn_start":
+      case "turn_end":
+      case "entry_appended":
+      case "session_info_changed":
+      case "thinking_level_changed":
+      case "bash_execution_update":
+      case "summarization_retry_scheduled":
+      case "summarization_retry_attempt_start":
+      case "summarization_retry_finished":
+        break;
+      default:
+        if (typeof event.type === "string") {
+          this.appendDiagnostic("protocol", "debug", `Ignoring Pi event type: ${event.type}`);
+        }
+        break;
+    }
+  }
+
+  private handleMessageStart(event: PiSessionEvent): void {
+    const message = event.message;
+    if (typeof message !== "object" || message === null) return;
+    const msg = message as PiMessage;
+    const role = typeof msg.role === "string" ? msg.role : "unknown";
+    const timestamp = typeof msg.timestamp === "number" ? msg.timestamp : undefined;
+    this.activeMessage = {
+      id: this.newMessageId(role),
+      role,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+    };
+  }
+
+  private handleMessageUpdate(event: PiSessionEvent): void {
+    const update = event.assistantMessageEvent;
+    if (typeof update !== "object" || update === null) return;
+    const ev = update as PiAssistantMessageEvent;
+
+    switch (ev.type) {
+      case "text_delta":
+      case "thinking_delta": {
+        const kind = ev.type === "text_delta" ? "text" : "thinking";
+        const delta = typeof ev.delta === "string" ? ev.delta : "";
+        if (delta.length === 0) return;
+        const messageId = this.ensureAssistantMessageId();
+        const maxChars =
+          kind === "text" ? EVENT_LIMITS.maxMessageTextChars : EVENT_LIMITS.maxThinkingChars;
+        const bounded = redactText(delta, maxChars, this.redactEnv).text;
+        this.appendEvent("assistant_delta", {
+          messageId,
+          contentIndex: normalizeContentIndex(ev.contentIndex),
+          delta: bounded,
+          kind,
+        });
+        break;
+      }
+      case "text_end":
+      case "thinking_end": {
+        const kind = ev.type === "text_end" ? "text" : "thinking";
+        const content = typeof ev.content === "string" ? ev.content : "";
+        const messageId = this.ensureAssistantMessageId();
+        const maxChars =
+          kind === "text" ? EVENT_LIMITS.maxMessageTextChars : EVENT_LIMITS.maxThinkingChars;
+        const bounded = redactText(content, maxChars, this.redactEnv).text;
+        this.appendEvent("message_block_completed", {
+          messageId,
+          contentIndex: normalizeContentIndex(ev.contentIndex),
+          kind,
+          content: bounded,
+        });
+        break;
+      }
+      case "error": {
+        const detail =
+          typeof ev.reason === "string"
+            ? ev.reason
+            : typeof ev.error === "string"
+              ? ev.error
+              : "provider stream error";
+        this.appendDiagnostic("protocol", "warn", `Pi stream error: ${detail}`);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private handleMessageEnd(event: PiSessionEvent): void {
+    const message = event.message;
+    if (typeof message !== "object" || message === null) return;
+    const msg = message as PiMessage;
+    const role = typeof msg.role === "string" ? msg.role : "unknown";
+
+    let messageId: string;
+    if (this.activeMessage && this.activeMessage.role === role) {
+      messageId = this.activeMessage.id;
+    } else {
+      messageId = this.newMessageId(role);
+    }
+    if (this.activeMessage && this.activeMessage.id === messageId) {
+      this.activeMessage = null;
+    }
+
+    if (role !== "user" && role !== "assistant") return;
+
+    const { text, thinking } = extractMessageText(msg.content);
+    const boundedText = redactText(text, EVENT_LIMITS.maxMessageTextChars, this.redactEnv);
+    const boundedThinking = redactText(
+      thinking,
+      EVENT_LIMITS.maxThinkingChars,
+      this.redactEnv,
+    );
+    const errorMessage =
+      typeof msg.errorMessage === "string"
+        ? redactText(msg.errorMessage, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv).text
+        : undefined;
+    const stopReason = typeof msg.stopReason === "string" ? msg.stopReason.slice(0, 128) : undefined;
+
+    const hasThinking = boundedThinking.text.length > 0;
+    if (
+      role === "assistant" &&
+      boundedText.text.length === 0 &&
+      !hasThinking &&
+      errorMessage === undefined &&
+      (stopReason === "toolUse" || stopReason === undefined)
+    ) {
+      return;
+    }
+
+    this.appendEvent("message_completed", {
+      messageId,
+      role,
+      text: boundedText.text,
+      ...(hasThinking ? { thinking: boundedThinking.text } : {}),
+      ...(stopReason !== undefined ? { stopReason } : {}),
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+      ...(boundedText.truncated || boundedThinking.truncated ? { truncated: true } : {}),
+    });
+  }
+
+  private handleToolStart(event: PiSessionEvent): void {
+    const toolCallId = this.toolCallId(event.toolCallId);
+    const toolName = this.toolName(event.toolName);
+    const args = redactValue(event.args ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
+    this.appendEvent("tool_start", { toolCallId, toolName, args });
+  }
+
+  private handleToolUpdate(event: PiSessionEvent): void {
+    const toolCallId = this.toolCallId(event.toolCallId);
+    const toolName = this.toolName(event.toolName);
+    const partialResult = redactValue(
+      event.partialResult ?? null,
+      EVENT_LIMITS.maxToolValueChars,
+      this.redactEnv,
+    );
+    this.appendEvent("tool_update", { toolCallId, toolName, partialResult });
+  }
+
+  private handleToolEnd(event: PiSessionEvent): void {
+    const toolCallId = this.toolCallId(event.toolCallId);
+    const toolName = this.toolName(event.toolName);
+    const result = redactValue(event.result ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
+    const durationMs = numberOrUndefined(event.durationMs);
+    this.appendEvent("tool_end", {
+      toolCallId,
+      toolName,
+      result,
+      isError: event.isError === true,
+      ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
+    });
+  }
+
+  private handleQueueUpdate(event: PiSessionEvent): void {
+    const steering = boundedStringArray(
+      event.steering,
+      EVENT_LIMITS.maxQueueItemChars,
+      this.redactEnv,
+    );
+    const followUp = boundedStringArray(
+      event.followUp,
+      EVENT_LIMITS.maxQueueItemChars,
+      this.redactEnv,
+    );
+    this.applyQueue({ steering, followUp });
+  }
+
+  private newMessageId(role: string): string {
+    this.messageCounter += 1;
+    return `${this.runId}:msg:${this.messageCounter}:${role}`;
+  }
+
+  private ensureAssistantMessageId(): string {
+    if (!this.activeMessage || this.activeMessage.role !== "assistant") {
+      this.activeMessage = {
+        id: this.newMessageId("assistant"),
+        role: "assistant",
+      };
+    }
+    return this.activeMessage.id;
+  }
+
+  private toolCallId(value: unknown): string {
+    if (typeof value === "string" && value.length > 0) {
+      return value.slice(0, EVENT_LIMITS.maxIdChars);
+    }
+    this.toolCounter += 1;
+    return `${this.runId}:tool:${this.toolCounter}`;
+  }
+
+  private toolName(value: unknown): string {
+    const raw = typeof value === "string" && value.length > 0 ? value : "unknown";
+    return redactText(raw, EVENT_LIMITS.maxToolNameChars, this.redactEnv).text;
+  }
+
+  // -------------------------------------------------------------------------
+  // Extension UI requests and dialogs
+  // -------------------------------------------------------------------------
+
+  private onPiUiRequest(request: PiExtensionUiRequest): void {
+    if (typeof request.id !== "string" || request.id.length === 0) {
+      this.appendDiagnostic("extension", "warn", "Ignoring extension UI request without id");
+      return;
+    }
+    if (typeof request.method !== "string" || !SUPPORTED_UI_METHODS.has(request.method)) {
+      this.appendDiagnostic(
+        "extension",
+        "warn",
+        `Ignoring unsupported extension UI method: ${String(request.method).slice(0, 64)}`,
+      );
+      return;
+    }
+
+    const requestId = request.id.slice(0, LIMITS.maxRequestIdLength);
+    const payload = this.buildUiPayload(requestId, request);
+
+    if (DIALOG_METHODS.has(request.method)) {
+      const existing = this.dialogs.get(requestId);
+      if (existing) {
+        this.appendDiagnostic(
+          "extension",
+          "warn",
+          `Duplicate extension UI request id: ${requestId}`,
+        );
+        if (existing.status !== "pending") {
+          void this.session
+            .sendDialogResponse({
+              type: "extension_ui_response",
+              id: requestId,
+              cancelled: true,
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      if (this.pendingDialogIds().length >= LIMITS.maxPendingDialogs) {
+        this.appendDiagnostic(
+          "extension",
+          "warn",
+          "Too many pending dialogs; cancelling new dialog request",
+        );
+        void this.session
+          .sendDialogResponse({
+            type: "extension_ui_response",
+            id: requestId,
+            cancelled: true,
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      const method = request.method as DialogMethod;
+      const record: DialogRecord = { requestId, method, status: "pending" };
+      if (
+        typeof payload.timeout === "number" &&
+        payload.timeout > 0 &&
+        payload.timeout <= 86_400_000
+      ) {
+        record.timer = setTimeout(() => this.expireDialog(requestId), payload.timeout);
+        record.timer.unref?.();
+      }
+      this.dialogs.set(requestId, record);
+      this.pruneResolvedDialogs();
+
+      this.appendEvent("extension_ui_request", payload);
+      this.syncPendingDialogs();
+      return;
+    }
+
+    this.appendEvent("extension_ui_request", payload);
+  }
+
+  private buildUiPayload(
+    requestId: string,
+    request: PiExtensionUiRequest,
+  ): ExtensionUiRequestPayload {
+    const method = request.method as ExtensionUiRequestPayload["method"];
+    const base: ExtensionUiRequestPayload = { requestId, method };
+    const withOptional = <K extends keyof ExtensionUiRequestPayload>(
+      key: K,
+      value: ExtensionUiRequestPayload[K] | undefined,
+    ): void => {
+      if (value !== undefined) base[key] = value;
+    };
+    const boundedString = (value: unknown, max: number = EVENT_LIMITS.maxDialogFieldChars) =>
+      typeof value === "string"
+        ? redactText(value, max, this.redactEnv).text
+        : undefined;
+
+    switch (method) {
+      case "select":
+        withOptional("title", boundedString(request.title));
+        withOptional("options", boundedOptionalArray(request.options, this.redactEnv));
+        withOptional("timeout", boundedTimeout(request.timeout));
+        break;
+      case "confirm":
+        withOptional("title", boundedString(request.title));
+        withOptional("message", boundedString(request.message));
+        withOptional("timeout", boundedTimeout(request.timeout));
+        break;
+      case "input":
+        withOptional("title", boundedString(request.title));
+        withOptional("placeholder", boundedString(request.placeholder));
+        withOptional("timeout", boundedTimeout(request.timeout));
+        break;
+      case "editor":
+        withOptional("title", boundedString(request.title));
+        withOptional("prefill", boundedString(request.prefill));
+        withOptional("timeout", boundedTimeout(request.timeout));
+        break;
+      case "notify": {
+        withOptional("message", boundedString(request.message) ?? "");
+        const notifyType =
+          request.notifyType === "warning" || request.notifyType === "error"
+            ? request.notifyType
+            : "info";
+        withOptional("notifyType", notifyType);
+        break;
+      }
+      case "setStatus":
+        withOptional("statusKey", boundedString(request.statusKey, 256) ?? "extension");
+        withOptional("statusText", boundedString(request.statusText));
+        break;
+      case "setWidget":
+        withOptional("widgetKey", boundedString(request.widgetKey, 256) ?? "extension");
+        withOptional("widgetLines", boundedOptionalArray(request.widgetLines, this.redactEnv));
+        withOptional(
+          "widgetPlacement",
+          request.widgetPlacement === "belowEditor" ? "belowEditor" : "aboveEditor",
+        );
+        break;
+      case "setTitle":
+        withOptional("title", boundedString(request.title));
+        break;
+      case "set_editor_text":
+        withOptional("text", boundedString(request.text));
+        break;
+      default:
+        break;
+    }
+    return base;
+  }
+
+  private expireDialog(requestId: string): void {
+    const dialog = this.dialogs.get(requestId);
+    if (!dialog || dialog.status !== "pending") return;
+    dialog.status = "expired";
+    if (dialog.timer) {
+      clearTimeout(dialog.timer);
+      delete dialog.timer;
+    }
+    this.appendEvent("dialog_resolved", { requestId, resolution: "expired" });
+    this.syncPendingDialogs();
+  }
+
+  private expirePendingDialogs(): void {
+    let changed = false;
+    for (const dialog of this.dialogs.values()) {
+      if (dialog.status !== "pending") continue;
+      dialog.status = "expired";
+      if (dialog.timer) {
+        clearTimeout(dialog.timer);
+        delete dialog.timer;
+      }
+      this.appendEvent("dialog_resolved", {
+        requestId: dialog.requestId,
+        resolution: "expired",
+      });
+      changed = true;
+    }
+    if (changed) this.syncPendingDialogs();
+  }
+
+  private pruneResolvedDialogs(): void {
+    if (this.dialogs.size <= 500) return;
+    for (const [requestId, dialog] of this.dialogs) {
+      if (this.dialogs.size <= 500) break;
+      if (dialog.status !== "pending") this.dialogs.delete(requestId);
+    }
+  }
+}
+
+function extractModel(model: unknown): string | null {
+  if (typeof model !== "object" || model === null) return null;
+  const record = model as Record<string, unknown>;
+  if (typeof record.id === "string" && record.id.length > 0) return record.id;
+  if (typeof record.name === "string" && record.name.length > 0) return record.name;
+  return null;
+}
+
+function normalizeContentIndex(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function extractMessageText(content: unknown): { text: string; thinking: string } {
+  if (typeof content === "string") return { text: content, thinking: "" };
+  if (!Array.isArray(content)) return { text: "", thinking: "" };
+  let text = "";
+  let thinking = "";
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const record = block as Record<string, unknown>;
+    if (record.type === "text" && typeof record.text === "string") {
+      text += record.text;
+    } else if (record.type === "thinking" && typeof record.thinking === "string") {
+      thinking += record.thinking;
+    }
+  }
+  return { text, thinking };
+}
+
+function boundedStringArray(
+  value: unknown,
+  maxChars: number,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .slice(0, EVENT_LIMITS.maxQueueItems)
+    .map((item) => redactText(item, maxChars, env).text);
+}
+
+function boundedOptionalArray(
+  value: unknown,
+  env: NodeJS.ProcessEnv,
+): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .slice(0, EVENT_LIMITS.maxDialogOptions)
+    .map((item) => redactText(item, EVENT_LIMITS.maxDialogFieldChars, env).text);
+}
+
+function boundedTimeout(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.min(Math.floor(value), 86_400_000);
+}
+
+export function isCommandType(value: string): value is CommandType {
+  return (COMMAND_TYPES as readonly string[]).includes(value);
+}

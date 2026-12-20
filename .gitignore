@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Builds
+dist/
+*.tsbuildinfo
+vite.config.ts.timestamp-*
+apps/web/playwright-report/
+apps/web/test-results/
+coverage/
+
+# Local runtime state, sessions, logs
+.local/
+.agent-actions-console/
+sessions/
+*.log
+*.pid
+
+# Local env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+auth.json
+
+# Agent output / OS noise
+.diagnostic-*
+.DS_Store
+Thumbs.db
