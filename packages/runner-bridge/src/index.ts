@@ -1,5 +1,7 @@
+export * from "./artifacts.js";
 export * from "./config.js";
 export * from "./event-log.js";
+export * from "./lifecycle.js";
 export * from "./redact.js";
 export * from "./commands.js";
 export * from "./run.js";
@@ -9,3 +11,7 @@ export * from "./pi/types.js";
 export * from "./pi/process.js";
 export * from "./pi/client.js";
 export * from "./pi/session.js";
+export * from "./remote/client.js";
+export * from "./remote/outbox.js";
+export * from "./remote/registration.js";
+export * from "./remote/runner.js";

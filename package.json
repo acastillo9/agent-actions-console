@@ -8,15 +8,18 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build:packages": "tsc -b packages/protocol packages/runner-bridge",
+    "build:packages": "tsc -b packages/protocol packages/runner-bridge apps/control-plane",
     "build": "pnpm build:packages && pnpm --filter @agent-actions-console/web build",
     "dev": "pnpm build:packages && pnpm --parallel --stream --filter @agent-actions-console/runner-bridge --filter @agent-actions-console/web dev",
     "start:bridge": "node packages/runner-bridge/dist/cli.js",
+    "start:control-plane": "node apps/control-plane/dist/cli.js",
     "lint": "eslint .",
-    "typecheck": "tsc -b packages/protocol packages/runner-bridge && tsc -p apps/web/tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "typecheck": "tsc -b packages/protocol packages/runner-bridge apps/control-plane && tsc -p apps/web/tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:e2e": "pnpm --filter @agent-actions-console/web test:e2e",
+    "test:control-plane": "pnpm --filter control-plane test",
+    "test:remote": "pnpm --filter runner-bridge test:remote",
     "live:smoke": "pnpm build && tsx scripts/live-smoke.ts"
   },
   "devDependencies": {

@@ -11,13 +11,15 @@
     "baseUrl": ".",
     "paths": {
       "@agent-actions-console/protocol": ["packages/protocol/src/index.ts"],
-      "@agent-actions-console/runner-bridge": ["packages/runner-bridge/src/index.ts"]
+      "@agent-actions-console/runner-bridge": ["packages/runner-bridge/src/index.ts"],
+      "@agent-actions-console/control-plane": ["apps/control-plane/src/index.ts"]
     }
   },
   "include": [
     "packages/*/test/**/*.ts",
     "tests/**/*.ts",
     "scripts/**/*.ts",
+    "apps/control-plane/test/**/*.ts",
     "apps/web/src/**/*.test.ts",
     "apps/web/src/**/*.test.tsx",
     "vitest.config.ts",

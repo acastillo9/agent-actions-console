@@ -1,4 +1,5 @@
 import type { CommandType, ProtocolVersion } from "./commands.js";
+import type { RunFinalizedPayload } from "./finalized.js";
 
 export type RunStatus =
   | "not_started"
@@ -135,6 +136,9 @@ export type ErrorCode =
   | "DIALOG_ALREADY_RESOLVED"
   | "INVALID_DIALOG_RESPONSE"
   | "INVALID_CURSOR"
+  | "RUNNER_DISCONNECTED"
+  | "RUN_NOT_FOUND"
+  | "RUN_ALREADY_FINISHED"
   | "INTERNAL_ERROR";
 
 export interface CommandErrorPayload {
@@ -216,6 +220,7 @@ export interface EventPayloads {
   diagnostic: DiagnosticPayload;
   process_exit: ProcessExitPayload;
   replay_gap: ReplayGapPayload;
+  run_finalized: RunFinalizedPayload;
 }
 
 export type EventType = keyof EventPayloads;

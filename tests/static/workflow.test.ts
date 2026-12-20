@@ -1,0 +1,104 @@
+import { chmodSync, existsSync, readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+
+const ROOT = resolve(process.cwd());
+const workflowPath = resolve(ROOT, ".github/workflows/superpowers-agent.yml");
+const installScriptPath = resolve(ROOT, "scripts/ci/install-agent-resources.sh");
+const workflow = readFileSync(workflowPath, "utf8");
+const installScript = readFileSync(installScriptPath, "utf8");
+
+describe("trusted GitHub Actions workflow and installer", () => {
+  it("uses only workflow_dispatch with read permissions and a sub-six-hour timeout", () => {
+    expect(workflow).toMatch(/^on:\s*\n\s+workflow_dispatch:/m);
+    expect(workflow).not.toMatch(/pull_request_target|^\s+pull_request:|^\s+push:/m);
+    expect(workflow).toMatch(/permissions:\s*\n\s+contents:\s+read/);
+    expect(workflow).not.toMatch(/\bwrite\b/);
+    const timeoutMatch = /timeout-minutes:\s*(\d+)/.exec(workflow);
+    expect(timeoutMatch).not.toBeNull();
+    const timeout = Number(timeoutMatch?.[1]);
+    expect(timeout).toBeGreaterThan(0);
+    expect(timeout).toBeLessThan(360);
+    expect(workflow).toMatch(/retention-days:\s*7/);
+  });
+
+  it("pins every action to an immutable commit and uses lockfile installs", () => {
+    const uses = [...workflow.matchAll(/uses:\s*(\S+)/g)].map((match) => match[1]);
+    expect(uses.length).toBeGreaterThanOrEqual(4);
+    for (const use of uses) {
+      expect(use).toMatch(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/);
+    }
+    expect(workflow).toContain("EXPECTED_REMOTE=\"https://github.com/${GITHUB_REPOSITORY}\"");
+    expect(workflow).toContain("repository: ${{ github.repository }}");
+    expect(workflow).toContain("node-version-file: .nvmrc");
+    expect(workflow).toContain("version: 11.5.3");
+    expect(workflow).toContain("pnpm install --frozen-lockfile");
+    expect(workflow).not.toContain("--no-session");
+    expect(workflow).not.toMatch(/curl\s+.*\|\s*(ba)?sh/);
+    expect(workflow).not.toMatch(/npm\s+install\s+-g/);
+  });
+
+  it("validates dispatch inputs and never interpolates them or secrets into shell scripts", () => {
+    expect(workflow).toMatch(/target_ref:/);
+    expect(workflow).toMatch(/objective:/);
+    expect(workflow).toMatch(/model:/);
+    expect(workflow).toMatch(/execution_mode:/);
+    expect(workflow).not.toMatch(/command:|bridge_args:|install_script:|shell:/);
+    expect(workflow).toMatch(/allowedModels/);
+    expect(workflow).toMatch(/allowedModes/);
+    // User input/secret expressions must never be interpolated into run scripts.
+    const lines = workflow.split("\n");
+    let runBlockIndent: number | null = null;
+    for (const line of lines) {
+      const indent = line.length - line.trimStart().length;
+      const trimmed = line.trim();
+      if (runBlockIndent !== null) {
+        if (trimmed.length === 0) continue;
+        if (indent <= runBlockIndent) {
+          runBlockIndent = null;
+        } else {
+          expect(trimmed).not.toMatch(/\$\{\{\s*(inputs|secrets)\./);
+          continue;
+        }
+      }
+      if (/^run:\s*[|>]/.test(trimmed)) {
+        runBlockIndent = indent;
+        continue;
+      }
+      if (trimmed.startsWith("run:")) {
+        expect(trimmed).not.toMatch(/\$\{\{\s*(inputs|secrets)\./);
+      }
+    }
+    expect(workflow).toMatch(/printf '%s' "\$\{PI_AUTH_JSON\}" >/);
+    expect(workflow).not.toMatch(/\becho\b[^\n]*\$\{?PI_AUTH_JSON/);
+    expect(workflow).not.toMatch(/set -x/);
+    expect(workflow).toMatch(/CONTROL_PLANE_RUNNER_TOKEN:\s*\$\{\{\s*secrets\.CONTROL_PLANE_RUNNER_TOKEN\s*\}\}/);
+  });
+
+  it("uses a pinned fail-fast installer and uploads only bounded artifacts", () => {
+    expect(existsSync(installScriptPath)).toBe(true);
+    expect(statSync(installScriptPath).mode & 0o111).not.toBe(0);
+    expect(installScript.startsWith("#!/usr/bin/env bash\nset -euo pipefail")).toBe(true);
+    expect(installScript).toContain('PI_VERSION="1.10.0"');
+    expect(installScript).toContain('SUPERPOWERS_VERSION="7.1.0"');
+    expect(installScript).toContain(
+      'SUPERPOWERS_COMMIT="522986dabe61efd8bee711a6ffe30df679cf6195"',
+    );
+    expect(installScript).toContain('git -C "${SUPERPOWERS_DIR}" fetch --quiet --depth 1 origin "${SUPERPOWERS_COMMIT}"');
+    expect(installScript).toContain('ACTUAL_COMMIT="$(git -C "${SUPERPOWERS_DIR}" rev-parse HEAD)"');
+    expect(installScript).toContain('if [ "${ACTUAL_COMMIT}" != "${SUPERPOWERS_COMMIT}" ]; then');
+    expect(installScript).not.toMatch(/npm\s+install\s+-g/);
+    expect(installScript).not.toMatch(/\bmain\b.*git|git.*\bmain\b/);
+    expect(installScript).not.toMatch(/latest/);
+
+    expect(workflow).toMatch(/bash scripts\/ci\/install-agent-resources\.sh/);
+    expect(workflow).toMatch(/path:\s*\$\{\{\s*runner\.temp\s*\}\}\/runner-artifacts/);
+    expect(workflow).not.toMatch(/path:\s*\$\{\{\s*github\.workspace\s*\}\}/);
+    expect(workflow).toMatch(/if-no-files-found:\s*ignore/);
+    // Phase 2 never pushes or opens PRs automatically.
+    expect(workflow).not.toMatch(/git\s+push|gh\s+pr\s+create|pulls/);
+  });
+});
+
+// Ensure fixture script stays executable on checkout platforms that preserve mode.
+void chmodSync;

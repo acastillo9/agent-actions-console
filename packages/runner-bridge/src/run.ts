@@ -17,6 +17,7 @@ import {
   type EventType,
   type ExtensionUiRequestPayload,
   type QueueSnapshot,
+  type RunFinalizedPayload,
   type RunStatePayload,
   type StreamingMode,
 } from "@agent-actions-console/protocol";
@@ -50,6 +51,28 @@ export interface RunOptions {
   runId?: string;
   env?: NodeJS.ProcessEnv;
   onShutdownRequested?: () => void;
+  /**
+   * Optional hook run before LocalRun closes Pi. Remote runners use it to
+   * wait for agent_settled and collect final state/messages.
+   */
+  beforeShutdown?: (run: LocalRun) => Promise<void>;
+}
+
+export interface FinalSnapshot {
+  state: RunStatePayload;
+  sessionId: string | null;
+  messageCount: number;
+  lastAssistant: {
+    text: string;
+    stopReason: string | null;
+    errorMessage: string | null;
+  } | null;
+  messages: Array<{
+    role: string;
+    text: string;
+    stopReason: string | null;
+    errorMessage: string | null;
+  }>;
 }
 
 interface DialogRecord {
@@ -94,6 +117,7 @@ export class LocalRun implements CommandHost {
   private readonly eventLog: EventLog;
   private readonly session: PiSession;
   private readonly onShutdownRequested?: () => void;
+  private readonly beforeShutdown?: (run: LocalRun) => Promise<void>;
 
   private state: RunStatePayload;
   private readonly subscribers = new Set<(event: BridgeEvent) => void>();
@@ -118,6 +142,9 @@ export class LocalRun implements CommandHost {
     this.redactEnv = { ...process.env, ...this.env };
     if (options.onShutdownRequested !== undefined) {
       this.onShutdownRequested = options.onShutdownRequested;
+    }
+    if (options.beforeShutdown !== undefined) {
+      this.beforeShutdown = options.beforeShutdown;
     }
 
     this.eventLog = new EventLog({
@@ -171,6 +198,103 @@ export class LocalRun implements CommandHost {
     return () => {
       this.subscribers.delete(listener);
     };
+  }
+
+  getStateSnapshot(): RunStatePayload {
+    return this.copyState();
+  }
+
+  eventsSnapshot(): BridgeEvent[] {
+    return this.eventLog.allEvents();
+  }
+
+  async waitForSettled(timeoutMs: number): Promise<boolean> {
+    if (
+      !this.state.agentActive &&
+      !this.session.isStreaming() &&
+      this.state.status !== "streaming"
+    ) {
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (value: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      timer.unref?.();
+      const unsubscribe = this.subscribe((event) => {
+        if (event.type === "agent_settled") finish(true);
+      });
+    });
+  }
+
+  /**
+   * Captures bounded, redacted final state/messages for completion summaries.
+   * Never throws when Pi is already gone.
+   */
+  async collectFinalSnapshot(): Promise<FinalSnapshot> {
+    let state = this.copyState();
+    let messages: Array<{
+      role: string;
+      text: string;
+      stopReason: string | null;
+      errorMessage: string | null;
+    }> = [];
+    try {
+      if (this.session.getLifecycle() === "ready") {
+        const piState = await this.session.getState();
+        if (typeof piState.sessionId === "string") state = { ...state, sessionId: piState.sessionId };
+        const response = await this.session.getMessages();
+        const rawMessages = Array.isArray(response.messages) ? response.messages : [];
+        messages = rawMessages
+          .filter((message) => typeof message === "object" && message !== null)
+          .slice(-250)
+          .map((message) => {
+            const record = message as Record<string, unknown>;
+            const role = typeof record.role === "string" ? record.role : "unknown";
+            const { text } = extractMessageText(record.content);
+            return {
+              role,
+              text: redactText(text, EVENT_LIMITS.maxMessageTextChars, this.redactEnv).text,
+              stopReason:
+                typeof record.stopReason === "string" ? record.stopReason.slice(0, 128) : null,
+              errorMessage:
+                typeof record.errorMessage === "string"
+                  ? redactText(
+                      record.errorMessage,
+                      EVENT_LIMITS.maxDiagnosticChars,
+                      this.redactEnv,
+                    ).text
+                  : null,
+            };
+          });
+      }
+    } catch {
+      // Pi may already be gone; return what we know.
+    }
+    const assistantMessages = messages.filter((message) => message.role === "assistant");
+    const lastAssistantRaw = assistantMessages.at(-1);
+    const lastAssistant = lastAssistantRaw ?? null;
+    return {
+      state,
+      sessionId: state.sessionId,
+      messageCount: messages.length,
+      lastAssistant,
+      messages,
+    };
+  }
+
+  /**
+   * Appends the terminal run_finalized event. Callers should invoke this only
+   * once, after final state has been collected.
+   */
+  emitRunFinalized(payload: RunFinalizedPayload): BridgeEventFor<"run_finalized"> {
+    return this.appendEvent("run_finalized", payload);
   }
 
   createConnectionStateEvent(): BridgeEventFor<"connection_state"> {
@@ -431,6 +555,18 @@ export class LocalRun implements CommandHost {
     if (this.shutdownCompleted || this.state.status === "stopped") {
       this.shutdownCompleted = true;
       return { alreadyStopped: true, status: "stopped" };
+    }
+
+    if (this.beforeShutdown) {
+      try {
+        await this.beforeShutdown(this);
+      } catch (error) {
+        this.appendDiagnostic(
+          "process",
+          "warn",
+          `Pre-shutdown hook failed: ${redactError(error, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv)}`,
+        );
+      }
     }
 
     if (this.state.status === "not_started") {

@@ -5,10 +5,14 @@ protocol. Phase 1 implements the **Pi runtime adapter** and a reusable console f
 is loaded as an optional pinned Pi package, so the same bridge and UI contracts can support other
 workflows (or, later, other agent runtime adapters) without changing the browser protocol.
 
-> **Phase 1 status:** local technical spike. Single Pi session per bridge, in-memory replay, no auth,
-> no GitHub Actions, and no persistence yet. See [docs/architecture.md](docs/architecture.md) for trust
-> boundaries and [docs/verification/phase-1.md](docs/verification/phase-1.md) for evidence and
-> limitations.
+> **Phase 2 status:** private proof-of-concept. Phase 1's loopback Pi RPC bridge and console are
+> preserved; Phase 2 adds a PostgreSQL-backed control plane, durable run history, an outbound WebSocket
+> runner relay for `workflow_dispatch` GitHub Actions, and a run-oriented dashboard. Temporary shared
+> tokens are non-production and must not be exposed publicly. See
+> [docs/architecture.md](docs/architecture.md) for trust boundaries,
+> [docs/operations.md](docs/operations.md) for deployment/operations, and
+> [docs/verification/phase-1.md](docs/verification/phase-1.md) /
+> [docs/verification/phase-2.md](docs/verification/phase-2.md) for evidence and limitations.
 
 ## Pinned versions (Phase 1 acceptance)
 
@@ -21,6 +25,7 @@ workflows (or, later, other agent runtime adapters) without changing the browser
 | TypeScript | 5.9.3 |
 | React / Vite | 19.3.1 / 8.4.4 |
 | Fastify / `ws` | 5.12.10 / 8.23.4 |
+| PostgreSQL / `pg` | 18.7 verified locally / 8.16.3 |
 | Zod / Vitest | 4.6.7 / 5.1.2 |
 | Playwright | 1.66.1 |
 
@@ -42,7 +47,8 @@ pnpm --filter @agent-actions-console/web exec playwright install chromium
 
 ## Verification gate
 
-Every command below runs without a paid model call:
+Every command below runs without a paid model call. PostgreSQL must be reachable (defaults to
+`postgres://127.0.0.1:5432/postgres`; override with `TEST_DATABASE_URL` for the control-plane tests):
 
 ```bash
 pnpm lint
@@ -51,6 +57,13 @@ pnpm test
 pnpm build
 pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
+```
+
+Phase 2 also documents these focused gates:
+
+```bash
+pnpm --filter control-plane test
+pnpm --filter runner-bridge test:remote
 ```
 
 What the suites cover:
@@ -62,12 +75,21 @@ What the suites cover:
   graceful shutdown with SIGTERM/SIGKILL escalation, no orphan processes).
 - `apps/web/src/**/*.test.ts(x)`: idempotent reducer, delta -> authoritative replacement, replay
   dedupe, every dialog shape, composer streaming choice, text-only render safety.
-- `tests/integration/`: real Fastify/WebSocket bridge with fake Pi covering multi-client streaming,
-  replay cursor contiguity, prompt/command idempotency, dialog validation/timeouts, disconnect
-  buffering, steering/follow-up/clear-queue/abort, bounded replay gaps, large output draining, and
-  structured errors.
-- `apps/web/e2e/`: Playwright prompt -> stream -> tool -> dialog -> response -> settled, explicit
-  steer choice, refresh during streaming without duplicate prompts, abort, and shutdown.
+- `apps/control-plane/test/`: strict config/auth, empty-database migrations, PostgreSQL run/event/
+  command repositories, concurrent sequence uniqueness, offline finalization, relay authentication,
+  event persistence/replay across restart, bounded pagination, duplicate/hijack rejection, command
+  routing/idempotent redelivery, heartbeat half-open detection, and slow-operator backpressure.
+- `packages/runner-bridge/test/remote/`: remote URL/token/identity validation, outbox retry/resync/
+  bounds, bounded redacted artifact manifests, lifecycle normal/provider-error/pi-exit/abort/timeout/
+  cancellation paths with untracked-file preservation, and reconnecting/half-open client behavior.
+- `tests/integration/`: real Fastify/WebSocket bridge with fake Pi plus real PostgreSQL control plane
+  + outbound remote runner covering streaming, dialogs, hydration/replay, reconnect, commands,
+  completion/result durability, cancellation signal handling, and secret redaction.
+- `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/Superpowers,
+  minimal permissions, lockfile installs, no secret/input shell interpolation, bounded artifact upload,
+  and no automatic push/PR behavior.
+- `apps/web/e2e/`: Phase 1 loopback console plus control-plane login/run list/run detail, dialog,
+  refresh/hydration/reconnect, abort, completion/result, and durable history after runner exit.
 
 ## Run locally
 
@@ -145,10 +167,35 @@ streaming with no duplicate prompt, abort keeping the bridge/Pi usable, and shut
 child. Evidence is written to `.local/live-evidence.json` (git-ignored); summarized results are in
 [docs/verification/phase-1.md](docs/verification/phase-1.md).
 
+## Phase 2 control plane and Actions runner
+
+Start a local private control plane (PostgreSQL required) after `pnpm build`:
+
+```bash
+DATABASE_URL=postgres://127.0.0.1:5432/aac \
+CONTROL_PLANE_OPERATOR_TOKEN='<random >=16 chars>' \
+CONTROL_PLANE_RUNNER_TOKEN='<different random >=16 chars>' \
+PUBLIC_URL=http://127.0.0.1:4320 \
+WEB_DIR=apps/web/dist \
+node apps/control-plane/dist/cli.js
+```
+
+A remote runner registers over outbound WSS with `node packages/runner-bridge/dist/cli.js --remote`
+and environment-provided identity/token configuration (see
+[docs/operations.md](docs/operations.md)). The trusted `.github/workflows/superpowers-agent.yml`
+workflow is `workflow_dispatch`-only, pins Node/pnpm/Pi/Superpowers, validates `target_ref`,
+`objective`, allowlisted `model`, and optional `execution_mode`, and uploads only bounded redacted
+artifacts with a 7-day retention. Required repository secrets/variables and the temporary shared-token
+security boundary are documented in [docs/operations.md](docs/operations.md). Phase 2 does not create
+branches/PRs automatically and does not use structured Superpowers phases (Phase 3).
+
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — component/trust-boundary diagram, protocol,
-  lifecycle, replay, adapter boundary.
-- [docs/operations.md](docs/operations.md) — configuration flags, limits, recovery, limitations.
-- [docs/verification/phase-1.md](docs/verification/phase-1.md) — acceptance evidence, pinned
-  versions, observed Pi behavior, Phase 2 blockers.
+- [docs/architecture.md](docs/architecture.md) — component/trust-boundary diagrams, protocol,
+  control plane/relay, lifecycle, replay, adapter boundary.
+- [docs/operations.md](docs/operations.md) — configuration flags/env, workflow secrets/variables,
+  limits, recovery, limitations.
+- [docs/verification/phase-1.md](docs/verification/phase-1.md) — Phase 1 acceptance evidence and
+  observed Pi behavior.
+- [docs/verification/phase-2.md](docs/verification/phase-2.md) — Phase 2 automated/local evidence,
+  live Actions acceptance procedure/status, and follow-ups for Phases 3–4.

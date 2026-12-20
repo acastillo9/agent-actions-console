@@ -382,4 +382,96 @@ describe("RunStore reducer", () => {
     expect(store.getSnapshot().connection.clients).toBe(2);
     expect(store.getSnapshot().lastSequence).toBe(0);
   });
+
+  it("deduplicates overlapping HTTP history and WebSocket tail events and records run_finalized", () => {
+    const store = new RunStore();
+    sequenceCounter = 0;
+    const history: BridgeEvent[] = [
+      ev("run_state", {
+        status: "ready",
+        agentActive: false,
+        sessionId: "s1",
+        sessionFile: null,
+        model: "fake",
+        cwd: "/tmp/repo",
+        queue: { steering: [], followUp: [] },
+        pendingDialogIds: [],
+        lastError: null,
+      }),
+      ev("message_completed", { messageId: "m1", role: "user", text: "hello" }),
+      ev("message_completed", { messageId: "m2", role: "assistant", text: "first reply" }),
+      ev("message_completed", { messageId: "m3", role: "user", text: "again" }),
+    ];
+    for (const event of history) store.applyEvent(event);
+    // Live tail overlaps the last two HTTP events, then adds a new one.
+    store.applyEvent(history[2]!);
+    store.applyEvent(history[3]!);
+    store.applyEvent(
+      ev("message_completed", { messageId: "m4", role: "assistant", text: "second reply" }),
+    );
+    let state = store.getSnapshot();
+    expect(state.messages.map((message) => message.id)).toEqual(["m1", "m2", "m3", "m4"]);
+    expect(state.lastSequence).toBe(5);
+
+    store.applyEvent(
+      ev("run_finalized", {
+        status: "completed",
+        reason: "normal_completion",
+        summary: "second reply",
+        branch: "agent/result",
+        pullRequest: { url: "https://github.com/acme/target/pull/7", number: 7 },
+        artifacts: [],
+        error: null,
+        messageCount: 4,
+        sessionId: "s1",
+      }),
+    );
+    state = store.getSnapshot();
+    expect(state.runFinalized).toMatchObject({
+      status: "completed",
+      branch: "agent/result",
+      summary: "second reply",
+    });
+    expect(state.run.status).toBe("stopped");
+    expect(state.run.agentActive).toBe(false);
+  });
+
+  it("applies transient sequence-0 control-plane command ack/error events", () => {
+    const store = new RunStore();
+    readyRun(store);
+    store.applyEvent({
+      protocolVersion: PROTOCOL_VERSION,
+      runId: "run-1",
+      sequence: 0,
+      timestamp: "2026-12-20T00:00:00.000Z",
+      type: "command_error",
+      payload: {
+        commandId: "cmd-1",
+        commandType: "prompt",
+        code: "RUNNER_DISCONNECTED",
+        message: "Runner is not connected",
+      },
+    });
+    let state = store.getSnapshot();
+    expect(state.commandErrors).toHaveLength(1);
+    expect(state.commandErrors[0]).toMatchObject({
+      commandId: "cmd-1",
+      code: "RUNNER_DISCONNECTED",
+    });
+    expect(state.lastSequence).toBeGreaterThan(0); // unchanged by control event
+
+    const cursorBefore = state.lastSequence;
+    store.applyEvent({
+      protocolVersion: PROTOCOL_VERSION,
+      runId: "run-1",
+      sequence: 0,
+      timestamp: "2026-12-20T00:00:01.000Z",
+      type: "command_ack",
+      payload: { commandId: "cmd-1", commandType: "prompt", duplicate: true, data: { ok: true } },
+    });
+    state = store.getSnapshot();
+    expect(state.lastSequence).toBe(cursorBefore);
+    expect(state.commandErrors).toHaveLength(0);
+    expect(state.commandAcks.at(-1)).toMatchObject({ commandId: "cmd-1", duplicate: true });
+  });
 });

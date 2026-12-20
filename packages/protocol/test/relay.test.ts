@@ -1,0 +1,197 @@
+import { describe, expect, it } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  RunFinalizedPayloadSchema,
+  parseControlToRunnerFrame,
+  parseRunnerToControlFrame,
+  validateBridgeEvent,
+} from "../src/index.js";
+
+const registration = {
+  repository: { owner: "acme", name: "target", id: 42 },
+  githubRunId: 1000,
+  githubRunAttempt: 1,
+  ref: "main",
+  sha: "a".repeat(40),
+  model: "fake-model",
+  executionMode: "inline",
+};
+
+describe("relay frame contracts", () => {
+  it("validates runner registration, event, and heartbeat frames", () => {
+    const register = parseRunnerToControlFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_register",
+      registration: { ...registration, runId: "00000000-0000-4000-8000-000000000000", lastAckedSequence: 2 },
+    });
+    expect(register.ok).toBe(true);
+
+    const event = validateBridgeEvent({
+      protocolVersion: PROTOCOL_VERSION,
+      runId: "00000000-0000-4000-8000-000000000000",
+      sequence: 1,
+      timestamp: "2026-12-20T00:00:00.000Z",
+      type: "run_state",
+      payload: {
+        status: "ready",
+        agentActive: false,
+        sessionId: null,
+        sessionFile: null,
+        model: "fake-model",
+        cwd: "/tmp/target",
+        queue: { steering: [], followUp: [] },
+        pendingDialogIds: [],
+        lastError: null,
+      },
+    });
+    expect(event.ok).toBe(true);
+    if (event.ok) {
+      const frame = parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event",
+        event: event.event,
+      });
+      expect(frame.ok).toBe(true);
+    }
+    expect(
+      parseRunnerToControlFrame({ protocolVersion: PROTOCOL_VERSION, type: "runner_heartbeat" }).ok,
+    ).toBe(true);
+  });
+
+  it("rejects malformed relay frames, invalid identities, and unknown fields", () => {
+    expect(parseRunnerToControlFrame({ type: "runner_register" }).ok).toBe(false);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: { ...registration, ref: "main;rm" },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: { ...registration, sha: "not-a-sha" },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: { ...registration, executionMode: "shell" },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: 99,
+        type: "runner_heartbeat",
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_heartbeat",
+        extra: true,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("validates control-plane-to-runner frames", () => {
+    const registered = parseControlToRunnerFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_registered",
+      runId: "00000000-0000-4000-8000-000000000000",
+      lastPersistedSequence: 5,
+      heartbeatIntervalMs: 15_000,
+    });
+    expect(registered.ok).toBe(true);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event_ack",
+        sequence: 3,
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_command",
+        command: { protocolVersion: PROTOCOL_VERSION, commandId: "cmd-1", type: "start" },
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_error",
+        code: "RUN_ALREADY_CONNECTED",
+        message: "busy",
+        fatal: true,
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event_ack",
+        sequence: 0,
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_command",
+        command: { protocolVersion: PROTOCOL_VERSION, commandId: "cmd", type: "exec" },
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("validates run_finalized events and bounds their payloads", () => {
+    const payload = {
+      status: "completed",
+      reason: "normal_completion",
+      summary: "Done",
+      branch: "agent/result",
+      pullRequest: { url: "https://github.com/acme/target/pull/1", number: 1 },
+      artifacts: [
+        { name: "run-summary.json", path: "run-summary.json", bytes: 12, sha256: "b".repeat(64) },
+      ],
+      error: null,
+      messageCount: 3,
+      sessionId: "s1",
+    };
+    expect(RunFinalizedPayloadSchema.safeParse(payload).success).toBe(true);
+    expect(
+      validateBridgeEvent({
+        protocolVersion: PROTOCOL_VERSION,
+        runId: "run-1",
+        sequence: 4,
+        timestamp: "2026-12-20T00:00:00.000Z",
+        type: "run_finalized",
+        payload,
+      }).ok,
+    ).toBe(true);
+    expect(
+      RunFinalizedPayloadSchema.safeParse({
+        ...payload,
+        pullRequest: { url: "javascript:alert(1)" },
+      }).success,
+    ).toBe(false);
+    expect(
+      RunFinalizedPayloadSchema.safeParse({
+        ...payload,
+        artifacts: [{ ...payload.artifacts[0], path: "../escape" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      RunFinalizedPayloadSchema.safeParse({
+        ...payload,
+        artifacts: [{ ...payload.artifacts[0], path: "/absolute/path" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      RunFinalizedPayloadSchema.safeParse({
+        ...payload,
+        artifacts: [{ ...payload.artifacts[0], sha256: "short" }],
+      }).success,
+    ).toBe(false);
+  });
+});

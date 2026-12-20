@@ -6,6 +6,7 @@ import {
   type BrowserCommand,
 } from "./commands.js";
 import type { BridgeEvent, ErrorCode } from "./events.js";
+import { RunFinalizedPayloadSchema } from "./finalized.js";
 
 export const LIMITS = {
   maxCommandBytes: 256 * 1024,
@@ -297,6 +298,9 @@ const errorCodeSchema = z.enum([
   "DIALOG_ALREADY_RESOLVED",
   "INVALID_DIALOG_RESPONSE",
   "INVALID_CURSOR",
+  "RUNNER_DISCONNECTED",
+  "RUN_NOT_FOUND",
+  "RUN_ALREADY_FINISHED",
   "INTERNAL_ERROR",
 ]);
 
@@ -538,6 +542,7 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
       })
       .strict(),
   ),
+  eventSchema("run_finalized", RunFinalizedPayloadSchema),
 ]);
 
 export function validateBridgeEvent(

@@ -7,6 +7,8 @@ export interface RunControlsProps {
   clients: number | null;
   run: RunStatePayload;
   lastSettled: { aborted: boolean; timestamp: string } | null;
+  connectionLabel?: string;
+  shutdownLabel?: string;
   onStart: () => void;
   onAbort: (clearQueue: boolean) => void;
   onShutdown: () => void;
@@ -46,6 +48,8 @@ export function RunControls({
   clients,
   run,
   lastSettled,
+  connectionLabel = "Bridge",
+  shutdownLabel = "Shutdown bridge",
   onStart,
   onAbort,
   onShutdown,
@@ -60,7 +64,7 @@ export function RunControls({
     <section className="panel run-controls" aria-label="Run controls" data-testid="run-controls">
       <div className="status-row">
         <span className="badge" data-testid="connection-status">
-          Bridge: {CONNECTION_LABEL[connectionStatus]}
+          {connectionLabel}: {CONNECTION_LABEL[connectionStatus]}
           {clients !== null ? ` (${clients} client${clients === 1 ? "" : "s"})` : ""}
         </span>
         <span className="badge" data-testid="agent-status">
@@ -142,7 +146,7 @@ export function RunControls({
           disabled={!connected || status === "stopping" || status === "stopped"}
           onClick={onShutdown}
         >
-          Shutdown bridge
+          {shutdownLabel}
         </button>
       </div>
     </section>

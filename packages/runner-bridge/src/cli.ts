@@ -1,9 +1,53 @@
 #!/usr/bin/env node
 import { ConfigError, getUsage, loadConfigFromArgv } from "./config.js";
 import { BridgeServer } from "./server.js";
+import { RemoteConfigError, createRemoteConfig, splitRemoteArgv } from "./remote/registration.js";
+import { RemoteRunner } from "./remote/runner.js";
+
+async function runRemote(argv: string[]): Promise<void> {
+  let bridgeConfig;
+  let remoteConfig;
+  try {
+    const split = splitRemoteArgv(argv);
+    remoteConfig = createRemoteConfig(split.input, process.env, process.cwd());
+    bridgeConfig = loadConfigFromArgv(split.remaining, process.cwd());
+  } catch (error) {
+    const message =
+      error instanceof RemoteConfigError || error instanceof ConfigError
+        ? error.message
+        : "Invalid configuration";
+    process.stderr.write(`Configuration error: ${message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const runner = new RemoteRunner({
+    bridgeConfig,
+    remoteConfig,
+    env: process.env,
+    onLog: (line) => {
+      process.stdout.write(`${line}\n`);
+    },
+  });
+
+  process.on("SIGINT", () => {
+    void runner.cancel("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void runner.cancel("SIGTERM");
+  });
+
+  runner.start();
+  const result = await runner.stopped;
+  process.exitCode = result.exitCode;
+}
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  if (argv.includes("--remote")) {
+    await runRemote(argv);
+    return;
+  }
   if (argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(getUsage());
     return;

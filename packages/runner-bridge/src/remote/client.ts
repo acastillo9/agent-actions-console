@@ -1,0 +1,391 @@
+import WebSocket, { type RawData } from "ws";
+import {
+  PROTOCOL_VERSION,
+  RELAY_LIMITS,
+  parseControlToRunnerFrame,
+  type BrowserCommand,
+  type ControlToRunnerFrame,
+  type RelayErrorCode,
+  type RunnerRegistration,
+} from "@agent-actions-console/protocol";
+import type { Outbox } from "./outbox.js";
+import type { RemoteRegistrationFields } from "./registration.js";
+
+export interface RemoteClientRegistrationInfo {
+  runId: string;
+  lastPersistedSequence: number;
+  heartbeatIntervalMs: number;
+  firstRegistration: boolean;
+}
+
+export interface RemoteClientFatalError {
+  code: RelayErrorCode | "HANDSHAKE_FAILED" | "INVALID_FRAME";
+  message: string;
+}
+
+export interface RemoteClientOptions {
+  url: string;
+  token: string;
+  registration: RemoteRegistrationFields;
+  outbox: Outbox;
+  onRegistered: (info: RemoteClientRegistrationInfo) => Promise<void> | void;
+  onCommand: (command: BrowserCommand) => void | Promise<void>;
+  onFatalError?: (error: RemoteClientFatalError) => void;
+  onDisconnect?: () => void;
+  onError?: (message: string) => void;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  initialHeartbeatIntervalMs?: number;
+  maxBufferedBytes?: number;
+  maxFrameBytes?: number;
+  random?: () => number;
+}
+
+function rawDataToString(data: RawData): string {
+  if (typeof data === "string") return data;
+  if (Buffer.isBuffer(data)) return data.toString("utf8");
+  if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
+  return Buffer.from(data as ArrayBuffer).toString("utf8");
+}
+
+export class RemoteClient {
+  private readonly options: RemoteClientOptions;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly maxBufferedBytes: number;
+  private readonly maxFrameBytes: number;
+  private readonly random: () => number;
+  private ws: WebSocket | null = null;
+  private running = false;
+  private registered = false;
+  private runId: string | undefined;
+  private everRegistered = false;
+  private fatalStop = false;
+  private fatalNotified = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatIntervalMs: number;
+  private lastServerSeen = 0;
+  private readonly sentAt = new Map<number, number>();
+  private messageChain: Promise<void> = Promise.resolve();
+
+  constructor(options: RemoteClientOptions) {
+    this.options = options;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 500;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 15_000;
+    this.maxBufferedBytes = options.maxBufferedBytes ?? 8 * 1024 * 1024;
+    this.maxFrameBytes = options.maxFrameBytes ?? RELAY_LIMITS.maxFrameBytes;
+    this.random = options.random ?? Math.random;
+    this.heartbeatIntervalMs = Math.max(20, options.initialHeartbeatIntervalMs ?? 15_000);
+  }
+
+  get isRegistered(): boolean {
+    return this.registered;
+  }
+
+  get currentRunId(): string | undefined {
+    return this.runId;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.fatalStop = false;
+    this.fatalNotified = false;
+    this.open();
+  }
+
+  stop(): void {
+    this.running = false;
+    this.registered = false;
+    this.clearReconnectTimer();
+    this.stopHeartbeat();
+    this.sentAt.clear();
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.removeAllListeners();
+      ws.on("error", () => undefined);
+      try {
+        ws.close(1000, "runner stopping");
+      } catch {
+        // Ignore.
+      }
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  /** Sends unacknowledged outbox events, retrying pending sends after heartbeat cycles. */
+  flushOutbox(): void {
+    const ws = this.ws;
+    if (!ws || !this.registered || ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const resendAfterMs = Math.max(this.heartbeatIntervalMs * 2, 100);
+    for (const event of this.options.outbox.pendingEvents()) {
+      const sent = this.sentAt.get(event.sequence);
+      if (sent !== undefined && now - sent < resendAfterMs) continue;
+      const ok = this.sendFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event",
+        event,
+      });
+      if (!ok) break;
+      this.sentAt.set(event.sequence, now);
+    }
+  }
+
+  private open(): void {
+    if (!this.running || this.fatalStop) return;
+    if (this.ws) return;
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.options.url, {
+        headers: { Authorization: `Bearer ${this.options.token}` },
+        maxPayload: this.maxFrameBytes,
+        handshakeTimeout: 10_000,
+      });
+    } catch (error) {
+      this.options.onError?.(
+        `Failed to open control-plane socket: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = ws;
+    this.registered = false;
+    this.sentAt.clear();
+
+    ws.on("open", () => {
+      if (this.ws !== ws) return;
+      this.lastServerSeen = Date.now();
+      const registration: RunnerRegistration = {
+        ...this.options.registration,
+        ...(this.runId !== undefined ? { runId: this.runId } : {}),
+        lastAckedSequence: this.options.outbox.lastAckedSequence,
+      };
+      this.sendFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration,
+      });
+    });
+
+    ws.on("pong", () => {
+      if (this.ws !== ws) return;
+      this.lastServerSeen = Date.now();
+    });
+
+    ws.on("message", (data: RawData) => {
+      if (this.ws !== ws) return;
+      this.lastServerSeen = Date.now();
+      const raw = rawDataToString(data);
+      if (Buffer.byteLength(raw, "utf8") > this.maxFrameBytes) {
+        try {
+          ws.close(1009, "frame too large");
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        this.notifyFatal("INVALID_FRAME", "Control plane sent invalid JSON");
+        return;
+      }
+      const validated = parseControlToRunnerFrame(parsed);
+      if (!validated.ok) {
+        this.notifyFatal("INVALID_FRAME", validated.message);
+        return;
+      }
+      this.messageChain = this.messageChain
+        .then(() => this.handleFrame(ws, validated.frame as ControlToRunnerFrame))
+        .catch(() => undefined);
+    });
+
+    ws.on("close", () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.registered = false;
+      this.stopHeartbeat();
+      this.sentAt.clear();
+      this.options.onDisconnect?.();
+      if (this.running && !this.fatalStop) this.scheduleReconnect();
+    });
+
+    ws.on("error", () => {
+      // The close event follows; reconnect logic lives there.
+    });
+
+    ws.on("unexpected-response", (request, response) => {
+      if (this.ws !== ws) return;
+      const status = response.statusCode ?? 0;
+      response.resume();
+      request.destroy();
+      this.ws = null;
+      this.registered = false;
+      this.running = false;
+      this.fatalStop = true;
+      this.stopHeartbeat();
+      this.clearReconnectTimer();
+      this.notifyFatal(
+        "HANDSHAKE_FAILED",
+        `Control plane rejected the runner connection with HTTP ${status}`,
+      );
+    });
+  }
+
+  private async handleFrame(ws: WebSocket, frame: ControlToRunnerFrame): Promise<void> {
+    if (this.ws !== ws) return;
+    switch (frame.type) {
+      case "runner_registered": {
+        if (this.runId !== undefined && this.runId !== frame.runId) {
+          this.notifyFatal("INVALID_FRAME", "Control plane changed the run id on reconnect");
+          return;
+        }
+        const firstRegistration = !this.everRegistered;
+        this.runId = frame.runId;
+        this.registered = true;
+        this.reconnectAttempt = 0;
+        this.heartbeatIntervalMs = Math.max(20, frame.heartbeatIntervalMs);
+        this.startHeartbeat();
+        this.options.outbox.resync(frame.lastPersistedSequence);
+        const acked = this.options.outbox.lastAckedSequence;
+        for (const sequence of [...this.sentAt.keys()]) {
+          if (sequence <= acked) this.sentAt.delete(sequence);
+        }
+        await this.options.onRegistered({
+          runId: frame.runId,
+          lastPersistedSequence: frame.lastPersistedSequence,
+          heartbeatIntervalMs: frame.heartbeatIntervalMs,
+          firstRegistration,
+        });
+        this.everRegistered = true;
+        this.flushOutbox();
+        return;
+      }
+      case "runner_event_ack": {
+        this.options.outbox.acknowledge(frame.sequence);
+        for (const sequence of [...this.sentAt.keys()]) {
+          if (sequence <= frame.sequence) this.sentAt.delete(sequence);
+        }
+        return;
+      }
+      case "runner_heartbeat_ack":
+        return;
+      case "runner_command": {
+        await this.options.onCommand(frame.command);
+        return;
+      }
+      case "runner_error": {
+        if (frame.fatal) {
+          this.notifyFatal(frame.code, frame.message);
+        } else {
+          this.options.onError?.(`Control plane relay error (${frame.code}): ${frame.message}`);
+        }
+        return;
+      }
+    }
+  }
+
+  private sendFrame(frame: unknown): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (ws.bufferedAmount > this.maxBufferedBytes) {
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore.
+      }
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      const ws = this.ws;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const now = Date.now();
+      if (now - this.lastServerSeen > this.heartbeatIntervalMs * 2.5) {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      this.sendFrame({ protocolVersion: PROTOCOL_VERSION, type: "runner_heartbeat" });
+      this.flushOutbox();
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.running || this.fatalStop || this.reconnectTimer) return;
+    const base = Math.min(
+      this.reconnectMaxDelayMs,
+      this.reconnectBaseDelayMs * 2 ** Math.min(this.reconnectAttempt, 20),
+    );
+    const jitter = 0.5 + this.random() * 0.5;
+    const delay = Math.max(1, Math.min(this.reconnectMaxDelayMs, Math.round(base * jitter)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.open();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private notifyFatal(code: RemoteClientFatalError["code"], message: string): void {
+    this.fatalStop = true;
+    this.running = false;
+    this.clearReconnectTimer();
+    this.stopHeartbeat();
+    if (this.fatalNotified) return;
+    this.fatalNotified = true;
+    this.options.onFatalError?.({ code, message });
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.removeAllListeners();
+      ws.on("error", () => undefined);
+      try {
+        ws.close(1008, "fatal relay error");
+      } catch {
+        // Ignore.
+      }
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+}

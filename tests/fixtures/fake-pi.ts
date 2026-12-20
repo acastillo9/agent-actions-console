@@ -67,6 +67,7 @@ function nextTimestamp(): number {
 const queue = { steering: [] as string[], followUp: [] as string[] };
 let streaming = false;
 let messageCount = 0;
+const completedMessages: Array<Record<string, unknown>> = [];
 
 interface ActiveRun {
   token: number;
@@ -102,13 +103,15 @@ function queueUpdate(): void {
 function emitUserMessage(text: string): void {
   const timestamp = nextTimestamp();
   messageCount += 1;
+  const message = { role: "user", content: text, timestamp };
+  completedMessages.push(message);
   emit({
     type: "message_start",
-    message: { role: "user", content: text, timestamp },
+    message,
   });
   emit({
     type: "message_end",
-    message: { role: "user", content: text, timestamp },
+    message,
   });
 }
 
@@ -135,19 +138,21 @@ function endAssistant(
   text: string,
   options: { stopReason?: string; errorMessage?: string } = {},
 ): void {
+  const message = {
+    role: "assistant",
+    content: text.length > 0 ? [{ type: "text", text }] : [],
+    timestamp,
+    stopReason: options.stopReason ?? "stop",
+    ...(options.errorMessage !== undefined ? { errorMessage: options.errorMessage } : {}),
+  };
+  completedMessages.push(message);
   emit({
     type: "message_update",
     assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text },
   });
   emit({
     type: "message_end",
-    message: {
-      role: "assistant",
-      content: text.length > 0 ? [{ type: "text", text }] : [],
-      timestamp,
-      stopReason: options.stopReason ?? "stop",
-      ...(options.errorMessage !== undefined ? { errorMessage: options.errorMessage } : {}),
-    },
+    message,
   });
 }
 
@@ -470,7 +475,7 @@ function handleCommand(command: JsonRecord): void {
       return;
 
     case "get_messages":
-      respond(id, "get_messages", true, { messages: [] });
+      respond(id, "get_messages", true, { messages: completedMessages.slice(-500) });
       return;
 
     case "get_entries":

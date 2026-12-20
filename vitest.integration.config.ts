@@ -12,6 +12,9 @@ export default defineConfig({
       "@agent-actions-console/runner-bridge": fileURLToPath(
         new URL("./packages/runner-bridge/src/index.ts", import.meta.url),
       ),
+      "@agent-actions-console/control-plane": fileURLToPath(
+        new URL("./apps/control-plane/src/index.ts", import.meta.url),
+      ),
     },
   },
   test: {

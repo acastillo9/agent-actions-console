@@ -7,6 +7,7 @@ import type {
   ReplayGapPayload,
   RetryPayload,
   CompactionPayload,
+  RunFinalizedPayload,
   RunStatePayload,
   RunStatus,
 } from "@agent-actions-console/protocol";
@@ -118,6 +119,7 @@ export interface RunUiState {
     timestamp: string;
   } | null;
   lastSettled: { aborted: boolean; timestamp: string } | null;
+  runFinalized: (RunFinalizedPayload & { timestamp: string }) | null;
   lastReplayGap: ReplayGapPayload | null;
   lastEventAt: string | null;
 }
@@ -157,6 +159,7 @@ function initialState(): RunUiState {
     compaction: null,
     processExit: null,
     lastSettled: null,
+    runFinalized: null,
     lastReplayGap: null,
     lastEventAt: null,
   };
@@ -644,6 +647,26 @@ export class RunStore {
         }
         return;
       }
+      case "run_finalized": {
+        const status: RunStatus =
+          event.payload.status === "failed" ? "failed" : "stopped";
+        this.commit({
+          ...base,
+          runFinalized: { ...event.payload, timestamp: event.timestamp },
+          messages: this.state.messages.map((message) =>
+            message.streaming ? { ...message, streaming: false } : message,
+          ),
+          run: {
+            ...this.state.run,
+            status,
+            agentActive: false,
+            queue: { steering: [], followUp: [] },
+            pendingDialogIds: [],
+            ...(event.payload.error !== null ? { lastError: event.payload.error } : {}),
+          },
+        });
+        return;
+      }
       case "connection_state":
       case "replay_gap":
         this.commit(base);
@@ -666,6 +689,41 @@ export class RunStore {
         lastReplayGap: event.payload,
         lastSequence: baseline,
       });
+      return;
+    }
+    if (event.type === "command_ack") {
+      const ack: UiCommandAck = {
+        commandId: event.payload.commandId,
+        commandType: event.payload.commandType,
+        ...(event.payload.duplicate === true ? { duplicate: true } : {}),
+        ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
+        timestamp: event.timestamp,
+      };
+      this.commit({
+        commandAcks: [...this.state.commandAcks, ack].slice(-50),
+        commandErrors: this.state.commandErrors.filter(
+          (error) => error.commandId !== event.payload.commandId,
+        ),
+      });
+      return;
+    }
+    if (event.type === "command_error") {
+      const error: UiCommandError = {
+        ...(event.payload.commandId !== undefined
+          ? { commandId: event.payload.commandId }
+          : {}),
+        ...(event.payload.commandType !== undefined
+          ? { commandType: event.payload.commandType }
+          : {}),
+        code: event.payload.code,
+        message: event.payload.message,
+        ...(event.payload.details !== undefined ? { details: event.payload.details } : {}),
+        timestamp: event.timestamp,
+      };
+      this.commit({
+        commandErrors: [...this.state.commandErrors, error].slice(-10),
+      });
+      return;
     }
   }
 

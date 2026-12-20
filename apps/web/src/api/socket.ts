@@ -16,6 +16,8 @@ export type BrowserCommandInput = DistributiveOmit<
 
 export interface ConsoleSocketOptions {
   url?: string;
+  runId?: string;
+  initialCursor?: number;
   onEvent: (event: BridgeEvent) => void;
   onConnectionChange: (status: ConnectionStatus) => void;
   createCommandId?: () => string;
@@ -31,9 +33,10 @@ function defaultCommandId(): string {
   return `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function defaultSocketUrl(): string {
+function defaultSocketUrl(runId: string | undefined): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws`;
+  const base = `${protocol}//${window.location.host}/ws`;
+  return runId !== undefined ? `${base}?runId=${encodeURIComponent(runId)}` : base;
 }
 
 export class ConsoleSocket {
@@ -47,12 +50,15 @@ export class ConsoleSocket {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pendingPingId: string | null = null;
-  private cursor = 0;
+  private cursor: number;
   private runId: string | undefined;
-  private readonly sequencer = new EventSequencer(0);
+  private readonly sequencer: EventSequencer;
 
   constructor(options: ConsoleSocketOptions) {
     this.options = options;
+    this.cursor = options.initialCursor ?? 0;
+    this.runId = options.runId;
+    this.sequencer = new EventSequencer(this.cursor);
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 300;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 3_000;
@@ -110,7 +116,7 @@ export class ConsoleSocket {
   private open(): void {
     if (this.closedByUser) return;
     this.options.onConnectionChange("connecting");
-    const url = this.options.url ?? defaultSocketUrl();
+    const url = this.options.url ?? defaultSocketUrl(this.options.runId);
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
@@ -189,7 +195,14 @@ export class ConsoleSocket {
         this.options.onEvent(event);
         return;
       }
-      if (event.type === "connection_state") {
+      if (event.type === "connection_state" || event.type === "command_ack" || event.type === "command_error") {
+        if (
+          this.pendingPingId !== null &&
+          event.type === "command_ack" &&
+          event.payload.commandId === this.pendingPingId
+        ) {
+          this.pendingPingId = null;
+        }
         this.options.onEvent(event);
       }
       return;
