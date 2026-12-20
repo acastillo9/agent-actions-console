@@ -173,6 +173,17 @@ textarea {
   border-color: var(--accent);
 }
 
+.checkbox-label-disabled,
+.checkbox-label-disabled:hover {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: var(--border);
+}
+
+.checkbox-label-disabled input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
 .checkbox-label input[type="checkbox"] {
   width: 1rem;
   height: 1rem;

@@ -54,6 +54,7 @@ export function RunControls({
   const connected = connectionStatus === "connected";
   const status: RunStatus = run.status;
   const queuedTotal = run.queue.steering.length + run.queue.followUp.length;
+  const canStop = connected && status === "streaming";
 
   return (
     <section className="panel run-controls" aria-label="Run controls" data-testid="run-controls">
@@ -107,19 +108,25 @@ export function RunControls({
         <button
           type="button"
           data-testid="stop-button"
-          disabled={!connected || (status !== "ready" && status !== "streaming")}
+          disabled={!canStop}
+          title={canStop ? "Abort the active run" : "No active run to stop"}
           onClick={() => onAbort(clearQueue)}
         >
           Stop agent
         </button>
         <label
-          className="checkbox-label"
-          title="When checked, Stop agent sends clear_queue before aborting the active run"
+          className={`checkbox-label${canStop ? "" : " checkbox-label-disabled"}`}
+          title={
+            canStop
+              ? "When checked, Stop agent sends clear_queue before aborting the active run"
+              : "Available while the agent is streaming"
+          }
         >
           <input
             type="checkbox"
             data-testid="clear-queue-checkbox"
             checked={clearQueue}
+            disabled={!canStop}
             onChange={(event) => setClearQueue(event.target.checked)}
           />
           <span>Clear queued messages before stop</span>

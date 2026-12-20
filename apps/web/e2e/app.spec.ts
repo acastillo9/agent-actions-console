@@ -33,6 +33,8 @@ test("prompt -> stream -> tool -> dialog -> response -> settled, then refresh du
   ).toBeVisible();
   await expect(page.getByTestId("agent-status")).toContainText("Agent ready");
   await expect(page.getByTestId("message-user")).toHaveCount(1);
+  await expect(page.getByTestId("stop-button")).toBeDisabled();
+  await expect(page.getByTestId("clear-queue-checkbox")).toBeDisabled();
 
   // Start a long streaming run, then refresh the browser while it is active.
   await page.getByTestId("composer-input").fill("long running stream");
@@ -64,12 +66,24 @@ test("prompt -> stream -> tool -> dialog -> response -> settled, then refresh du
   await expect(page.getByTestId("composer-send")).toBeDisabled();
   await page.getByTestId("composer-mode-steer").check();
   await expect(page.getByTestId("composer-send")).toBeEnabled();
+  await page.getByTestId("composer-send").click();
+  await expect(page.getByTestId("queue-status")).toContainText("Queued steer: 1");
+  await expect(page.getByTestId("stop-button")).toBeEnabled();
+
+  await page.getByTestId("composer-input").fill("after you finish");
+  await page.getByTestId("composer-mode-follow-up").check();
+  await page.getByTestId("composer-send").click();
+  await expect(page.getByTestId("queue-status")).toContainText("Queued follow-ups: 1");
+  await expect(page.getByTestId("clear-queue-count")).toHaveText("2");
 
   await page.getByTestId("clear-queue-checkbox").check();
   await page.getByTestId("stop-button").click();
   await expect(page.getByTestId("agent-status")).toContainText("Agent stopped");
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
   await expect(page.getByTestId("agent-stopped-notice")).toBeVisible();
+  await expect(page.getByTestId("queue-status")).toHaveCount(0);
+  await expect(page.getByTestId("clear-queue-count")).toHaveCount(0);
+  await expect(page.getByTestId("dialog")).toHaveCount(0);
 
   // Refresh did not duplicate the prompt or replay it to Pi.
   await expect(
