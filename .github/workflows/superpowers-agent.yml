@@ -42,9 +42,6 @@ jobs:
     timeout-minutes: 330
     permissions:
       contents: read
-    env:
-      AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
-      RUN_ARTIFACT_DIR: ${{ runner.temp }}/runner-artifacts
     steps:
       - name: Validate dispatch inputs
         env:
@@ -132,6 +129,8 @@ jobs:
         run: pnpm build:packages
 
       - name: Install pinned Pi and Superpowers resources
+        env:
+          AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
         run: bash scripts/ci/install-agent-resources.sh
 
       - name: Configure Pi credentials from secrets
@@ -152,6 +151,8 @@ jobs:
 
       - name: Start remote Pi bridge
         env:
+          AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
+          RUN_ARTIFACT_DIR: ${{ runner.temp }}/runner-artifacts
           CONTROL_PLANE_URL: ${{ vars.CONTROL_PLANE_URL }}
           CONTROL_PLANE_RUNNER_TOKEN: ${{ secrets.CONTROL_PLANE_RUNNER_TOKEN }}
           RUN_REPOSITORY_OWNER: ${{ github.repository_owner }}

@@ -95,6 +95,11 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/path:\s*\$\{\{\s*runner\.temp\s*\}\}\/runner-artifacts/);
     expect(workflow).not.toMatch(/path:\s*\$\{\{\s*github\.workspace\s*\}\}/);
     expect(workflow).toMatch(/if-no-files-found:\s*ignore/);
+    // The runner context is unavailable in job-level env; only step-level env may use it.
+    const jobHeader = workflow.slice(workflow.indexOf("jobs:"), workflow.indexOf("    steps:"));
+    expect(jobHeader).not.toMatch(/\brunner\./);
+    expect(workflow).toMatch(/AGENT_RESOURCES_DIR:\s*\$\{\{\s*runner\.temp\s*\}\}\/agent-resources/);
+    expect(workflow).toMatch(/RUN_ARTIFACT_DIR:\s*\$\{\{\s*runner\.temp\s*\}\}\/runner-artifacts/);
     // Phase 2 never pushes or opens PRs automatically.
     expect(workflow).not.toMatch(/git\s+push|gh\s+pr\s+create|pulls/);
   });
