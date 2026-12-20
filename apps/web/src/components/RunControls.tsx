@@ -53,6 +53,7 @@ export function RunControls({
   const [clearQueue, setClearQueue] = useState(false);
   const connected = connectionStatus === "connected";
   const status: RunStatus = run.status;
+  const queuedTotal = run.queue.steering.length + run.queue.followUp.length;
 
   return (
     <section className="panel run-controls" aria-label="Run controls" data-testid="run-controls">
@@ -111,14 +112,22 @@ export function RunControls({
         >
           Stop agent
         </button>
-        <label className="checkbox-label">
+        <label
+          className="checkbox-label"
+          title="When checked, Stop agent sends clear_queue before aborting the active run"
+        >
           <input
             type="checkbox"
             data-testid="clear-queue-checkbox"
             checked={clearQueue}
             onChange={(event) => setClearQueue(event.target.checked)}
           />
-          Clear queued messages before stop
+          <span>Clear queued messages before stop</span>
+          {queuedTotal > 0 ? (
+            <span className="queue-count-badge" data-testid="clear-queue-count">
+              {queuedTotal}
+            </span>
+          ) : null}
         </label>
         <button
           type="button"
