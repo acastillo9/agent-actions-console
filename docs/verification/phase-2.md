@@ -16,6 +16,7 @@ dispatch/public production hardening.
 | Pi CLI | `1.10.0` (`@earendil-works/pi-coding-agent@1.10.0`) |
 | Superpowers | `7.1.0`, commit `522986dabe61efd8bee711a6ffe30df679cf6195` |
 | Test agent runtime | `tests/fixtures/fake-pi.ts` + disposable target repo (no paid model calls) |
+| Live acceptance runtime | GitHub-hosted `ubuntu-latest` + real Pi `1.10.0` + Superpowers `7.1.0` + provider `opencode-go`/`kimi-k3.1-pro`; local macOS arm64 control plane + PostgreSQL `18.7` behind a temporary TLS tunnel (opt-in, not in automated gate) |
 | TypeScript | `5.9.3` |
 | React / Vite | `19.3.1` / `8.4.4` |
 | Fastify / `@fastify/websocket` / `@fastify/static` | `5.12.10` / `11.3.8` / `11.0.0` |
@@ -100,7 +101,9 @@ Temporary files were removed.
   terminal event durability wait, history/result after runner exit and control-plane restart, and
   no PR/branch auto-creation.
 - **Task 6 — private Actions acceptance:** automated/local acceptance complete; live GitHub-hosted
-  Actions run remains manual/opt-in below (not run in this environment; see security/status).
+  Actions run executed on 2026-12-20 against a private disposable repository with real Pi +
+  Superpowers + provider model (evidence below). Per plan, live acceptance remains opt-in and is not
+  part of the automated gate.
 - **Phase 1 preservation:** all Phase 1 unit/integration suites and the local-bridge Playwright test
   continue to pass; the web build detects control-plane `/api/session` and falls back to the Phase 1
   loopback console when absent. `fake-pi.ts` now records completed messages for `get_messages` to
@@ -127,16 +130,64 @@ WebSocket relay with the outbound `RemoteRunner` and fake Pi, including:
 
 No live provider credentials or real model calls were used in automated/local verification.
 
-## Private live GitHub Actions acceptance — status: not executed
+## Private live GitHub Actions acceptance — status: executed (2026-12-20)
 
-The live GitHub-hosted run described in Task 6 was **not** dispatched from this session: it requires
-a private TLS control-plane deployment, repository secrets/variables, and an intentional push/dispatch
-to the disposable private repository. Per plan, real Actions/provider acceptance is opt-in and must
-not be added to the automated gate. Complete it in a private, disposable repository with:
+The live GitHub-hosted run described in Task 6 was executed on 2026-12-20 against a private,
+disposable repository and a loopback-bound control plane behind a TLS-terminating Cloudflare named
+tunnel (removed after acceptance). Per plan, real Actions/provider acceptance is opt-in and is not
+part of the automated gate.
 
-1. Deploy the built control plane behind TLS (private endpoint) with PostgreSQL, `WEB_DIR=apps/web/dist`,
+### Live acceptance evidence (redacted)
+
+- **Repository/workflow:** private disposable `acastillo9/aac-phase2-acceptance` at commit
+  `cd7a4a381762efcb959be7943415fbc79fa907dc`, `.github/workflows/superpowers-agent.yml` dispatched
+  with `workflow_dispatch` on `main`, `target_ref=main`, `execution_mode=inline`, model
+  `kimi-k3.1-pro`. GitHub Actions run `50694446160` (attempt 1):
+  `https://github.com/acastillo9/aac-phase2-acceptance/actions/runs/50694446160` (private disposable
+  repository deleted after acceptance). Job `Supervise Pi through control plane` (ID 156428920354):
+  **success**, started `2026-12-20T23:24:59Z`, completed `2026-12-20T23:36:30Z`; workflow run
+  completed `2026-12-20T23:36:31Z`.
+- **Control plane/relay:** built control plane with PostgreSQL 18.7 and `WEB_DIR=apps/web/dist` on
+  loopback `127.0.0.1:4320`; `PUBLIC_URL=https://aac-phase2-live.acastillo.dev` with TLS terminated by
+  a temporary Cloudflare named tunnel and fresh random non-production operator/runner tokens.
+  GitHub-hosted `ubuntu-latest` runner registered outbound over WSS `/runner` at
+  `2026-12-20T23:25:40Z` (status `ready`, Pi session
+  `01a295cb-e0f9-774b-8247-26feda5f99ec`). The runner had no inbound listener; the control plane was
+  not exposed on a non-loopback local port.
+- **Browser supervision (real Pi 1.10.0 + pinned Superpowers 7.1.0; provider `opencode-go`, model
+  `kimi-k3.1-pro`):** operator logged into the dashboard, started Pi at `2026-12-20T23:31:36Z`, sent
+  the objective prompt, answered the agent's clarification with a follow-up prompt, and observed the
+  Superpowers planning/implementation stream. Durable events record two `agent_start` /
+  `agent_settled` cycles, 7 tool runs (`read` x3, `bash` x3, `write` x1), and 9 completed messages
+  (17 messages in final summary). The agent made one small documentation edit
+  (`docs/phase-2-live-note.md`) in the ephemeral runner workspace. Operator clicked **Finish run** at
+  `2026-12-20T23:36:20Z`.
+- **Terminal/finalization:** 205 durable, ordered events ending with `run_state` (`stopping`,
+  `stopped`), `process_exit {expected: true, code: 0}`, `command_ack` (`shutdown`), and durable
+  `run_finalized` at `2026-12-20T23:36:21Z`: `status=completed`, `reason=normal_completion`,
+  `error=null`, `branch=null`, `pullRequest=null`, `messageCount=17`. Runner disconnected at
+  `2026-12-20T23:36:21Z`.
+- **Artifacts:** uploaded `superpowers-agent-50694446160-1`: `run-summary.json` (802 bytes, sha256
+  `11b62153dc4906d53c4d0dbf68c7439669758c0c21fa80aac654216fe77cf998`) and `events.jsonl` (103,013
+  bytes, sha256 `ad322ea1bc3393e5b0ecff21c051a6628fdb6159a96fcd6f35b1741df8416a98`).
+- **Post-exit durability:** after the runner exited, the control plane was restarted; authenticated
+  `GET /api/runs`, `GET /api/runs/:id`, and `GET /api/runs/:id/events?after=199` still returned the
+  completed run, result/artifact manifest, and durable terminal events. Run list/detail responses
+  contained no event payloads, objective bodies, or tokens.
+- **No branch/PR side effects:** the disposable workspace edit was not committed or pushed;
+  `git ls-remote --heads` showed only `main` and `gh pr list` showed no open pull requests.
+- **Security audit:** downloaded Actions logs and artifacts were inspected; neither contained the
+  runner token nor the provider auth secret value (checked with exact substring checks without
+  printing values). No credentials/tokens appear in logs, artifacts, API responses, or commits. The
+  temporary tunnel, control plane, disposable database, repository secrets/variables, and private
+  repository were removed after evidence capture.
+
+### Procedure for future private reruns
+
+1. Deploy the built control plane behind TLS with PostgreSQL, `WEB_DIR=apps/web/dist`,
    `PUBLIC_URL=https://…`, and fresh random `CONTROL_PLANE_OPERATOR_TOKEN` /
-   `CONTROL_PLANE_RUNNER_TOKEN` secrets (temporary non-production auth).
+   `CONTROL_PLANE_RUNNER_TOKEN` secrets (temporary non-production auth). A loopback-bound control
+   plane behind a temporary named TLS tunnel satisfies the no-inbound-listener boundary.
 2. In the private disposable repo, set repository secret `CONTROL_PLANE_RUNNER_TOKEN`, secret
    `PI_AUTH_JSON` (provider credentials for the allowlisted model), variable `CONTROL_PLANE_URL`, and
    optionally variable `INACTIVITY_TIMEOUT_MS`. Keep permissions read-only and `contents: read`.
@@ -147,7 +198,7 @@ not be added to the automated gate. Complete it in a private, disposable reposit
    observe edit/tool stream, refresh and, if possible, induce a temporary runner network drop/reconnect
    to verify replay/no duplicate command; do not select PR creation (Phase 2 has no auto-push/PR).
 5. Let the agent settle and finish the run; verify `completed`, final summary/artifact manifest,
-   preserved untracked files, and remaining history after runner exit.
+   and remaining history after runner exit/control-plane restart.
 6. Inspect Actions logs only to audit for leaked secrets/unexpected behavior; record redacted
    evidence (run URL/id, timestamps, statuses, artifact names, no transcripts/credentials/tokens) in
    this document.
@@ -156,13 +207,13 @@ not be added to the automated gate. Complete it in a private, disposable reposit
 
 | Criterion | Status / evidence |
 |---|---|
-| Real GitHub-hosted runner connects outbound with no inbound access | Automated/local: outbound `/runner` WSS + no inbound listener verified with real control plane + fake Pi. **Live GitHub-hosted dispatch pending** (see above). |
-| Browser supervises real Pi + Superpowers through relay | Fake Pi through real relay/browser verified (integration + Playwright); real Pi + Superpowers through control plane requires the pending live run (Phase 1 loopback live evidence exists). |
-| History survives browser refresh, runner reconnect, control-plane restart, runner termination | Verified in automated/local integration/e2e with real PostgreSQL. |
-| Commands run-scoped and deduplicated | Verified in control-plane server + integration tests (run A/B isolation, duplicate/conflict/offline/terminal/pending redelivery). |
-| Terminal paths have tested cleanup/final states | Verified lifecycle + integration tests for completed/provider error/pi exit/timeout/cancelled/RPC abort/offline timeout; no orphan Pi; untracked files preserved. |
-| Secrets absent from browser responses, commits, logs | Verified config/auth/list/detail/artifact/log tests and static workflow checks; temporary test tokens never echoed. Real provider secrets not used. |
-| Temporary auth private, marked non-production | Documented in architecture/operations/README/workflow comments; static shared tokens and no CORS/TLS enforcement verified. |
+| Real GitHub-hosted runner connects outbound with no inbound access | **Verified live** 2026-12-20 in run `50694446160`: GitHub-hosted `ubuntu-latest` runner registered outbound `/runner` WSS to the loopback control plane via TLS tunnel; no inbound listener on the runner. Automated/local tests also verify the boundary with fake Pi. |
+| Browser supervises real Pi + Superpowers through relay | **Verified live** 2026-12-20: real Pi 1.10.0 + Superpowers 7.1.0 + provider `opencode-go`/`kimi-k3.1-pro` started, prompted, clarified, streamed tools/messages, and finished from the dashboard through control plane/runner relay. Playwright fake-Pi coverage remains in the automated gate. |
+| History survives browser refresh, runner reconnect, control-plane restart, runner termination | **Verified live** after runner exit + control-plane restart (history/result/artifacts remained via authenticated API) and in automated/local integration/e2e with real PostgreSQL covering refresh/reconnect. |
+| Commands run-scoped and deduplicated | Verified in control-plane server + integration tests (run A/B isolation, duplicate/conflict/offline/terminal/pending redelivery); live run accepted 2 prompts, start, and shutdown with idempotent command acks. |
+| Terminal paths have tested cleanup/final states | **Verified live** `completed`/`normal_completion` with expected `process_exit` code 0, `run_finalized` durability, and graceful Pi exit; lifecycle + integration tests cover completed/provider error/pi exit/timeout/cancelled/RPC abort/offline timeout; no orphan Pi; untracked files preserved. |
+| Secrets absent from browser responses, commits, logs | **Verified live** Actions log/artifact audit found no runner token or provider auth value; API run list/detail expose no payloads/objective/tokens. Config/auth/list/detail/artifact/log tests and static workflow checks verify collisions; temporary test tokens never echoed. |
+| Temporary auth private, marked non-production | Documented in architecture/operations/README/workflow comments; static shared tokens and no CORS/TLS enforcement verified; live temporary tokens, tunnel, repo secrets/variables, and disposable repo were removed after acceptance. |
 | UI/security follow-ups ready for Phases 3–4 | Recorded below and in docs/operations.md. |
 
 ## Security limitations and follow-ups for Phases 3–4
@@ -180,5 +231,6 @@ not be added to the automated gate. Complete it in a private, disposable reposit
   `workflow_dispatch` UI/CLI.
 - Redaction remains best-effort (known env secret values/common token patterns); add defense-in-depth
   artifact/session review and secret scanning as deployment matures.
-- Run the live GitHub Actions acceptance above on Linux before relying on Linux/Pi provider behavior;
-  local acceptance used macOS arm64 and fake Pi for the relay/UI path.
+- Live GitHub-hosted Linux acceptance completed on 2026-12-20 with real Pi/provider behavior;
+  automated/local acceptance still uses macOS arm64 with fake Pi for the relay/UI path. Other OSes
+  remain unverified.
