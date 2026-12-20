@@ -50,6 +50,21 @@ Run `node packages/runner-bridge/dist/cli.js --help` for the authoritative list.
 | `--replay-buffer-events` | `2000` | Bounded event log count |
 | `--replay-buffer-bytes` | `8388608` | Bounded event log size |
 
+### Disposable target repository guidance
+
+When running manually with real Pi, create the disposable target **outside** this repository (for
+example `mktemp -d`) or run `git init` inside the copy before starting Pi. If the target lives inside
+this git worktree without its own `.git`, Pi/Superpowers git commands can resolve to this console
+repository and create branches/worktrees here. `scripts/live-smoke.ts` already copies the fixture to
+an OS temp directory.
+
+### Model selection
+
+The bridge does not override Pi's provider/model by default: it inherits Pi's local settings
+(`defaultProvider` / `defaultModel`, for example `opencode-go` / `kimi-k3.1-pro`). Pass
+`--provider <name> --model <pattern>` to the bridge CLI to override for one run. Check availability
+with `pi list-models` and readiness with `pi auth check --provider <name>`.
+
 Superpowers loading (no global Pi config mutation):
 
 ```bash

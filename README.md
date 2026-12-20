@@ -89,8 +89,10 @@ Alternatively pass a pinned Pi git package spec directly (Pi manages its tempora
 
 ### 2. Start the bridge against a disposable repository
 
-Copy `tests/fixtures/target-repo/` or use another harmless repository. Never point early experiments
-at a valuable working repository.
+Copy `tests/fixtures/target-repo/` to a temporary directory **outside this repository** (or run
+`git init` inside the copy) or use another harmless standalone git repository. If the target sits
+inside this worktree without its own `.git`, Pi/Superpowers git operations can resolve to this
+console repository. Never point early experiments at a valuable working repository.
 
 ```bash
 pnpm build

@@ -14,7 +14,8 @@ persistence, or Phase 2+ implementation was added.
 | Pi CLI | `1.10.0` (`pi --version`; managed install at `~/.local/bin/pi`) |
 | Superpowers | `7.1.0`, commit `522986dabe61efd8bee711a6ffe30df679cf6195` |
 | Superpowers loading | `./scripts/prepare-superpowers.sh` clones to git-ignored `.local/checkouts/superpowers`; Pi loads it with temporary `--extension <path>` (no global Pi settings changes) |
-| Model provider | Locally configured Pi provider/auth; credentials were not inspected or committed |
+| Model provider | `opencode-go`, model `kimi-k3.1-pro` (thinking level `high`) from Pi's local defaults; credentials were not inspected or committed |
+| Follow-up session notes | [phase-1-session-notes.md](phase-1-session-notes.md) records manual verification findings and fixes |
 | TypeScript | `5.9.3` |
 | React / React DOM / Vite | `19.3.1` / `19.3.1` / `8.4.4` |
 | Fastify / `@fastify/websocket` / `@fastify/static` | `5.12.10` / `11.3.8` / `11.0.0` |
@@ -97,6 +98,28 @@ git-ignored under `.local/live-evidence.*`.
 | Refresh during streaming | PASS (123ms) | Page reload reconnected, replayed prior brainstorming history and the active prompt, stayed streaming, long prompt appeared exactly once (no duplicate) |
 | Abort active run | PASS (24.9s total incl. post-abort reply) | Stop with clear-queue → Agent stopped, bridge still Connected, Pi PID alive, target repo unchanged; new prompt `Reply with exactly: OK` returned `OK` on the same session |
 | Shutdown | PASS (210ms) | Browser disconnected; server closed; captured Pi PID no longer exists; no page errors |
+
+## Manual operator verification (2026-12-20)
+
+The operator independently completed both the fake-Pi walkthrough and the real Pi + Superpowers
+walkthrough in the browser after the fixes below. Real sessions used Pi defaults: provider
+`opencode-go`, model `kimi-k3.1-pro`, thinking level `high` (confirmed in Pi `get_state` and session
+`model_change`/`thinking_level_change` entries; credentials not recorded).
+
+Follow-up fixes made and verified during this session:
+
+- Server buffers live broadcasts until a connection's first `resume` completes so reconnect streams
+  have no duplicate or out-of-order sequences (`8a742cd`, strengthened integration test).
+- Clear-queue checkbox restyled and augmented with a queued-count badge (`4180f93`).
+- Stop agent and clear-queue controls disabled unless status is `Agent streaming`; e2e now queues
+  real Steer/Follow-up messages and verifies clear-queue + Stop (`f992fe8`).
+- Manual target repo caveat documented below and in `docs/operations.md`: copy the disposable target
+  outside this git worktree (or `git init` inside it) because Pi/Superpowers git operations otherwise
+  resolve to the console repo.
+
+All automated gates were re-run after these changes: lint/typecheck pass, 75 unit tests pass, build
+passes, 5 integration tests pass, Playwright e2e passes. Full session context is in
+[phase-1-session-notes.md](phase-1-session-notes.md).
 
 ## Behavior observed differing from / refining docs
 
