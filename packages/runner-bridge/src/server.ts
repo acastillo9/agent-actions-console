@@ -8,6 +8,7 @@ import type { BridgeConfig } from "./config.js";
 import { LocalRun } from "./run.js";
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
+const MAX_BUFFERED_CLIENT_EVENTS = 5_000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
 export interface BridgeServerOptions {
@@ -21,7 +22,28 @@ interface ClientRecord {
   clientId: string;
   socket: WebSocket;
   alive: boolean;
+  active: boolean;
+  bufferedEvents: BridgeEvent[];
+  lastSentSequence: number;
   unsubscribe: () => void;
+}
+
+function isResumeMessage(raw: string | Uint8Array): boolean {
+  try {
+    const text =
+      typeof raw === "string"
+        ? raw
+        : new TextDecoder("utf-8", { fatal: false }).decode(raw);
+    if (text.length > 4_096) return false;
+    const parsed: unknown = JSON.parse(text);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      (parsed as Record<string, unknown>).type === "resume"
+    );
+  } catch {
+    return false;
+  }
 }
 
 function rawDataToBytes(data: unknown): Uint8Array | string {
@@ -189,6 +211,7 @@ export class BridgeServer {
 
       for (const [socket, client] of this.clients) {
         client.unsubscribe();
+        client.bufferedEvents = [];
         this.clients.delete(socket);
       }
 
@@ -221,16 +244,21 @@ export class BridgeServer {
     }
 
     const clientId = randomUUID();
-    const send = (event: BridgeEvent): void => {
-      this.sendEvent(socket, event);
-    };
-    const unsubscribe = this.run.subscribe(send);
     const record: ClientRecord = {
       clientId,
       socket,
       alive: true,
-      unsubscribe,
+      // Live delivery starts only after the first resume is replayed, so a
+      // reconnect can never interleave live broadcasts with older replay
+      // events or send the same sequence twice.
+      active: false,
+      bufferedEvents: [],
+      lastSentSequence: 0,
+      unsubscribe: () => undefined,
     };
+    record.unsubscribe = this.run.subscribe((event) => {
+      this.deliverEvent(record, event);
+    });
     this.clients.set(socket, record);
 
     this.sendEvent(socket, this.run.createConnectionStateEvent());
@@ -242,9 +270,15 @@ export class BridgeServer {
     socket.on("message", (data: unknown) => {
       if (this.closing) return;
       const raw = rawDataToBytes(data);
+      if (!record.active && !isResumeMessage(raw)) {
+        // Commands other than a valid resume (including malformed first
+        // messages) activate delivery immediately so their ack/error is sent.
+        this.activateClient(record);
+      }
       this.run
         .handleClientMessage(raw, {
-          sendDirect: (event: BridgeEvent) => this.sendEvent(socket, event),
+          sendDirect: (event: BridgeEvent) => this.sendEventToRecord(record, event),
+          completeResume: () => this.activateClient(record),
         })
         .catch(() => undefined);
     });
@@ -252,10 +286,41 @@ export class BridgeServer {
     const cleanup = (): void => {
       if (!this.clients.has(socket)) return;
       this.clients.delete(socket);
-      unsubscribe();
+      record.bufferedEvents = [];
+      record.unsubscribe();
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
+  }
+
+  private deliverEvent(record: ClientRecord, event: BridgeEvent): void {
+    if (!record.active) {
+      if (record.bufferedEvents.length >= MAX_BUFFERED_CLIENT_EVENTS) {
+        record.bufferedEvents.shift();
+      }
+      record.bufferedEvents.push(event);
+      return;
+    }
+    this.sendEventToRecord(record, event);
+  }
+
+  private sendEventToRecord(record: ClientRecord, event: BridgeEvent): void {
+    if (event.sequence > 0) {
+      if (event.sequence <= record.lastSentSequence) return;
+      record.lastSentSequence = event.sequence;
+    }
+    this.sendEvent(record.socket, event);
+  }
+
+  private activateClient(record: ClientRecord): void {
+    if (record.active) return;
+    record.active = true;
+    const buffered = record.bufferedEvents;
+    record.bufferedEvents = [];
+    buffered.sort((a, b) => a.sequence - b.sequence);
+    for (const event of buffered) {
+      this.sendEventToRecord(record, event);
+    }
   }
 
   private sendEvent(socket: WebSocket, event: BridgeEvent): void {

@@ -124,10 +124,11 @@ understanding of an active run.
 
 - Every logged event is appended to the bounded `EventLog` before broadcast. The browser sends
   `resume { afterSequence, runId? }` on every socket open.
-- The bridge replays only events with `sequence > afterSequence` directly to the requesting client,
-  then appends the `resume` acknowledgement. A cursor before the retained window, a run change, or a
-  cursor ahead triggers a connection-scoped `replay_gap` event so the client resets to the retained
-  baseline.
+- Each new connection buffers live broadcasts until its first `resume` is processed. The bridge
+  replays only events with `sequence > afterSequence` in order, then activates live delivery and
+  flushes only buffered events newer than the last replayed sequence, so the wire stream has no
+  replay gaps or duplicates. A cursor before the retained window, a run change, or a cursor ahead
+  triggers a connection-scoped `replay_gap` event so the client resets to the retained baseline.
 - The browser `EventSequencer` buffers out-of-order live events, drops duplicates, and emits strict
   sequence order to the reducer. Replay is idempotent; refreshing the page starts from cursor 0 and
   rebuilds state from the retained log.

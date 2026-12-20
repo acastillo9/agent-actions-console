@@ -10,6 +10,12 @@ import type { PiExtensionUiResponse } from "./pi/types.js";
 
 export interface CommandClientContext {
   sendDirect: (event: BridgeEvent) => void;
+  /**
+   * Called once replay has been sent (or when a malformed resume fails) so the
+   * server can activate live delivery and flush buffered events without
+   * duplicating anything replayed.
+   */
+  completeResume?: () => void;
 }
 
 export interface CommandHost {

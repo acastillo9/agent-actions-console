@@ -194,6 +194,9 @@ export class LocalRun implements CommandHost {
         parsed.error.code,
         parsed.error.message,
       );
+      // A malformed first message (for example a bad resume) must still reach
+      // the client; activation flushes the buffered error event.
+      client?.completeResume?.();
       return;
     }
     await this.enqueueCommand(parsed.command, client);
@@ -408,6 +411,8 @@ export class LocalRun implements CommandHost {
       for (const event of replay.events) {
         client.sendDirect(event);
       }
+      // Replay is complete: allow live events and the resume ack to flow.
+      client.completeResume?.();
     }
 
     return {
@@ -502,6 +507,7 @@ export class LocalRun implements CommandHost {
           "DUPLICATE_COMMAND_ID",
           "commandId was already used for a different command",
         );
+        if (command.type === "resume") client?.completeResume?.();
         return;
       }
       if (previous.ok) {
@@ -522,6 +528,7 @@ export class LocalRun implements CommandHost {
             : {}),
         });
       }
+      if (command.type === "resume") client?.completeResume?.();
       return;
     }
 
@@ -537,6 +544,7 @@ export class LocalRun implements CommandHost {
         commandType: command.type,
         ...(data !== undefined ? { data } : {}),
       });
+      if (command.type === "resume") client?.completeResume?.();
       if (command.type === "shutdown") {
         this.onShutdownRequested?.();
       }
@@ -554,6 +562,7 @@ export class LocalRun implements CommandHost {
         message: mapped.message,
         ...(mapped.details !== undefined ? { details: mapped.details } : {}),
       });
+      if (command.type === "resume") client?.completeResume?.();
     }
   }
 

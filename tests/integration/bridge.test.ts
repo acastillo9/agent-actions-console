@@ -400,6 +400,9 @@ describe("local bridge integration", () => {
     expect(pidExists(pid)).toBe(true);
 
     const client2 = await ctx.connect();
+    // Deliberately let live broadcasts accumulate before resume so the server
+    // has to buffer/dedupe them against the replay window.
+    await new Promise((resolve) => setTimeout(resolve, 120));
     const resumeAck = await client2.request({
       type: "resume",
       afterSequence: cursorBeforeDisconnect,
@@ -412,6 +415,10 @@ describe("local bridge integration", () => {
     ).toBe(true);
     const reconnectSequences = loggedSequences(client2);
     expect(new Set(reconnectSequences).size).toBe(reconnectSequences.length);
+    expect(reconnectSequences[0]).toBe(cursorBeforeDisconnect + 1);
+    for (let i = 1; i < reconnectSequences.length; i += 1) {
+      expect(reconnectSequences[i]).toBe((reconnectSequences[i - 1] ?? 0) + 1);
+    }
 
     const abortAfter = client2.events.length;
     const abort = await client2.request({ type: "abort", clearQueue: true });
