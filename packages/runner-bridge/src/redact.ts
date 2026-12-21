@@ -9,14 +9,29 @@ const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: "[REDACTED]" },
   { pattern: /\bglpat-[A-Za-z0-9_-]{10,}\b/g, replacement: "[REDACTED]" },
   { pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\baac_rs_[A-Za-z0-9_-]{16,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\baac_os_[A-Za-z0-9_-]{16,}\b/g, replacement: "[REDACTED]" },
+  {
+    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replacement: "[REDACTED]",
+  },
   { pattern: /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, replacement: "$1[REDACTED]" },
   {
     pattern: /(Authorization["']?\s*[:=]\s*["']?)(?:Bearer\s+)?[^\s"',}]+/gi,
     replacement: "$1[REDACTED]",
   },
   {
-    pattern: /(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd)(["']?\s*[:=]\s*["']?)[^\s"',}]+/gi,
+    pattern: /(aac_operator_session|aac_oauth_state|set-cookie|cookie)(["']?\s*[:=]\s*["']?)[^\s"',;]+/gi,
     replacement: "$1$2[REDACTED]",
+  },
+  {
+    pattern: /(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|session[_-]?secret|private[_-]?key|secret|password|passwd)(["']?\s*[:=]\s*["']?)[^\s"',}]+/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+  {
+    pattern:
+      /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
+    replacement: "[REDACTED]",
   },
 ];
 

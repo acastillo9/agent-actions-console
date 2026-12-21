@@ -117,6 +117,10 @@ export class PiRpcClient {
     return this.process.pid;
   }
 
+  getPendingRequestCount(): number {
+    return this.pending.size;
+  }
+
   get hasExited(): boolean {
     return this.process.hasExited;
   }

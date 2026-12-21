@@ -32,6 +32,7 @@ export interface CommandHost {
   ): Promise<unknown>;
   ping(nonce: string | undefined): Promise<unknown>;
   shutdown(): Promise<unknown>;
+  checkpoint(reason?: string): Promise<unknown>;
 }
 
 export class RunCommandError extends Error {
@@ -102,5 +103,7 @@ export async function executeCommand(
       return host.ping(command.nonce);
     case "shutdown":
       return host.shutdown();
+    case "checkpoint":
+      return host.checkpoint(command.reason);
   }
 }

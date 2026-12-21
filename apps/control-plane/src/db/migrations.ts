@@ -86,6 +86,163 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX commands_run_state_idx ON commands (run_id, state);
     `,
   },
+  {
+    id: 2,
+    name: "phase4_auth_dispatch_checkpoints_audit",
+    sql: `
+      ALTER TABLE runs ALTER COLUMN github_run_id DROP NOT NULL;
+      ALTER TABLE runs ALTER COLUMN github_run_attempt DROP NOT NULL;
+      ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_run_attempt_unique;
+      DROP INDEX IF EXISTS runs_run_attempt_unique_idx;
+      CREATE UNIQUE INDEX runs_run_attempt_unique_idx
+        ON runs (repository_id, github_run_id, github_run_attempt)
+        WHERE github_run_id IS NOT NULL;
+      ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_status_check;
+      ALTER TABLE runs ADD CONSTRAINT runs_status_check CHECK (status IN (
+        'queued','runner_connecting','ready','waiting_for_input','running',
+        'disconnected','completed','failed','cancelled','checkpointed'
+      ));
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_request_id uuid;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_state text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_error text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS created_by text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_ref text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_sha text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_from_run_id uuid;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_from_checkpoint_id uuid;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_answer text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_answer_delivered_at timestamptz;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS cancel_requested_at timestamptz;
+
+      CREATE TABLE operator_sessions (
+        id uuid PRIMARY KEY,
+        token_hash text NOT NULL UNIQUE,
+        github_user_id bigint NOT NULL,
+        github_login text NOT NULL,
+        oauth_token_encrypted text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        last_seen_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        revoked_at timestamptz,
+        rotated_from uuid
+      );
+      CREATE INDEX operator_sessions_expires_idx ON operator_sessions (expires_at);
+
+      CREATE TABLE oauth_states (
+        state_hash text PRIMARY KEY,
+        nonce_cookie_hash text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        consumed_at timestamptz
+      );
+      CREATE INDEX oauth_states_expires_idx ON oauth_states (expires_at);
+
+      CREATE TABLE runner_sessions (
+        id uuid PRIMARY KEY,
+        token_hash text NOT NULL UNIQUE,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        repository_id bigint NOT NULL,
+        github_run_id bigint,
+        github_run_attempt integer,
+        issued_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        revoked_at timestamptz,
+        grace_until timestamptz,
+        oidc_jti_hash text
+      );
+      CREATE INDEX runner_sessions_run_idx ON runner_sessions (run_id);
+
+      CREATE TABLE oidc_replays (
+        jti_hash text PRIMARY KEY,
+        token_hash text NOT NULL UNIQUE,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX oidc_replays_expires_idx ON oidc_replays (expires_at);
+
+      CREATE TABLE audit_log (
+        id bigserial PRIMARY KEY,
+        occurred_at timestamptz NOT NULL DEFAULT now(),
+        actor_type text NOT NULL,
+        actor_id text,
+        actor_login text,
+        run_id uuid,
+        action text NOT NULL,
+        target text,
+        result text NOT NULL,
+        correlation_id text,
+        details jsonb NOT NULL DEFAULT '{}'::jsonb
+      );
+      CREATE INDEX audit_log_occurred_idx ON audit_log (occurred_at DESC);
+      CREATE INDEX audit_log_run_idx ON audit_log (run_id, occurred_at DESC);
+      CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'audit_log is append-only';
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER audit_log_append_only_trigger
+        BEFORE UPDATE OR DELETE ON audit_log
+        FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();
+
+      CREATE TABLE dispatch_requests (
+        id uuid PRIMARY KEY,
+        idempotency_key text NOT NULL,
+        actor_id text NOT NULL,
+        request_hash text NOT NULL,
+        state text NOT NULL CHECK (state IN ('pending','dispatched','failed','cancelled')),
+        repository_owner text NOT NULL,
+        repository_name text NOT NULL,
+        repository_id bigint,
+        workflow_ref text NOT NULL,
+        request jsonb NOT NULL,
+        run_id uuid,
+        github_run_id bigint,
+        github_run_attempt integer,
+        error text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (actor_id, idempotency_key)
+      );
+      CREATE INDEX dispatch_requests_actor_created_idx
+        ON dispatch_requests (actor_id, created_at DESC);
+      CREATE INDEX dispatch_requests_repo_state_idx
+        ON dispatch_requests (repository_owner, repository_name, state);
+
+      CREATE TABLE checkpoints (
+        id uuid PRIMARY KEY,
+        source_run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        repository_owner text,
+        repository_name text,
+        repository_id bigint,
+        base_sha text NOT NULL,
+        head_sha text NOT NULL,
+        branch text NOT NULL,
+        session_id text,
+        session_leaf_id text,
+        session_file_name text,
+        summary jsonb NOT NULL,
+        status text NOT NULL DEFAULT 'available'
+          CHECK (status IN ('available','restored','expired','revoked')),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        restored_by_run_id uuid,
+        restored_at timestamptz
+      );
+      CREATE INDEX checkpoints_source_run_idx ON checkpoints (source_run_id, created_at DESC);
+      CREATE INDEX checkpoints_expires_idx ON checkpoints (expires_at);
+
+      CREATE TABLE checkpoint_artifacts (
+        checkpoint_id uuid NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        bytes bigint NOT NULL CHECK (bytes >= 0),
+        sha256 text NOT NULL,
+        storage_key text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (checkpoint_id, name)
+      );
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

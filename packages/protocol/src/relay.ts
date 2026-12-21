@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CHECKPOINT_LIMITS, CheckpointSummarySchema } from "./checkpoint.js";
 import { PROTOCOL_VERSION } from "./commands.js";
 import type { BridgeEvent } from "./events.js";
 import { RELAY_LIMITS } from "./finalized.js";
@@ -22,6 +23,7 @@ export const CONTROL_RUN_STATUSES = [
   "completed",
   "failed",
   "cancelled",
+  "checkpointed",
 ] as const;
 export type ControlRunStatus = (typeof CONTROL_RUN_STATUSES)[number];
 
@@ -29,6 +31,7 @@ export const TERMINAL_RUN_STATUSES: ReadonlySet<ControlRunStatus> = new Set<Cont
   "completed",
   "failed",
   "cancelled",
+  "checkpointed",
 ]);
 
 export function isTerminalRunStatus(status: ControlRunStatus): boolean {
@@ -50,14 +53,34 @@ export interface RunnerRegistration {
   githubRunAttempt: number;
   /** Stable control-plane run id. Omitted on first registration, supplied on reconnect. */
   runId?: string;
+  /** Pending control-plane run id supplied by browser dispatch for correlation. */
+  controlPlaneRunId?: string;
   ref: string;
   sha: string;
+  /** Workflow ref/SHA bound to GitHub OIDC claims (distinct from target ref/SHA). */
+  workflowRef?: string;
+  workflowSha?: string;
   target?: string;
   objective?: string;
   model?: string;
   executionMode?: ExecutionMode;
   lastAckedSequence?: number;
 }
+
+export interface CheckpointResumeDescriptor {
+  checkpoint: z.infer<typeof CheckpointSummarySchema>;
+  pendingAnswer: string | null;
+}
+
+export const CheckpointResumeDescriptorSchema = z
+  .object({
+    checkpoint: CheckpointSummarySchema,
+    pendingAnswer: z
+      .string()
+      .max(CHECKPOINT_LIMITS.maxPendingAnswerChars)
+      .nullable(),
+  })
+  .strict();
 
 export type RelayErrorCode =
   | "INVALID_FRAME"
@@ -87,6 +110,8 @@ export type ControlToRunnerFrame =
       runId: string;
       lastPersistedSequence: number;
       heartbeatIntervalMs: number;
+      sessionToken?: string;
+      resume?: CheckpointResumeDescriptor;
     }
   | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_event_ack"; sequence: number }
   | {
@@ -117,12 +142,23 @@ const runnerRegistrationSchema = z
     githubRunId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     githubRunAttempt: z.number().int().positive().max(10_000),
     runId: z.string().uuid().optional(),
+    controlPlaneRunId: z.string().uuid().optional(),
     ref: z
       .string()
       .min(1)
       .max(RELAY_LIMITS.maxRefChars)
       .regex(/^[A-Za-z0-9._/-]+$/, "ref must not contain whitespace or control characters"),
     sha: z.string().regex(/^[0-9a-f]{7,64}$/, "sha must be a lowercase hex git commit"),
+    workflowRef: z
+      .string()
+      .min(1)
+      .max(RELAY_LIMITS.maxRefChars)
+      .regex(/^[A-Za-z0-9._/-]+$/, "workflowRef must not contain whitespace or control characters")
+      .optional(),
+    workflowSha: z
+      .string()
+      .regex(/^[0-9a-f]{7,64}$/, "workflowSha must be a lowercase hex git commit")
+      .optional(),
     target: z.string().max(512).optional(),
     objective: z.string().max(RELAY_LIMITS.maxObjectiveChars).optional(),
     model: z.string().max(128).optional(),
@@ -181,6 +217,11 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       runId: z.string().uuid(),
       lastPersistedSequence: z.number().int().min(0),
       heartbeatIntervalMs: z.number().int().min(10).max(600_000),
+      sessionToken: z
+        .string()
+        .regex(/^aac_rs_[A-Za-z0-9_-]{32,128}$/, "runner session token has an invalid format")
+        .optional(),
+      resume: CheckpointResumeDescriptorSchema.optional(),
     })
     .strict(),
   z

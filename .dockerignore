@@ -1,0 +1,13 @@
+.git
+.github
+.local
+.agent-actions-console
+node_modules
+**/node_modules
+**/dist
+docs
+tests
+scripts
+.env*
+*.log
+.DS_Store

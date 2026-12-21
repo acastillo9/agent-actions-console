@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { detectConsoleMode, logoutOperator } from "./api/runs";
+import {
+  detectConsoleMode,
+  getSession,
+  logoutOperator,
+  type OperatorSessionInfo,
+} from "./api/runs";
 import { Login } from "./components/Login";
 import { LocalConsole } from "./pages/LocalConsole";
 import { RunDetail } from "./pages/RunDetail";
@@ -25,6 +30,7 @@ function usePathname(): [string, (path: string) => void] {
 
 export function App() {
   const [mode, setMode] = useState<Mode>("loading");
+  const [session, setSession] = useState<OperatorSessionInfo | null>(null);
   const [pathname, navigate] = usePathname();
 
   useEffect(() => {
@@ -34,6 +40,7 @@ export function App() {
       if (result.mode === "local") {
         setMode("local");
       } else {
+        setSession(result.session);
         setMode(result.authenticated ? "ready" : "auth");
       }
     });
@@ -51,7 +58,18 @@ export function App() {
   }
   if (mode === "local") return <LocalConsole />;
   if (mode === "auth") {
-    return <Login onAuthenticated={() => setMode("ready")} />;
+    return (
+      <Login
+        authMode={session?.authMode ?? "token"}
+        {...(session?.loginUrl !== undefined ? { loginUrl: session.loginUrl } : {})}
+        onAuthenticated={() => {
+          void getSession()
+            .then((info) => setSession(info))
+            .catch(() => undefined);
+          setMode("ready");
+        }}
+      />
+    );
   }
 
   const runMatch = RUN_PATH.exec(pathname);
@@ -61,13 +79,16 @@ export function App() {
       <RunDetail
         key={runId}
         runId={runId}
+        session={session}
         onBack={() => navigate("/")}
+        onOpenRun={(id) => navigate(`/runs/${id}`)}
         onUnauthorized={() => setMode("auth")}
       />
     );
   }
   return (
     <RunList
+      session={session}
       onOpen={(id) => navigate(`/runs/${id}`)}
       onUnauthorized={() => setMode("auth")}
       onLogout={async () => {
@@ -76,6 +97,7 @@ export function App() {
         } catch {
           // Clearing the local view is still safe if the network call fails.
         }
+        setSession(null);
         setMode("auth");
       }}
     />

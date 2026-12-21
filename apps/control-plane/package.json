@@ -14,7 +14,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/cli.ts",
     "start": "node dist/cli.js",
-    "test": "vitest run --config ../../vitest.config.ts apps/control-plane/test"
+    "test": "vitest run --config ../../vitest.config.ts apps/control-plane/test",
+    "test:security": "vitest run --config ../../vitest.config.ts apps/control-plane/test/security"
   },
   "dependencies": {
     "@agent-actions-console/protocol": "workspace:*",

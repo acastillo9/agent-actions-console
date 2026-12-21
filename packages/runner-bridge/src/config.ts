@@ -33,6 +33,7 @@ export interface BridgeConfig {
   executionMode: ExecutionMode;
   finishPublishEnabled: boolean;
   companionExtensionConfigured: boolean;
+  checkpointSettleTimeoutMs: number;
 }
 
 export interface BridgeConfigInput {
@@ -57,6 +58,7 @@ export interface BridgeConfigInput {
   executionMode?: string;
   finishPublishEnabled?: boolean;
   companionExtensionConfigured?: boolean;
+  checkpointSettleTimeoutMs?: number;
 }
 
 const DEFAULTS = {
@@ -70,6 +72,7 @@ const DEFAULTS = {
   replayBufferBytes: EVENT_LIMITS.maxReplayBytes,
   executionMode: "inline" as ExecutionMode,
   finishPublishEnabled: false,
+  checkpointSettleTimeoutMs: 15_000,
 } as const;
 
 /** Detects whether the configured extensions include our companion package. */
@@ -236,6 +239,12 @@ export function createBridgeConfig(
     finishPublishEnabled: input.finishPublishEnabled === true,
     companionExtensionConfigured:
       input.companionExtensionConfigured ?? detectCompanionExtension(extensions),
+    checkpointSettleTimeoutMs: requireInteger(
+      "checkpointSettleTimeoutMs",
+      input.checkpointSettleTimeoutMs ?? DEFAULTS.checkpointSettleTimeoutMs,
+      10,
+      300_000,
+    ),
   };
 
   const provider = optionalToken("provider", input.provider);
@@ -260,8 +269,14 @@ export function createBridgeConfig(
  * Fixed argument array for `pi --mode rpc`. No shell interpolation, no browser input.
  * `--no-session` is intentionally never used so sessions remain inspectable.
  */
-export function buildPiArgs(config: BridgeConfig): string[] {
+export function buildPiArgs(
+  config: BridgeConfig,
+  options: { sessionFile?: string } = {},
+): string[] {
   const args = ["--mode", "rpc", "--session-dir", config.sessionDir];
+  if (options.sessionFile !== undefined) {
+    args.push("--session", options.sessionFile);
+  }
   if (config.sessionName !== undefined) args.push("--name", config.sessionName);
   if (config.provider !== undefined) args.push("--provider", config.provider);
   if (config.model !== undefined) args.push("--model", config.model);
@@ -290,6 +305,7 @@ const VALUE_FLAGS = new Map<string, keyof BridgeConfigInput>([
   ["--replay-buffer-events", "replayBufferEvents"],
   ["--replay-buffer-bytes", "replayBufferBytes"],
   ["--execution-mode", "executionMode"],
+  ["--checkpoint-settle-timeout-ms", "checkpointSettleTimeoutMs"],
 ]);
 
 const NUMERIC_FLAGS = new Set<keyof BridgeConfigInput>([
@@ -301,6 +317,7 @@ const NUMERIC_FLAGS = new Set<keyof BridgeConfigInput>([
   "startupTimeoutMs",
   "replayBufferEvents",
   "replayBufferBytes",
+  "checkpointSettleTimeoutMs",
 ]);
 
 export function getUsage(): string {
@@ -329,6 +346,7 @@ Options:
   --replay-buffer-bytes <n>     Replay buffer max bytes (default: ${DEFAULTS.replayBufferBytes})
   --execution-mode <mode>       Workflow execution mode metadata: inline|subagent (default: inline)
   --allow-finish-publish        Explicitly allow finish Push/create PR options (default: disabled)
+  --checkpoint-settle-timeout-ms <ms>  Wait for agent_settled before checkpointing (default: ${DEFAULTS.checkpointSettleTimeoutMs})
   --help                        Show this help
 
 Limits: command <= ${LIMITS.maxCommandBytes} bytes, message <= ${LIMITS.maxMessageChars} chars.

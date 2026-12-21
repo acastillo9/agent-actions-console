@@ -1,23 +1,27 @@
 # Agent Actions Console
 
-A loopback-only browser console for supervising a long-lived coding agent process over a structured
-protocol. Phase 1 implements the **Pi runtime adapter** and a reusable console foundation; Superpowers
-is loaded as an optional pinned Pi package, so the same bridge and UI contracts can support other
-workflows (or, later, other agent runtime adapters) without changing the browser protocol.
+A browser console for supervising a long-lived coding agent process over a structured protocol.
+Phase 1 implements the **Pi runtime adapter**, the reusable console foundation, and a loopback-only
+bridge; Superpowers is loaded as an optional pinned Pi package. Phase 2 adds a PostgreSQL-backed
+control plane and outbound runner relay for trusted `workflow_dispatch` GitHub Actions jobs. Phase
+3 adds Superpowers-aware workflow projections with explicit evidence sources, a companion Pi
+extension for reporting/approvals, and safe explicit execution-mode/finish controls. Phase 4 adds
+production hardening: GitHub OIDC runner identity, GitHub OAuth operator sessions/roles,
+least-privilege GitHub App browser dispatch/cancel, per-action authorization, append-only audit,
+centralized limits/redaction, content-free metrics, retention with an encrypted local artifact
+store, and safe-boundary cross-run checkpoint/resume. Production is a containerized single-node
+deployment behind TLS; multi-instance HA is out of scope. See
+[docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md),
+[docs/operations.md](docs/operations.md), and
+[docs/verification/phase-4.md](docs/verification/phase-4.md).
 
-> **Phase 3 status:** private proof-of-concept. Phase 1's loopback Pi RPC bridge/console and Phase 2's
-> PostgreSQL control plane/outbound runner relay/dashboard are preserved; Phase 3 adds structured
-> Superpowers workflow projections with explicit evidence sources, a companion Pi extension for
-> reporting/approvals, safe bounded artifact/task/review/test/diff views, and explicit
-> execution-mode/finish decision controls. Temporary shared tokens are non-production and must not be
-> exposed publicly. Phase 4 (OIDC/OAuth, GitHub App dispatch, HA) is out of scope. See
-> [docs/architecture.md](docs/architecture.md) for trust boundaries,
-> [docs/operations.md](docs/operations.md) for deployment/operations, and
-> [docs/verification/phase-1.md](docs/verification/phase-1.md) /
-> [docs/verification/phase-2.md](docs/verification/phase-2.md) /
-> [docs/verification/phase-3.md](docs/verification/phase-3.md) for evidence and limitations.
+> **Security status:** production fails closed on shared Phase 2 tokens, insecure URLs, missing
+> GitHub auth/App/OIDC/allowlists/encryption keys, and anonymous operator paths. Local/test mode
+> retains shared tokens only as a non-production fixture path. Redaction is best-effort and does
+> not claim complete secret detection. Never expose dev-token mode or point runs at untrusted or
+> valuable repositories.
 
-## Pinned versions (Phase 1 acceptance)
+## Pinned versions
 
 | Component | Version |
 |---|---|
@@ -32,26 +36,24 @@ workflows (or, later, other agent runtime adapters) without changing the browser
 | Zod / Vitest | 4.6.7 / 5.1.2 |
 | Playwright | 1.66.1 |
 
-Dependencies are pinned exactly in `package.json` and `pnpm-lock.yaml`. Pi and Superpowers are pinned
-externally by CLI/package version and commit hash respectively.
+Dependencies are pinned exactly in `package.json` and `pnpm-lock.yaml`; Pi and Superpowers are
+pinned by exact version/commit.
 
 ## Install
 
 ```bash
-# Use the repo-pinned Node version (nvm shown; any Node >= 22.19 supported by the stack works)
 nvm use
-
-# Enable corepack if needed: corepack enable
+corepack enable   # if needed
 pnpm install
-
-# Needed once for the browser end-to-end test
 pnpm --filter @agent-actions-console/web exec playwright install chromium
 ```
 
 ## Verification gate
 
-Every command below runs without a paid model call. PostgreSQL must be reachable (defaults to
-`postgres://127.0.0.1:5432/postgres`; override with `TEST_DATABASE_URL` for the control-plane tests):
+Run with Node 22.23.1. Automated tests make no paid model calls and use `tests/fixtures/fake-pi.ts`,
+disposable target repository copies, temporary PostgreSQL databases, and generated OIDC/App keys
+with a local fake GitHub API server for security tests. PostgreSQL must be reachable (default
+`postgres://127.0.0.1:5432/postgres`; override `TEST_DATABASE_URL`).
 
 ```bash
 pnpm lint
@@ -60,86 +62,105 @@ pnpm test
 pnpm build
 pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
-```
-
-Phase 2/3 also document these focused gates:
-
-```bash
 pnpm --filter control-plane test
 pnpm --filter runner-bridge test:remote
 pnpm --filter runner-bridge test:superpowers
 pnpm --filter pi-extension test
+pnpm --filter control-plane test:security
+pnpm --filter runner-bridge test:security
+pnpm test:integration -- security
+pnpm test:integration -- resume
 ```
 
 What the suites cover:
 
-- `packages/protocol/test/`: command/event validation, limits, error codes, raw byte parsing.
+- `packages/protocol/test/`: command/event/relay/checkpoint/workflow validation, limits, error
+  codes, raw byte parsing.
 - `packages/runner-bridge/test/`: strict JSONL codec, bounded event log, redaction, config
-  validation, Pi process/client/session lifecycle against `tests/fixtures/fake-pi.ts` (argv/cwd,
-  prompt acceptance vs completion, out-of-order/duplicate responses, abort/retry/settled, crashes,
-  graceful shutdown with SIGTERM/SIGKILL escalation, no orphan processes).
-- `packages/runner-bridge/test/superpowers/`: workflow projector determinism/conflicts/evidence,
-  cancellation/timeout non-approval, dialog correlation, plan/ledger parser malformed/duplicate
-  cases, artifact collector traversal/symlink/oversized/binary/redaction/count limits, read-only Git
-  status/diff fixtures (rename/binary/large/empty/non-root), and full fake-Pi workflow runtime.
-- `packages/pi-extension/test/`: companion tool argument/path validation, all dialog types and
-  cancellation/timeout non-approval, context injection/compaction durability, safety guard for
-  push/PR/merge/cleanup commands, and pinned Pi 1.10.0 contract test when available.
-- `apps/web/src/**/*.test.ts(x)`: idempotent reducer, delta -> authoritative replacement, replay
-  dedupe, every dialog shape, composer streaming choice, text-only render safety, workflow
-  projection/artifact/approval/finish/task/review/verification/diff views, XSS/javascript/remote
-  image safety, caps/truncation, keyboard/accessible controls.
-- `apps/control-plane/test/`: strict config/auth, empty-database migrations, PostgreSQL run/event/
-  command repositories, concurrent sequence uniqueness, offline finalization, relay authentication,
-  event persistence/replay across restart, bounded pagination, duplicate/hijack rejection, command
-  routing/idempotent redelivery, heartbeat half-open detection, and slow-operator backpressure.
-- `packages/runner-bridge/test/remote/`: remote URL/token/identity validation, outbox retry/resync/
-  bounds, bounded redacted artifact manifests, lifecycle normal/provider-error/pi-exit/abort/timeout/
-  cancellation paths with untracked-file preservation, and reconnecting/half-open client behavior.
-- `tests/integration/`: real Fastify/WebSocket bridge with fake Pi plus real PostgreSQL control plane
-  + outbound remote runner covering streaming, dialogs, hydration/replay, reconnect, commands,
-  completion/result durability, cancellation signal handling, secret redaction, and the full Phase 3
-  fake-Pi workflow (design/plan approvals -> tasks/review/verification -> finish PR -> durable
-  restart replay/projection rebuild, no branch/PR/merge side effects).
-- `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/Superpowers,
-  minimal permissions, lockfile installs, no secret/input shell interpolation, bounded artifact upload,
-  and no automatic push/PR behavior.
-- `apps/web/e2e/`: Phase 1 loopback console plus control-plane login/run list/run detail, dialog,
-  refresh/hydration/reconnect, abort, completion/result, durable history after runner exit, and the
-  Phase 3 dashboard full workflow including keyboard approval, safe artifact rendering, tabs,
-  finish PR choice, refresh replay, and final result.
+  validation, Pi process/client/session lifecycle against fake Pi; remote registration/outbox/
+  lifecycle/client reconnect; Superpowers projector/parsers/collector/read-only Git status; Phase 4
+  security tests for redaction canaries, OIDC token requests, bounded Git/session checkpoint
+  capture/restore, corruption/conflict/incompatible wrong-repo fail-closed behavior, safe-boundary
+  refusal for active tools/dialogs/unsettled agents, deadline/awaiting-human timeouts, and resume
+  verification with once-only pending answer delivery.
+- `packages/pi-extension/test/`: companion tool validation, all dialog types/no auto-approval,
+  timeout/cancel non-approval, context injection/compaction, safety guard, pinned Pi 1.10.0
+  contract.
+- `apps/control-plane/test/`: strict config/auth/migrations/repositories/relay; Phase 4 security
+  tests for production fail-closed config, OIDC signature/claims/substitution/replay/session
+  revocation, OAuth session/state/rotation/permission cache, encrypted artifact store/key rotation,
+  central redaction, append-only audit/retention purge.
+- `apps/web/src/**/*.test.ts(x)`: reducer idempotence/delta/replay, dialogs, composer, text-only
+  render safety, workflow/approval/finish/task/review/verification/diff views, XSS/remote image
+  safety, CheckpointCard/NewRun/Login UI.
+- `tests/integration/`: real Fastify/WebSocket bridge; real PostgreSQL control plane + outbound
+  remote runner + fake Pi covering streaming/dialogs/replay/commands/completion/cancellation/secret
+  redaction/Phase 3 workflow; Phase 4 `security.test.ts` covering OAuth roles/cross-repo/access
+  removal/CSRF/state/rotation/logout/approval audit, OIDC substitution/replay/attempt
+  takeover/session reconnect/revocation/no token leaks, App dispatch/idempotency/correlation/cancel
+  vs abort/timeouts/rate/concurrency limits, central redaction canaries, retention artifact
+  deletion, flooding isolation, bounded-memory load/reconnect replay, and `pg_dump`/`pg_restore` +
+  artifact backup/key-rotation/session-revocation drills; `resume.test.ts` covering real
+  checkpoint/resume workflow dispatch, encrypted artifact storage, Git/session verification,
+  once-only answer delivery, lineage/immutable history, no repeated side effects, and end-to-end
+  deadline/awaiting-human timeouts.
+- `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/
+  Superpowers, contents read + id-token write only, no static runner token, no input/secret shell
+  interpolation, bounded artifact upload, no automatic push/PR.
+- `apps/web/e2e/`: Phase 1 loopback console, Phase 2 control plane login/run list/detail/replay/
+  completion/logout, Phase 3 dashboard full workflow.
 
-## Run locally
+## Production deployment (reference)
 
-### 1. Prepare a pinned Superpowers checkout
+Production is **single-node containerized**: one control-plane container, PostgreSQL 18.7, a
+TLS/WSS-terminating Caddy proxy, and a private encrypted artifact volume. See
+[deploy/env.production.example](deploy/env.production.example) and
+[docs/operations.md](docs/operations.md).
 
-Superpowers is not forked. It is cloned at an exact commit into a git-ignored directory and loaded by
-Pi using its temporary-package mechanism (`--extension <path>`); global Pi configuration is not
-modified.
+```bash
+cp deploy/env.production.example .env.production   # fill privately; never commit
+# export POSTGRES_PASSWORD, PUBLIC_URL, PUBLIC_DOMAIN (or use a private env file)
+docker compose up -d --build
+```
+
+Configure:
+
+- **Operator GitHub OAuth/App** (`GITHUB_OAUTH_CLIENT_ID/SECRET`) and `SESSION_SECRET`. Login uses
+  `HttpOnly; SameSite=Strict; Secure` opaque sessions; roles are derived per repository from
+  current GitHub permission with bounded caching plus optional explicit
+  `APPROVER_GITHUB_LOGINS`/`ADMIN_GITHUB_LOGINS`. Shared token login is disabled in production.
+- **Runner GitHub OIDC** (`GITHUB_OIDC_AUDIENCE` matching repository variable
+  `CONTROL_PLANE_OIDC_AUDIENCE`; workflow has `id-token: write`, no static runner token). OIDC
+  claims are verified against GitHub JWKS/issuer/audience/expiry/replay and bound to repository
+  id/owner/run/attempt/ref/SHA/workflow; valid OIDC is exchanged for a short-lived bound session
+  token.
+- **Least-privilege GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) with `actions: write`
+  (metadata read as needed) for fixed workflow dispatch/cancel only.
+- **Exact allowlist:** `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id` (no wildcards),
+  `ALLOWED_WORKFLOW_REFS=refs/heads/main`, `ALLOWED_MODELS=kimi-k3.1-pro`.
+- **Encrypted artifact store:** `ARTIFACT_ENCRYPTION_KEY` (32-byte base64/hex), optional previous
+  keys for rotation; app-level AES-256-GCM for checkpoint session JSONL/Git/untracked artifacts.
+- **Retention:** default 30 days ended runs/events/checkpoints/artifact blobs, 365 days append-only
+  audit metadata; schedule `node apps/control-plane/dist/cli.js --retention-cleanup`.
+- **Backups:** `scripts/ops/backup.sh` (PostgreSQL `pg_dump` + encrypted artifact volume) and
+  `scripts/ops/restore.sh <dir>`.
+
+The trusted workflow `.github/workflows/superpowers-agent.yml` remains `workflow_dispatch`-only
+on a trusted same-repository ref with pinned actions/Node/pnpm/Pi/Superpowers, `contents: read` +
+`id-token: write`, validated inputs (`target_ref`, bounded objective, allowlisted model, execution
+mode, optional `control_plane_run_id`/`resume_from_run_id` UUIDs), `PI_AUTH_JSON` secret written
+mode 0600 ephemerally, 330-minute job timeout (runner deadline default 325 minutes with
+inactivity/awaiting-human defaults 30 minutes), no automatic push/PR/merge, and bounded redacted
+7-day artifact upload. Detached CI never offers local merge; finish publishing stays disabled in
+the read-only trusted workflow.
+
+## Local Phase 1 bridge
 
 ```bash
 ./scripts/prepare-superpowers.sh
-```
-
-Alternatively pass a pinned Pi git package spec directly (Pi manages its temporary cache):
-
-```text
---extension git:github.com/obra/superpowers@522986dabe61efd8bee711a6ffe30df679cf6195
-```
-
-### 2. Start the bridge against a disposable repository
-
-Copy `tests/fixtures/target-repo/` to a temporary directory **outside this repository** (or run
-`git init` inside the copy) or use another harmless standalone git repository. If the target sits
-inside this worktree without its own `.git`, Pi/Superpowers git operations can resolve to this
-console repository. Never point early experiments at a valuable working repository.
-
-```bash
 pnpm build
-
 node packages/runner-bridge/dist/cli.js \
-  --host 127.0.0.1 \
-  --port 4310 \
+  --host 127.0.0.1 --port 4310 \
   --cwd /path/to/disposable-repo \
   --extension .local/checkouts/superpowers \
   --extension packages/pi-extension/src/index.ts \
@@ -147,78 +168,38 @@ node packages/runner-bridge/dist/cli.js \
   --web-dir apps/web/dist
 ```
 
-Open `http://127.0.0.1:4310`, click **Start run**, then interact with Pi. `tests/fixtures/extensions/rpc-dialogs.ts`
-adds `/rpc-dialogs confirm|select|input|editor|all` for exercising real Pi dialogs through the browser.
+The bridge refuses any host except `127.0.0.1`; the browser has no raw Pi RPC/shell access. Copy
+`tests/fixtures/target-repo/` to a temp dir outside this repository (or `git init` inside it) and
+never point it at a valuable repository. See [docs/operations.md](docs/operations.md) for all flags
+and local control-plane dev-token mode (non-production only). `pnpm dev` starts the local bridge
+against the fixture with Vite on strict port `127.0.0.1:5173`.
 
-The bridge refuses any host other than `127.0.0.1`. All CLI flags are listed in
-[docs/operations.md](docs/operations.md) or via `--help`.
+## Opt-in live checks
 
-### 3. Development mode
-
-`pnpm dev` builds workspace packages, starts the bridge on `127.0.0.1:4310` against
-`tests/fixtures/target-repo` with the dialog fixture extension, and starts Vite on
-`http://127.0.0.1:5173` with a `/ws` proxy. For Superpowers during development, run the bridge
-yourself with `--extension .local/checkouts/superpowers` and run Vite separately:
-
-```bash
-pnpm build:packages
-pnpm --filter @agent-actions-console/runner-bridge exec tsx src/cli.ts \
-  --cwd ../../tests/fixtures/target-repo --port 4310 \
-  --extension ../../.local/checkouts/superpowers \
-  --extension ../../tests/fixtures/extensions/rpc-dialogs.ts
-pnpm --filter @agent-actions-console/web dev
-```
-
-## Opt-in live smoke test
-
-Requires a locally configured Pi provider credential (never committed) and network access for the
-pinned Superpowers checkout. It launches real Pi + Superpowers through the real browser UI, uses a
-temporary copy of the disposable target repo, and makes paid model calls:
+Requires local Pi provider credentials (never committed), network access, pinned Superpowers
+checkout, and makes paid model calls:
 
 ```bash
 ./scripts/prepare-superpowers.sh
+LIVE_EVIDENCE_PATH=.local/phase4-live-smoke-evidence.json \
+LIVE_SCREENSHOT_PATH=.local/phase4-live-smoke-evidence.png \
 pnpm live:smoke
 ```
 
-It verifies the brainstorming prompt asks questions without editing, a browser answer reaches Pi,
-real `confirm` and `select` extension dialogs work, steer/follow-up ordering, refresh during
-streaming with no duplicate prompt, abort keeping the bridge/Pi usable, and shutdown leaving no Pi
-child. Evidence is written to `.local/live-evidence.json` (git-ignored); summarized results are in
-[docs/verification/phase-1.md](docs/verification/phase-1.md).
-
-## Phase 2 control plane and Actions runner
-
-Start a local private control plane (PostgreSQL required) after `pnpm build`:
-
-```bash
-DATABASE_URL=postgres://127.0.0.1:5432/aac \
-CONTROL_PLANE_OPERATOR_TOKEN='<random >=16 chars>' \
-CONTROL_PLANE_RUNNER_TOKEN='<different random >=16 chars>' \
-PUBLIC_URL=http://127.0.0.1:4320 \
-WEB_DIR=apps/web/dist \
-node apps/control-plane/dist/cli.js
-```
-
-A remote runner registers over outbound WSS with `node packages/runner-bridge/dist/cli.js --remote`
-and environment-provided identity/token configuration (see
-[docs/operations.md](docs/operations.md)). The trusted `.github/workflows/superpowers-agent.yml`
-workflow is `workflow_dispatch`-only, pins Node/pnpm/Pi/Superpowers, validates `target_ref`,
-`objective`, allowlisted `model`, and optional `execution_mode`, loads the companion extension
-alongside Superpowers, and uploads only bounded redacted artifacts with a 7-day retention. Required
-repository secrets/variables and the temporary shared-token security boundary are documented in
-[docs/operations.md](docs/operations.md). The workflow remains `contents: read`; it never creates
-branches/PRs automatically and never auto-merges/auto-approves. Explicit finish publishing is opt-in
-via `--allow-finish-publish` / `RUN_FINISH_PUBLISH_ENABLED`; detached CI never offers local merge.
+Phase 3 live design-to-PR acceptance procedure/status is in
+[docs/verification/phase-3.md](docs/verification/phase-3.md). Phase 4 automated security, resume,
+load, drill, and available live smoke evidence is in
+[docs/verification/phase-4.md](docs/verification/phase-4.md).
 
 ## Documentation
 
+- [docs/threat-model.md](docs/threat-model.md) — confirmed Phase 4 deployment/allowlist/roles/
+  retention/resume decisions, trust boundaries, threat controls, residual risks.
 - [docs/architecture.md](docs/architecture.md) — component/trust-boundary diagrams, protocol,
-  control plane/relay, lifecycle, replay, adapter boundary.
-- [docs/operations.md](docs/operations.md) — configuration flags/env, workflow secrets/variables,
-  limits, recovery, limitations.
-- [docs/verification/phase-1.md](docs/verification/phase-1.md) — Phase 1 acceptance evidence and
-  observed Pi behavior.
-- [docs/verification/phase-2.md](docs/verification/phase-2.md) — Phase 2 automated/local evidence,
-  live Actions acceptance procedure/status, and follow-ups for Phases 3–4.
-- [docs/verification/phase-3.md](docs/verification/phase-3.md) — Phase 3 automated/local evidence,
-  live design-to-PR acceptance status/procedure, evidence-source limitations, and Phase 4 readiness.
+  auth/dispatch/audit/checkpoint/resume/lifecycle/artifact-store design.
+- [docs/operations.md](docs/operations.md) — production deployment, configuration, GitHub
+  OAuth/App/OIDC setup, limits/redaction/metrics, retention/backup/rotation, checkpoint/resume
+  runbook, recovery, limitations.
+- [docs/verification/phase-1.md](docs/verification/phase-1.md),
+  [phase-2.md](docs/verification/phase-2.md), [phase-3.md](docs/verification/phase-3.md),
+  [phase-4.md](docs/verification/phase-4.md) — acceptance evidence and known limits.

@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
   PROTOCOL_VERSION,
+  WorkflowProjectionSnapshotSchema,
   type BridgeEvent,
   type EventPayloads,
   type EventType,
+  type RunStatePayload,
+  type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 import type { Queryable } from "../runs/repository.js";
 
@@ -211,5 +214,36 @@ export class EventsRepository {
       [runId],
     );
     return Number(result.rows[0]?.count ?? 0);
+  }
+
+  async latestWorkflowProjection(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<WorkflowProjectionSnapshot | null> {
+    const result = await queryable.query<{ payload: unknown }>(
+      `SELECT payload FROM run_events
+       WHERE run_id = $1 AND type = 'workflow_projection'
+       ORDER BY sequence DESC LIMIT 1`,
+      [runId],
+    );
+    const payload = result.rows[0]?.payload;
+    if (payload === undefined) return null;
+    const parsed = WorkflowProjectionSnapshotSchema.safeParse(payload);
+    return parsed.success ? (parsed.data as WorkflowProjectionSnapshot) : null;
+  }
+
+  async latestRunState(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<RunStatePayload | null> {
+    const result = await queryable.query<{ payload: unknown }>(
+      `SELECT payload FROM run_events
+       WHERE run_id = $1 AND type = 'run_state'
+       ORDER BY sequence DESC LIMIT 1`,
+      [runId],
+    );
+    const payload = result.rows[0]?.payload;
+    if (typeof payload !== "object" || payload === null) return null;
+    return payload as RunStatePayload;
   }
 }

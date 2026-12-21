@@ -13,7 +13,8 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/^on:\s*\n\s+workflow_dispatch:/m);
     expect(workflow).not.toMatch(/pull_request_target|^\s+pull_request:|^\s+push:/m);
     expect(workflow).toMatch(/permissions:\s*\n\s+contents:\s+read/);
-    expect(workflow).not.toMatch(/\bwrite\b/);
+    expect(workflow).toMatch(/id-token:\s+write/);
+    expect(workflow.replace(/id-token:\s*write/g, "")).not.toMatch(/\bwrite\b/);
     const timeoutMatch = /timeout-minutes:\s*(\d+)/.exec(workflow);
     expect(timeoutMatch).not.toBeNull();
     const timeout = Number(timeoutMatch?.[1]);
@@ -43,6 +44,9 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/objective:/);
     expect(workflow).toMatch(/model:/);
     expect(workflow).toMatch(/execution_mode:/);
+    expect(workflow).toMatch(/control_plane_run_id:/);
+    expect(workflow).toMatch(/resume_from_run_id:/);
+    expect(workflow).toMatch(/inactivity_timeout_ms:/);
     expect(workflow).not.toMatch(/command:|bridge_args:|install_script:|shell:/);
     expect(workflow).toMatch(/allowedModels/);
     expect(workflow).toMatch(/allowedModes/);
@@ -72,7 +76,13 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/printf '%s' "\$\{PI_AUTH_JSON\}" >/);
     expect(workflow).not.toMatch(/\becho\b[^\n]*\$\{?PI_AUTH_JSON/);
     expect(workflow).not.toMatch(/set -x/);
-    expect(workflow).toMatch(/CONTROL_PLANE_RUNNER_TOKEN:\s*\$\{\{\s*secrets\.CONTROL_PLANE_RUNNER_TOKEN\s*\}\}/);
+    expect(workflow).not.toContain("CONTROL_PLANE_RUNNER_TOKEN");
+    expect(workflow).not.toMatch(/secrets\.CONTROL_PLANE_RUNNER_TOKEN/);
+    expect(workflow).toMatch(/CONTROL_PLANE_OIDC_AUDIENCE:\s*\$\{\{\s*vars\.CONTROL_PLANE_OIDC_AUDIENCE\s*\}\}/);
+    expect(workflow).toMatch(/ACTIONS_ID_TOKEN_REQUEST_URL/);
+    expect(workflow).toMatch(/RUN_CONTROL_PLANE_RUN_ID/);
+    expect(workflow).toMatch(/RUN_WORKFLOW_REF/);
+    expect(workflow).toMatch(/RUN_WORKFLOW_SHA/);
   });
 
   it("uses a pinned fail-fast installer and uploads only bounded artifacts", () => {

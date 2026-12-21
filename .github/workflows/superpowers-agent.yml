@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target_ref:
-        description: Same-repository branch or tag to supervise
+        description: Same-repository branch, tag, or commit SHA to supervise
         required: true
         default: main
         type: string
@@ -27,6 +27,21 @@ on:
         options:
           - inline
           - subagent
+      control_plane_run_id:
+        description: Control-plane pending run UUID supplied by authorized browser dispatch
+        required: false
+        default: ""
+        type: string
+      resume_from_run_id:
+        description: Source checkpointed run UUID for a resume dispatch
+        required: false
+        default: ""
+        type: string
+      inactivity_timeout_ms:
+        description: Optional bounded inactivity timeout in milliseconds (60000-21600000)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -42,6 +57,7 @@ jobs:
     timeout-minutes: 330
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Validate dispatch inputs
         env:
@@ -49,14 +65,21 @@ jobs:
           OBJECTIVE: ${{ inputs.objective }}
           MODEL: ${{ inputs.model }}
           EXECUTION_MODE: ${{ inputs.execution_mode }}
+          CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
+          RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
+          INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
         run: |
           node <<'NODE'
           const ref = process.env.TARGET_REF ?? "";
           const objective = process.env.OBJECTIVE ?? "";
           const model = process.env.MODEL ?? "";
           const mode = process.env.EXECUTION_MODE ?? "";
+          const controlRunId = process.env.CONTROL_PLANE_RUN_ID ?? "";
+          const resumeFromRunId = process.env.RESUME_FROM_RUN_ID ?? "";
+          const inputInactivity = process.env.INPUT_INACTIVITY_TIMEOUT_MS ?? "";
           const allowedModels = new Set(["kimi-k3.1-pro"]);
           const allowedModes = new Set(["inline", "subagent"]);
+          const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           if (!/^[A-Za-z0-9._/-]{1,200}$/.test(ref) || ref.startsWith("/") || ref.includes("..")) {
             console.error("Invalid target_ref");
             process.exit(1);
@@ -76,6 +99,29 @@ jobs:
           if (!allowedModes.has(mode)) {
             console.error("Invalid execution_mode");
             process.exit(1);
+          }
+          if (controlRunId !== "" && !uuid.test(controlRunId)) {
+            console.error("Invalid control_plane_run_id");
+            process.exit(1);
+          }
+          if (resumeFromRunId !== "" && !uuid.test(resumeFromRunId)) {
+            console.error("Invalid resume_from_run_id");
+            process.exit(1);
+          }
+          if (resumeFromRunId !== "" && controlRunId === "") {
+            console.error("resume_from_run_id requires control_plane_run_id");
+            process.exit(1);
+          }
+          if (inputInactivity !== "") {
+            if (!/^\d+$/.test(inputInactivity)) {
+              console.error("Invalid inactivity_timeout_ms");
+              process.exit(1);
+            }
+            const timeoutMs = Number(inputInactivity);
+            if (timeoutMs < 60000 || timeoutMs > 21600000) {
+              console.error("inactivity_timeout_ms out of bounds");
+              process.exit(1);
+            }
           }
           NODE
 
@@ -154,7 +200,14 @@ jobs:
           AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
           RUN_ARTIFACT_DIR: ${{ runner.temp }}/runner-artifacts
           CONTROL_PLANE_URL: ${{ vars.CONTROL_PLANE_URL }}
-          CONTROL_PLANE_RUNNER_TOKEN: ${{ secrets.CONTROL_PLANE_RUNNER_TOKEN }}
+          CONTROL_PLANE_OIDC_AUDIENCE: ${{ vars.CONTROL_PLANE_OIDC_AUDIENCE }}
+          RUN_CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
+          RUN_RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
+          INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
+          RUN_WORKFLOW_REF: ${{ github.ref }}
+          RUN_WORKFLOW_SHA: ${{ github.sha }}
+          RUN_PI_VERSION: 1.10.0
+          RUN_SUPERPOWERS_COMMIT: 522986dabe61efd8bee711a6ffe30df679cf6195
           RUN_REPOSITORY_OWNER: ${{ github.repository_owner }}
           RUN_REPOSITORY_NAME: ${{ github.event.repository.name }}
           RUN_REPOSITORY_ID: ${{ github.repository_id }}
@@ -166,12 +219,26 @@ jobs:
           RUN_EXECUTION_MODE: ${{ inputs.execution_mode }}
           RUN_TARGET: ${{ github.workspace }}
           INACTIVITY_TIMEOUT_MS: ${{ vars.INACTIVITY_TIMEOUT_MS }}
+          RUN_AWAITING_HUMAN_TIMEOUT_MS: ${{ vars.RUN_AWAITING_HUMAN_TIMEOUT_MS }}
+          RUN_DEADLINE_MS: ${{ vars.RUN_DEADLINE_MS }}
         run: |
           set -euo pipefail
-          INACTIVITY="${INACTIVITY_TIMEOUT_MS:-1800000}"
+          INACTIVITY="${INPUT_INACTIVITY_TIMEOUT_MS:-${INACTIVITY_TIMEOUT_MS:-1800000}}"
           case "${INACTIVITY}" in
             *[!0-9]*|"") echo "Invalid INACTIVITY_TIMEOUT_MS" >&2; exit 1 ;;
           esac
+          if [ -n "${INPUT_INACTIVITY_TIMEOUT_MS:-}" ] && { [ "${INACTIVITY}" -lt 60000 ] || [ "${INACTIVITY}" -gt 21600000 ]; }; then
+            echo "inactivity_timeout_ms out of bounds" >&2
+            exit 1
+          fi
+          if [ -z "${CONTROL_PLANE_OIDC_AUDIENCE:-}" ]; then
+            echo "CONTROL_PLANE_OIDC_AUDIENCE repository variable is required" >&2
+            exit 1
+          fi
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "GitHub OIDC request environment is unavailable; id-token: write is required" >&2
+            exit 1
+          fi
           PI_BIN_PATH="${AGENT_RESOURCES_DIR}/pi/node_modules/.bin/pi"
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
           COMPANION_EXTENSION="${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"

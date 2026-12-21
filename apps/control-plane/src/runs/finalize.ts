@@ -117,6 +117,25 @@ export async function applyRunEventInTransaction(
       );
       return;
     }
+    case "checkpoint_restored": {
+      await client.query(
+        `UPDATE checkpoints SET
+           status = CASE WHEN status = 'available' THEN 'restored' ELSE status END,
+           restored_by_run_id = $2,
+           restored_at = COALESCE(restored_at, now())
+         WHERE id = $1`,
+        [event.payload.checkpointId, runId],
+      );
+      if (event.payload.pendingAnswerDelivered) {
+        await client.query(
+          `UPDATE runs SET resume_answer_delivered_at = COALESCE(resume_answer_delivered_at, now()),
+             updated_at = now()
+           WHERE id = $1`,
+          [runId],
+        );
+      }
+      return;
+    }
     default:
       return;
   }
@@ -177,6 +196,45 @@ export async function finalizeOfflineRun(
       artifacts: [],
       error: errorMessage,
     });
+    await events.appendInTransaction(client, runId, event, maxEventBytes);
+    await applyRunEventInTransaction(client, runId, event);
+    return { event };
+  });
+}
+
+/**
+ * Finalizes a queued/disconnected run that has no active runner, used for
+ * dispatch timeouts and cancellation of pending browser dispatches.
+ */
+export async function finalizePendingRun(
+  pool: Pool,
+  events: EventsRepository,
+  runId: string,
+  maxEventBytes: number,
+  payload: RunFinalizedPayload,
+  options: { allowDisconnected?: boolean } = {},
+): Promise<FinalizeRunResult> {
+  return withTransaction(pool, async (client) => {
+    const runResult = await client.query<{
+      latest_sequence: number;
+      status: ControlRunStatus;
+      runner_connection_id: string | null;
+      ended_at: Date | string | null;
+    }>(
+      "SELECT latest_sequence, status, runner_connection_id, ended_at FROM runs WHERE id = $1 FOR UPDATE",
+      [runId],
+    );
+    const run = runResult.rows[0];
+    if (!run) return { event: null };
+    if (run.ended_at !== null || run.runner_connection_id !== null) {
+      return { event: null };
+    }
+    const allowed =
+      run.status === "queued" ||
+      run.status === "runner_connecting" ||
+      (options.allowDisconnected === true && run.status === "disconnected");
+    if (!allowed) return { event: null };
+    const event = makeRunFinalizedEvent(runId, run.latest_sequence + 1, payload);
     await events.appendInTransaction(client, runId, event, maxEventBytes);
     await applyRunEventInTransaction(client, runId, event);
     return { event };

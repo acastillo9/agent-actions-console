@@ -1,0 +1,145 @@
+import type { Pool } from "pg";
+import type { ControlPlaneConfig } from "./config.js";
+import { AuditRepository } from "./audit.js";
+import { EncryptedArtifactStore } from "./artifacts/store.js";
+import { CheckpointsRepository } from "./checkpoints/repository.js";
+import { createPool } from "./db/pool.js";
+import { withTransaction } from "./db/migrations.js";
+import { OidcReplayRepository } from "./auth/github-oidc.js";
+import { OperatorSessionStore } from "./auth/operator-session.js";
+import { RunnerSessionStore } from "./auth/run-session.js";
+import { Redactor } from "./redaction.js";
+
+export interface RetentionCleanupResult {
+  deletedRuns: number;
+  deletedCheckpoints: number;
+  deletedArtifactFiles: number;
+  deletedAuditRecords: number;
+  prunedSessions: number;
+  prunedOidcReplays: number;
+  runCutoff: string;
+  auditCutoff: string;
+}
+
+export interface RetentionDeps {
+  pool: Pool;
+  config: ControlPlaneConfig;
+  store: EncryptedArtifactStore | null;
+  audit: AuditRepository;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}
+
+/**
+ * Deletes run history/previews/commands/checkpoints and private artifact blobs
+ * after the configured run retention window, and audit metadata after the
+ * longer audit retention window. Active (not-yet-ended) runs are never deleted.
+ */
+export async function runRetentionCleanup(deps: RetentionDeps): Promise<RetentionCleanupResult> {
+  const nowMs = (deps.now ?? Date.now)();
+  const runCutoffMs = nowMs - deps.config.runRetentionDays * 24 * 60 * 60 * 1000;
+  const auditCutoffMs = nowMs - deps.config.auditRetentionDays * 24 * 60 * 60 * 1000;
+  const runCutoff = new Date(runCutoffMs).toISOString();
+  const auditCutoff = new Date(auditCutoffMs).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const checkpoints = new CheckpointsRepository(deps.pool);
+  const expiredCheckpoints = await checkpoints.listExpired(nowIso);
+  const runRows = await deps.pool.query<{ id: string }>(
+    `SELECT id FROM runs
+     WHERE ended_at IS NOT NULL AND ended_at < $1`,
+    [runCutoff],
+  );
+  const expiringRunIds = runRows.rows.map((row) => row.id);
+  const checkpointsForExpiringRuns =
+    expiringRunIds.length === 0
+      ? []
+      : (
+          await deps.pool.query<{ id: string }>(
+            "SELECT id FROM checkpoints WHERE source_run_id = ANY($1::uuid[])",
+            [expiringRunIds],
+          )
+        ).rows.map((row) => row.id);
+
+  const checkpointIds = new Set<string>([
+    ...expiredCheckpoints.map((checkpoint) => checkpoint.id),
+    ...checkpointsForExpiringRuns,
+  ]);
+  let deletedArtifactFiles = 0;
+  for (const checkpointId of checkpointIds) {
+    if (deps.store !== null) {
+      const artifacts = await checkpoints.artifactsFor(checkpointId).catch(() => []);
+      for (const artifact of artifacts) {
+        await deps.store.delete(artifact.storageKey).catch(() => undefined);
+        deletedArtifactFiles += 1;
+      }
+      await deps.store.deletePrefix(`checkpoints/${checkpointId}`).catch(() => undefined);
+    }
+  }
+
+  let deletedRuns = 0;
+  let deletedCheckpoints = 0;
+  await withTransaction(deps.pool, async (client) => {
+    for (const checkpointId of checkpointIds) {
+      const existing = await client.query("SELECT id FROM checkpoints WHERE id = $1", [checkpointId]);
+      if ((existing.rowCount ?? 0) === 0) continue;
+      await client.query("DELETE FROM checkpoints WHERE id = $1", [checkpointId]);
+      deletedCheckpoints += 1;
+    }
+    for (const runId of expiringRunIds) {
+      const result = await client.query("DELETE FROM runs WHERE id = $1", [runId]);
+      deletedRuns += result.rowCount ?? 0;
+    }
+  });
+
+  const deletedAuditRecords = await deps.audit.purgeOlderThan(auditCutoff);
+  const operatorSessions = new OperatorSessionStore(deps.pool, deps.config);
+  const runnerSessions = new RunnerSessionStore(deps.pool, deps.config.sessionSecret);
+  const oidcReplays = new OidcReplayRepository(deps.pool);
+  const prunedSessions = await operatorSessions.pruneExpired(nowMs);
+  const prunedRunner = await runnerSessions.pruneExpired(nowMs);
+  const prunedOidcReplays = await oidcReplays.pruneExpired(nowMs);
+
+  await deps.audit.recordBestEffort({
+    actor: { type: "system", login: "retention" },
+    action: "retention_cleanup",
+    target: "retention",
+    result: "success",
+    details: {
+      deletedRuns,
+      deletedCheckpoints,
+      deletedArtifactFiles,
+      deletedAuditRecords,
+      prunedSessions: prunedSessions + prunedRunner,
+      prunedOidcReplays,
+    },
+  });
+
+  return {
+    deletedRuns,
+    deletedCheckpoints,
+    deletedArtifactFiles,
+    deletedAuditRecords,
+    prunedSessions: prunedSessions + prunedRunner,
+    prunedOidcReplays,
+    runCutoff,
+    auditCutoff,
+  };
+}
+
+export async function runRetentionCleanupFromConfig(
+  config: ControlPlaneConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<RetentionCleanupResult> {
+  const pool = createPool({ connectionString: config.databaseUrl, ssl: config.databaseSsl });
+  try {
+    const store =
+      config.artifactStoreDir !== undefined && config.artifactEncryptionKeys.length > 0
+        ? new EncryptedArtifactStore(config.artifactStoreDir, config.artifactEncryptionKeys)
+        : null;
+    const audit = new AuditRepository(pool, Redactor.fromConfig(config, env));
+    return await runRetentionCleanup({ pool, config, store, audit, env });
+  } finally {
+    await pool.end().catch(() => undefined);
+  }
+}

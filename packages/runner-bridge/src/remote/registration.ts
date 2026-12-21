@@ -17,6 +17,7 @@ export type RemoteRegistrationFields = Omit<RunnerRegistration, "runId" | "lastA
 
 export interface RemoteConfigInput {
   controlPlaneUrl?: string;
+  controlPlaneRunId?: string;
   repositoryOwner?: string;
   repositoryName?: string;
   repositoryId?: number;
@@ -24,11 +25,15 @@ export interface RemoteConfigInput {
   githubRunAttempt?: number;
   ref?: string;
   sha?: string;
+  workflowRef?: string;
+  workflowSha?: string;
   target?: string;
   objective?: string;
   model?: string;
   executionMode?: ExecutionMode;
   inactivityTimeoutMs?: number;
+  awaitingHumanTimeoutMs?: number;
+  deadlineMs?: number;
   artifactDir?: string;
   finalAckTimeoutMs?: number;
   heartbeatIntervalMs?: number;
@@ -38,12 +43,20 @@ export interface RemoteConfigInput {
   outboxMaxBytes?: number;
   settleTimeoutMs?: number;
   finishPublishEnabled?: boolean;
+  oidcToken?: string;
+  oidcAudience?: string;
+  oidcRequestUrl?: string;
+  oidcRequestToken?: string;
 }
 
 export interface RemoteRunnerConfig {
   controlPlaneUrl: string;
   runnerSocketUrl: string;
-  runnerToken: string;
+  runnerToken?: string;
+  oidcToken?: string;
+  oidcAudience?: string;
+  oidcRequestUrl?: string;
+  oidcRequestToken?: string;
   registration: RemoteRegistrationFields;
   heartbeatIntervalMs: number;
   reconnectBaseDelayMs: number;
@@ -51,6 +64,8 @@ export interface RemoteRunnerConfig {
   outboxMaxEvents: number;
   outboxMaxBytes: number;
   inactivityTimeoutMs: number;
+  awaitingHumanTimeoutMs: number;
+  deadlineMs: number;
   artifactDir: string;
   finalAckTimeoutMs: number;
   settleTimeoutMs: number;
@@ -65,6 +80,8 @@ const DEFAULTS = {
   outboxMaxEvents: 10_000,
   outboxMaxBytes: 32 * 1024 * 1024,
   inactivityTimeoutMs: 30 * 60 * 1_000,
+  awaitingHumanTimeoutMs: 30 * 60 * 1_000,
+  deadlineMs: 325 * 60 * 1_000,
   finalAckTimeoutMs: 15_000,
   settleTimeoutMs: 15_000,
   finishPublishEnabled: false,
@@ -167,13 +184,75 @@ export function createRemoteConfig(
   );
   const { controlPlaneUrl, runnerSocketUrl } = normalizeControlPlaneUrl(rawUrl);
 
-  const runnerToken = requireString(
-    "CONTROL_PLANE_RUNNER_TOKEN",
-    env.CONTROL_PLANE_RUNNER_TOKEN,
-  );
-  if (runnerToken.length < 16 || runnerToken.length > 512 || /[\s\0]/.test(runnerToken)) {
+  const rawRunnerToken = env.CONTROL_PLANE_RUNNER_TOKEN;
+  let runnerToken: string | undefined;
+  if (rawRunnerToken !== undefined && rawRunnerToken.length > 0) {
+    if (rawRunnerToken.length < 16 || rawRunnerToken.length > 512 || /[\s\0]/.test(rawRunnerToken)) {
+      throw new RemoteConfigError(
+        "CONTROL_PLANE_RUNNER_TOKEN must be 16-512 characters without whitespace or control characters",
+      );
+    }
+    runnerToken = rawRunnerToken;
+  }
+
+  const oidcToken =
+    input.oidcToken ??
+    (env.RUNNER_OIDC_TOKEN !== undefined && env.RUNNER_OIDC_TOKEN !== ""
+      ? env.RUNNER_OIDC_TOKEN
+      : undefined);
+  if (oidcToken !== undefined && (oidcToken.length < 32 || oidcToken.length > 8_192 || /[\s\0]/.test(oidcToken))) {
+    throw new RemoteConfigError("RUNNER_OIDC_TOKEN is invalid");
+  }
+  const oidcAudience =
+    input.oidcAudience ??
+    (env.CONTROL_PLANE_OIDC_AUDIENCE !== undefined && env.CONTROL_PLANE_OIDC_AUDIENCE !== ""
+      ? env.CONTROL_PLANE_OIDC_AUDIENCE
+      : undefined);
+  if (
+    oidcAudience !== undefined &&
+    (oidcAudience.length > 256 || /[\s\0]/.test(oidcAudience))
+  ) {
+    throw new RemoteConfigError("CONTROL_PLANE_OIDC_AUDIENCE contains unsupported characters");
+  }
+  const oidcRequestUrl =
+    input.oidcRequestUrl ??
+    (env.ACTIONS_ID_TOKEN_REQUEST_URL !== undefined && env.ACTIONS_ID_TOKEN_REQUEST_URL !== ""
+      ? env.ACTIONS_ID_TOKEN_REQUEST_URL
+      : undefined);
+  const oidcRequestToken =
+    input.oidcRequestToken ??
+    (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN !== undefined && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN !== ""
+      ? env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
+      : undefined);
+  if ((oidcRequestUrl === undefined) !== (oidcRequestToken === undefined)) {
     throw new RemoteConfigError(
-      "CONTROL_PLANE_RUNNER_TOKEN must be 16-512 characters without whitespace or control characters",
+      "ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN must be provided together",
+    );
+  }
+  if (oidcRequestUrl !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(oidcRequestUrl);
+    } catch {
+      throw new RemoteConfigError("ACTIONS_ID_TOKEN_REQUEST_URL must be a valid URL");
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+    const secure = parsed.protocol === "https:";
+    if (!secure && !(parsed.protocol === "http:" && LOOPBACK_HOSTS.has(hostname))) {
+      throw new RemoteConfigError("ACTIONS_ID_TOKEN_REQUEST_URL must use https://");
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new RemoteConfigError("ACTIONS_ID_TOKEN_REQUEST_URL must not contain credentials");
+    }
+    if (oidcAudience === undefined || oidcAudience.length === 0) {
+      throw new RemoteConfigError(
+        "CONTROL_PLANE_OIDC_AUDIENCE is required when requesting a GitHub OIDC token",
+      );
+    }
+  }
+  if (runnerToken === undefined && oidcToken === undefined && oidcRequestUrl === undefined) {
+    throw new RemoteConfigError(
+      "CONTROL_PLANE_RUNNER_TOKEN or GitHub OIDC authentication (RUNNER_OIDC_TOKEN or ACTIONS_ID_TOKEN_REQUEST_URL/ACTIONS_ID_TOKEN_REQUEST_TOKEN with CONTROL_PLANE_OIDC_AUDIENCE) is required",
     );
   }
 
@@ -255,12 +334,43 @@ export function createRemoteConfig(
   }
   const executionMode = rawExecutionMode as ExecutionMode | undefined;
 
+  const controlPlaneRunId = input.controlPlaneRunId ??
+    (env.RUN_CONTROL_PLANE_RUN_ID !== undefined && env.RUN_CONTROL_PLANE_RUN_ID !== ""
+      ? env.RUN_CONTROL_PLANE_RUN_ID
+      : undefined);
+  if (controlPlaneRunId !== undefined) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(controlPlaneRunId)) {
+      throw new RemoteConfigError("controlPlaneRunId must be a UUID");
+    }
+  }
+  const workflowRef = input.workflowRef ??
+    (env.RUN_WORKFLOW_REF !== undefined && env.RUN_WORKFLOW_REF !== ""
+      ? env.RUN_WORKFLOW_REF
+      : undefined);
+  if (workflowRef !== undefined) {
+    if (workflowRef.length > RELAY_LIMITS.maxRefChars || !/^[A-Za-z0-9._/-]+$/.test(workflowRef)) {
+      throw new RemoteConfigError("RUN_WORKFLOW_REF contains unsupported characters or is too long");
+    }
+  }
+  const workflowSha = input.workflowSha ??
+    (env.RUN_WORKFLOW_SHA !== undefined && env.RUN_WORKFLOW_SHA !== ""
+      ? env.RUN_WORKFLOW_SHA
+      : undefined);
+  if (workflowSha !== undefined) {
+    if (!/^[0-9a-f]{7,64}$/.test(workflowSha)) {
+      throw new RemoteConfigError("RUN_WORKFLOW_SHA must be a lowercase hex commit SHA");
+    }
+  }
+
   const registration: RemoteRegistrationFields = {
     repository: { owner: repositoryOwner, name: repositoryName, id: repositoryId },
     githubRunId,
     githubRunAttempt,
     ref,
     sha,
+    ...(controlPlaneRunId !== undefined ? { controlPlaneRunId } : {}),
+    ...(workflowRef !== undefined ? { workflowRef } : {}),
+    ...(workflowSha !== undefined ? { workflowSha } : {}),
     ...(target !== undefined ? { target } : {}),
     ...(objective !== undefined ? { objective } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -307,6 +417,22 @@ export function createRemoteConfig(
     0,
     6 * 60 * 60 * 1_000,
   );
+  const awaitingHumanTimeoutMs = requireInteger(
+    "awaitingHumanTimeoutMs",
+    input.awaitingHumanTimeoutMs ??
+      parseNonNegativeIntEnv("RUN_AWAITING_HUMAN_TIMEOUT_MS", env.RUN_AWAITING_HUMAN_TIMEOUT_MS) ??
+      DEFAULTS.awaitingHumanTimeoutMs,
+    0,
+    6 * 60 * 60 * 1_000,
+  );
+  const deadlineMs = requireInteger(
+    "deadlineMs",
+    input.deadlineMs ??
+      parseNonNegativeIntEnv("RUN_DEADLINE_MS", env.RUN_DEADLINE_MS) ??
+      DEFAULTS.deadlineMs,
+    0,
+    6 * 60 * 60 * 1_000,
+  );
   const finalAckTimeoutMs = requireInteger(
     "finalAckTimeoutMs",
     input.finalAckTimeoutMs ??
@@ -335,7 +461,11 @@ export function createRemoteConfig(
   return {
     controlPlaneUrl,
     runnerSocketUrl,
-    runnerToken,
+    ...(runnerToken !== undefined ? { runnerToken } : {}),
+    ...(oidcToken !== undefined ? { oidcToken } : {}),
+    ...(oidcAudience !== undefined ? { oidcAudience } : {}),
+    ...(oidcRequestUrl !== undefined ? { oidcRequestUrl } : {}),
+    ...(oidcRequestToken !== undefined ? { oidcRequestToken } : {}),
     registration,
     heartbeatIntervalMs,
     reconnectBaseDelayMs,
@@ -343,6 +473,8 @@ export function createRemoteConfig(
     outboxMaxEvents,
     outboxMaxBytes,
     inactivityTimeoutMs,
+    awaitingHumanTimeoutMs,
+    deadlineMs,
     artifactDir,
     finalAckTimeoutMs,
     settleTimeoutMs,
@@ -352,6 +484,9 @@ export function createRemoteConfig(
 
 const REMOTE_FLAGS = new Map<string, keyof RemoteConfigInput>([
   ["--control-plane-url", "controlPlaneUrl"],
+  ["--control-plane-run-id", "controlPlaneRunId"],
+  ["--workflow-ref", "workflowRef"],
+  ["--workflow-sha", "workflowSha"],
   ["--repository-owner", "repositoryOwner"],
   ["--repository-name", "repositoryName"],
   ["--repository-id", "repositoryId"],
@@ -364,6 +499,8 @@ const REMOTE_FLAGS = new Map<string, keyof RemoteConfigInput>([
   ["--model", "model"],
   ["--execution-mode", "executionMode"],
   ["--inactivity-timeout-ms", "inactivityTimeoutMs"],
+  ["--awaiting-human-timeout-ms", "awaitingHumanTimeoutMs"],
+  ["--deadline-ms", "deadlineMs"],
   ["--artifact-dir", "artifactDir"],
   ["--final-ack-timeout-ms", "finalAckTimeoutMs"],
   ["--heartbeat-interval-ms", "heartbeatIntervalMs"],
@@ -379,6 +516,8 @@ const NUMERIC_REMOTE_FLAGS = new Set<keyof RemoteConfigInput>([
   "githubRunId",
   "githubRunAttempt",
   "inactivityTimeoutMs",
+  "awaitingHumanTimeoutMs",
+  "deadlineMs",
   "finalAckTimeoutMs",
   "heartbeatIntervalMs",
   "reconnectBaseDelayMs",

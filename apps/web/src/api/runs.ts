@@ -1,6 +1,7 @@
 import {
   validateBridgeEvent,
   type BridgeEvent,
+  type CheckpointSummary,
   type ControlRunStatus,
   type RunFinalizedPayload,
   type RunPullRequestRef,
@@ -22,8 +23,8 @@ export interface RunSummary {
   id: string;
   runId: string;
   repository: { owner: string; name: string; id: number };
-  githubRunId: number;
-  githubRunAttempt: number;
+  githubRunId: number | null;
+  githubRunAttempt: number | null;
   ref: string;
   sha: string;
   status: ControlRunStatus;
@@ -37,6 +38,10 @@ export interface RunSummary {
   piSessionId: string | null;
   branch: string | null;
   pullRequest: RunPullRequestRef | null;
+  dispatchState?: string | null;
+  dispatchError?: string | null;
+  resumeFromRunId?: string | null;
+  createdBy?: string | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -46,6 +51,28 @@ export interface RunDetail extends RunSummary {
   errorSummary: string | null;
   result: RunFinalizedPayload | null;
   latestSequence: number;
+  checkpoint?: CheckpointSummary | null;
+  checkpointStatus?: string | null;
+  workflowRef?: string | null;
+  workflowSha?: string | null;
+  resumeFromCheckpointId?: string | null;
+  resumeAnswerDeliveredAt?: string | null;
+  cancelRequestedAt?: string | null;
+}
+
+export interface SessionRepositoryRole {
+  owner: string;
+  name: string;
+  role: "viewer" | "operator" | "approver" | "admin";
+}
+
+export interface OperatorSessionInfo {
+  authenticated: boolean;
+  authMode?: "github" | "token";
+  loginUrl?: string;
+  user?: { id: string; login: string };
+  repositories?: SessionRepositoryRole[];
+  canDispatch?: boolean;
 }
 
 export interface RunEventPage {
@@ -94,8 +121,54 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export type ConsoleModeCheck =
-  | { mode: "control-plane"; authenticated: boolean }
+  | {
+      mode: "control-plane";
+      authenticated: boolean;
+      session: OperatorSessionInfo;
+    }
   | { mode: "local" };
+
+function parseSessionInfo(body: Record<string, unknown>): OperatorSessionInfo {
+  const result: OperatorSessionInfo = {
+    authenticated: body.authenticated === true,
+  };
+  if (body.authMode === "github" || body.authMode === "token") {
+    result.authMode = body.authMode;
+  }
+  if (typeof body.loginUrl === "string" && body.loginUrl.startsWith("/")) {
+    result.loginUrl = body.loginUrl;
+  }
+  if (typeof body.user === "object" && body.user !== null) {
+    const user = body.user as Record<string, unknown>;
+    if (typeof user.id === "string" && typeof user.login === "string") {
+      result.user = { id: user.id, login: user.login };
+    }
+  }
+  if (Array.isArray(body.repositories)) {
+    result.repositories = body.repositories
+      .filter(
+        (entry): entry is Record<string, unknown> =>
+          typeof entry === "object" && entry !== null,
+      )
+      .flatMap((entry) => {
+        const owner = entry.owner;
+        const name = entry.name;
+        const role = entry.role;
+        if (
+          typeof owner === "string" &&
+          typeof name === "string" &&
+          (role === "viewer" || role === "operator" || role === "approver" || role === "admin")
+        ) {
+          return [{ owner, name, role }];
+        }
+        return [];
+      });
+  }
+  if (typeof body.canDispatch === "boolean") {
+    result.canDispatch = body.canDispatch;
+  }
+  return result;
+}
 
 export async function detectConsoleMode(): Promise<ConsoleModeCheck> {
   let response: Response;
@@ -114,9 +187,10 @@ export async function detectConsoleMode(): Promise<ConsoleModeCheck> {
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.includes("application/json")) return { mode: "local" };
   try {
-    const body = (await response.json()) as { authenticated?: unknown };
+    const body = (await response.json()) as Record<string, unknown>;
     if (typeof body.authenticated === "boolean") {
-      return { mode: "control-plane", authenticated: body.authenticated };
+      const session = parseSessionInfo(body);
+      return { mode: "control-plane", authenticated: session.authenticated, session };
     }
   } catch {
     // Fall through to local mode.
@@ -124,8 +198,9 @@ export async function detectConsoleMode(): Promise<ConsoleModeCheck> {
   return { mode: "local" };
 }
 
-export async function getSession(): Promise<{ authenticated: boolean }> {
-  return requestJson<{ authenticated: boolean }>("/api/session");
+export async function getSession(): Promise<OperatorSessionInfo> {
+  const body = await requestJson<Record<string, unknown>>("/api/session");
+  return parseSessionInfo(body);
 }
 
 export async function loginOperator(token: string): Promise<void> {
@@ -142,6 +217,40 @@ export async function logoutOperator(): Promise<void> {
     headers: { Accept: "application/json" },
   });
   if (!response.ok && response.status !== 204) throw await parseError(response);
+}
+
+export interface DispatchRunInput {
+  repository: string;
+  targetRef?: string;
+  objective?: string;
+  model?: string;
+  executionMode?: "inline" | "subagent";
+  resumeFromRunId?: string;
+  pendingAnswer?: string;
+}
+
+export interface DispatchRunResponse {
+  run: RunDetail;
+  dispatch: { id: string; state: string; idempotentReplay: boolean };
+}
+
+export async function dispatchRun(
+  input: DispatchRunInput,
+  idempotencyKey: string,
+): Promise<DispatchRunResponse> {
+  return requestJson<DispatchRunResponse>("/api/runs", {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function cancelRun(id: string): Promise<RunDetail> {
+  const body = await requestJson<{ run: RunDetail }>(
+    `/api/runs/${encodeURIComponent(id)}/cancel`,
+    { method: "POST" },
+  );
+  return body.run;
 }
 
 export async function listRuns(limit?: number): Promise<RunSummary[]> {

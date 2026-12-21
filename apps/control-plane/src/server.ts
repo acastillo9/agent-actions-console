@@ -1,41 +1,116 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
 import websocket from "@fastify/websocket";
 import type { Pool } from "pg";
 import type { WebSocket } from "ws";
-import { LIMITS, PROTOCOL_VERSION } from "@agent-actions-console/protocol";
 import {
-  buildClearSessionCookie,
+  CHECKPOINT_LIMITS,
+  CheckpointSummarySchema,
+  LIMITS,
+  PROTOCOL_VERSION,
+  SAFE_CHECKPOINT_ARTIFACT_NAME,
+} from "@agent-actions-console/protocol";
+import {
   buildSessionCookie,
   hasTokenQueryParameter,
   isAllowedOrigin,
   isOperatorAuthorized,
-  isRunnerAuthorized,
+  parseBearerToken,
+  parseCookies,
   safeEqual,
 } from "./auth.js";
-import { CommandsRepository } from "./commands/repository.js";
+import { AuditRepository } from "./audit.js";
+import { EncryptedArtifactStore } from "./artifacts/store.js";
+import { CheckpointsRepository } from "./checkpoints/repository.js";
 import type { ControlPlaneConfig } from "./config.js";
+import { GitHubClient, GitHubApiError } from "./auth/github-api.js";
+import {
+  GitHubOidcError,
+  GitHubOidcVerifier,
+  OidcReplayRepository,
+} from "./auth/github-oidc.js";
+import {
+  OperatorSessionStore,
+  OPERATOR_SESSION_COOKIE,
+  OAUTH_STATE_COOKIE,
+  PermissionService,
+  buildClearOAuthStateCookie,
+  buildClearOperatorSessionCookie,
+  buildOAuthStateCookie,
+  buildOperatorSessionCookie,
+  type OperatorActor,
+} from "./auth/operator-session.js";
+import { runRetentionCleanup, type RetentionDeps } from "./retention.js";
+import { DispatchError, DispatchService } from "./dispatch/service.js";
+import { DispatchRepository } from "./dispatch/repository.js";
+import { CommandsRepository } from "./commands/repository.js";
 import { createPool } from "./db/pool.js";
 import { runMigrations } from "./db/migrations.js";
 import { EventsRepository } from "./events/repository.js";
+import { MetricsRegistry } from "./metrics.js";
+import { Redactor } from "./redaction.js";
 import { OperatorSocketManager } from "./relay/operator-socket.js";
 import { RunnerSocketManager } from "./relay/runner-socket.js";
 import { RunRegistry } from "./relay/run-registry.js";
+import {
+  findAllowedRepository,
+  isAuthorizedForAction,
+  requiredRoleForAction,
+  type PermissionAction,
+  type Role,
+} from "./auth/policy.js";
+import {
+  RunnerSessionStore,
+  type RunnerAuthContext,
+  type RunnerSessionRecord,
+} from "./auth/run-session.js";
 import { RunsRepository, toRunDetail, toRunSummary } from "./runs/repository.js";
 
 export interface ControlPlaneServerOptions {
   config: ControlPlaneConfig;
   pool?: Pool;
   skipMigrations?: boolean;
+  githubClient?: GitHubClient;
+  oidcVerifier?: GitHubOidcVerifier;
+  now?: () => number;
 }
 
+type AuthenticatedRequest = FastifyRequest & {
+  aacActor?: OperatorActor;
+  aacRole?: Role | null;
+  aacRunnerAuth?: RunnerAuthContext;
+};
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHECKPOINT_ARTIFACT_DATA_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function hasHtmlAccept(accept: string | undefined): boolean {
   return accept !== undefined && (accept.includes("text/html") || accept.includes("*/*"));
 }
+
+const CheckpointUploadArtifactSchema = z
+  .object({
+    name: z.string().min(1).max(CHECKPOINT_LIMITS.maxArtifactNameChars).regex(SAFE_CHECKPOINT_ARTIFACT_NAME),
+    data: z.string().min(1),
+  })
+  .strict();
+
+const CheckpointUploadSchema = z
+  .object({
+    summary: CheckpointSummarySchema,
+    artifacts: z.array(CheckpointUploadArtifactSchema).min(1).max(CHECKPOINT_LIMITS.maxArtifacts),
+  })
+  .strict();
+
+const DispatchFirstPassSchema = z
+  .object({
+    repository: z.string().min(3).max(201),
+  })
+  .passthrough();
 
 export class ControlPlaneServer {
   readonly config: ControlPlaneConfig;
@@ -44,12 +119,29 @@ export class ControlPlaneServer {
   readonly runs: RunsRepository;
   readonly events: EventsRepository;
   readonly commands: CommandsRepository;
+  readonly checkpoints: CheckpointsRepository;
+  readonly dispatchRepo: DispatchRepository;
+  readonly redactor: Redactor;
+  readonly audit: AuditRepository;
+  readonly metrics = new MetricsRegistry();
+  readonly githubClient: GitHubClient;
+  readonly operatorSessions: OperatorSessionStore;
+  readonly runnerSessions: RunnerSessionStore;
+  readonly oidcReplays: OidcReplayRepository;
+  readonly permissions: PermissionService;
+  readonly artifactStore: EncryptedArtifactStore | null;
+  readonly oidcVerifier?: GitHubOidcVerifier;
+  readonly dispatchService: DispatchService;
   readonly runnerManager: RunnerSocketManager;
   readonly operatorManager: OperatorSocketManager;
   private readonly app: FastifyInstance;
   private readonly ownsPool: boolean;
   private readonly skipMigrations: boolean;
+  private readonly now: () => number;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private maintenanceTimer: NodeJS.Timeout | null = null;
+  private maintenanceRunning = false;
+  private lastPruneAt = 0;
   private listening = false;
   private closing = false;
   private actualPort = 0;
@@ -60,6 +152,7 @@ export class ControlPlaneServer {
 
   constructor(options: ControlPlaneServerOptions) {
     this.config = options.config;
+    this.now = options.now ?? Date.now;
     this.ownsPool = options.pool === undefined;
     this.pool = options.pool ?? createPool({
       connectionString: this.config.databaseUrl,
@@ -67,19 +160,80 @@ export class ControlPlaneServer {
     });
     this.skipMigrations = options.skipMigrations === true;
 
+    this.redactor = Redactor.fromConfig(this.config);
+    this.metrics = new MetricsRegistry();
+    this.audit = new AuditRepository(this.pool, this.redactor);
+    this.githubClient = options.githubClient ?? new GitHubClient(this.config, { now: this.now });
+    this.operatorSessions = new OperatorSessionStore(this.pool, this.config);
+    this.runnerSessions = new RunnerSessionStore(this.pool, this.config.sessionSecret);
+    this.oidcReplays = new OidcReplayRepository(this.pool);
+    this.checkpoints = new CheckpointsRepository(this.pool);
+    this.dispatchRepo = new DispatchRepository(this.pool);
+    this.permissions = new PermissionService(
+      this.config,
+      this.githubClient,
+      this.operatorSessions,
+      this.now,
+    );
+    this.artifactStore =
+      this.config.artifactStoreDir !== undefined && this.config.artifactEncryptionKeys.length > 0
+        ? new EncryptedArtifactStore(this.config.artifactStoreDir, this.config.artifactEncryptionKeys)
+        : null;
+    this.oidcVerifier =
+      options.oidcVerifier ??
+      (this.config.githubOidc !== undefined
+        ? new GitHubOidcVerifier({
+            audience: this.config.githubOidc.audience,
+            issuer: this.config.githubOidc.issuer,
+            jwksUrl: this.config.githubOidc.jwksUrl,
+            allowedWorkflowRefs: this.config.githubOidc.allowedWorkflowRefs,
+            workflowFile: this.config.githubOidc.workflowFile,
+            expectedRepositories: this.config.allowedRepositories,
+            now: this.now,
+          })
+        : undefined);
     this.runs = new RunsRepository(this.pool);
     this.events = new EventsRepository(this.pool);
     this.commands = new CommandsRepository(this.pool);
-    const deps = {
+    this.dispatchService = new DispatchService({
+      config: this.config,
+      pool: this.pool,
+      runs: this.runs,
+      events: this.events,
+      dispatch: this.dispatchRepo,
+      checkpoints: this.checkpoints,
+      audit: this.audit,
+      metrics: this.metrics,
+      github: this.githubClient,
+      now: this.now,
+    });
+    this.runnerManager = new RunnerSocketManager({
       config: this.config,
       pool: this.pool,
       registry: this.registry,
       runs: this.runs,
       events: this.events,
       commands: this.commands,
-    };
-    this.runnerManager = new RunnerSocketManager(deps);
-    this.operatorManager = new OperatorSocketManager(deps);
+      runnerSessions: this.runnerSessions,
+      oidcReplays: this.oidcReplays,
+      ...(this.oidcVerifier !== undefined ? { oidcVerifier: this.oidcVerifier } : {}),
+      checkpoints: this.checkpoints,
+      redactor: this.redactor,
+      audit: this.audit,
+      metrics: this.metrics,
+      now: this.now,
+    });
+    this.operatorManager = new OperatorSocketManager({
+      config: this.config,
+      registry: this.registry,
+      runs: this.runs,
+      events: this.events,
+      commands: this.commands,
+      audit: this.audit,
+      metrics: this.metrics,
+      permissions: this.permissions,
+      now: this.now,
+    });
 
     let resolveClosed!: () => void;
     this.closed = new Promise<void>((resolve) => {
@@ -97,6 +251,10 @@ export class ControlPlaneServer {
         typeof (error as { statusCode?: unknown }).statusCode === "number"
           ? (error as { statusCode: number }).statusCode
           : 500;
+      if (statusCode === 413) {
+        reply.code(413).send({ error: "PAYLOAD_TOO_LARGE" });
+        return;
+      }
       if (statusCode >= 400 && statusCode < 500) {
         reply.code(statusCode).send({ error: "INVALID_REQUEST" });
         return;
@@ -181,6 +339,19 @@ export class ControlPlaneServer {
     }, this.config.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
 
+    const maintenanceInterval = Math.max(
+      25,
+      Math.min(
+        60_000,
+        Math.min(this.config.heartbeatIntervalMs, this.config.dispatchTimeoutMs),
+      ),
+    );
+    this.maintenanceTimer = setInterval(() => {
+      void this.runMaintenance();
+    }, maintenanceInterval);
+    this.maintenanceTimer.unref?.();
+    void this.runMaintenance();
+
     return { host: this.config.host, port: this.actualPort, url: this.url };
   }
 
@@ -191,6 +362,10 @@ export class ControlPlaneServer {
       if (this.heartbeatTimer) {
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
+      }
+      if (this.maintenanceTimer) {
+        clearInterval(this.maintenanceTimer);
+        this.maintenanceTimer = null;
       }
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
@@ -210,13 +385,71 @@ export class ControlPlaneServer {
     return this.closePromise;
   }
 
-  private operatorAuth(request: FastifyRequest, reply: FastifyReply): boolean {
+  private async runMaintenance(): Promise<void> {
+    if (this.closing || this.maintenanceRunning) return;
+    this.maintenanceRunning = true;
+    try {
+      await this.dispatchService.sweepPendingDispatches().catch(() => 0);
+      const nowMs = this.now();
+      if (nowMs - this.lastPruneAt >= 60_000) {
+        this.lastPruneAt = nowMs;
+        await this.operatorSessions.pruneExpired(nowMs).catch(() => 0);
+        await this.runnerSessions.pruneExpired(nowMs).catch(() => 0);
+        await this.oidcReplays.pruneExpired(nowMs).catch(() => 0);
+      }
+    } finally {
+      this.maintenanceRunning = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Operator authentication and authorization
+  // -------------------------------------------------------------------------
+
+  private async authenticateOperator(request: FastifyRequest): Promise<OperatorActor | null> {
+    const headers = request.headers;
+    const cookies = parseCookies(headers.cookie);
+    const sessionCookie = cookies[OPERATOR_SESSION_COOKIE];
+    if (sessionCookie !== undefined && sessionCookie.startsWith("aac_os_")) {
+      const session = await this.operatorSessions.findValidByToken(sessionCookie, this.now());
+      if (session !== null) {
+        void this.operatorSessions.touch(session.id);
+        return {
+          type: "operator",
+          sessionId: session.id,
+          userId: String(session.githubUserId),
+          login: session.githubLogin,
+        };
+      }
+      return null;
+    }
+    if (this.config.production) return null;
+    if (
+      this.config.operatorToken !== undefined &&
+      isOperatorAuthorized(
+        {
+          authorization: headers.authorization,
+          cookie: headers.cookie,
+        },
+        this.config.operatorToken,
+      )
+    ) {
+      return {
+        type: "dev-token",
+        sessionId: "dev-token",
+        userId: "dev",
+        login: "dev-operator",
+      };
+    }
+    return null;
+  }
+
+  private checkOriginAndQuery(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): boolean {
     if (hasTokenQueryParameter(request.raw.url)) {
       reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
-      return false;
-    }
-    if (!isOperatorAuthorized(request.headers, this.config.operatorToken)) {
-      reply.code(401).send({ error: "UNAUTHORIZED" });
       return false;
     }
     if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
@@ -225,6 +458,157 @@ export class ControlPlaneServer {
     }
     return true;
   }
+
+  private readonly requireOperator = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> => {
+    if (!this.checkOriginAndQuery(request, reply)) return reply;
+    const actor = await this.authenticateOperator(request);
+    if (actor === null) {
+      reply.code(401).send({ error: "UNAUTHORIZED" });
+      return reply;
+    }
+    (request as AuthenticatedRequest).aacActor = actor;
+    return undefined;
+  };
+
+  private actorOf(request: FastifyRequest): OperatorActor {
+    const actor = (request as AuthenticatedRequest).aacActor;
+    if (!actor) throw new Error("Authenticated actor missing");
+    return actor;
+  }
+
+  private async roleFor(
+    actor: OperatorActor,
+    repository: { owner: string; name: string; id?: number },
+  ): Promise<Role | null> {
+    return this.permissions.getRole(actor, repository);
+  }
+
+  private async requireRole(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    repository: { owner: string; name: string; id?: number },
+    action: PermissionAction,
+    runId?: string | null,
+  ): Promise<Role | null> {
+    const actor = this.actorOf(request);
+    const role = await this.roleFor(actor, repository);
+    if (!isAuthorizedForAction(role, action)) {
+      await this.audit.recordBestEffort({
+        actor: { type: actor.type, id: actor.userId, login: actor.login },
+        runId: runId ?? null,
+        action: "authorization",
+        target: action,
+        result: "denied",
+        details: {
+          requiredRole: requiredRoleForAction(action),
+          actualRole: role,
+          repository: `${repository.owner}/${repository.name}`,
+        },
+      });
+      reply.code(403).send({ error: "FORBIDDEN" });
+      return null;
+    }
+    return role;
+  }
+
+  private handleDispatchError(reply: FastifyReply, error: unknown): void {
+    if (error instanceof DispatchError) {
+      reply.code(error.status).send({
+        error: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      });
+      return;
+    }
+    reply.code(500).send({ error: "INTERNAL_ERROR" });
+  }
+
+  private async requireAdminAnyRepository(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<boolean> {
+    const actor = this.actorOf(request);
+    if (actor.type === "dev-token" && !this.config.production) return true;
+    for (const repo of this.config.allowedRepositories) {
+      const role = await this.roleFor(actor, repo);
+      if (role === "admin") return true;
+    }
+    reply.code(403).send({ error: "FORBIDDEN" });
+    return false;
+  }
+
+  private async authenticateRunnerSession(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<{ session: RunnerSessionRecord; token: string } | null> {
+    if (hasTokenQueryParameter(request.raw.url)) {
+      reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
+      return null;
+    }
+    const bearer = parseBearerToken(request.headers.authorization);
+    if (bearer === undefined || !this.runnerSessions.isSessionToken(bearer)) {
+      reply.code(401).send({ error: "UNAUTHORIZED" });
+      return null;
+    }
+    const session = await this.runnerSessions.findValidByToken(bearer, this.now());
+    if (session === null) {
+      reply.code(401).send({ error: "UNAUTHORIZED" });
+      return null;
+    }
+    return { session, token: bearer };
+  }
+
+  private async resolveRunnerHandshakeAuth(
+    request: FastifyRequest,
+  ): Promise<RunnerAuthContext | null> {
+    const bearer = parseBearerToken(request.headers.authorization);
+    if (bearer === undefined || bearer.length === 0 || bearer.length > 8_192) return null;
+    if (this.runnerSessions.isSessionToken(bearer)) {
+      const session = await this.runnerSessions.findValidByToken(bearer, this.now());
+      if (session === null) return null;
+      return { kind: "session", session, token: bearer };
+    }
+    if (bearer.split(".").length === 3) {
+      if (this.oidcVerifier === undefined) return null;
+      try {
+        const claims = await this.oidcVerifier.verify(bearer);
+        return { kind: "oidc", claims, token: bearer };
+      } catch (error) {
+        if (error instanceof GitHubOidcError) return null;
+        return null;
+      }
+    }
+    if (!this.config.production && this.config.runnerToken !== undefined) {
+      if (safeEqual(bearer, this.config.runnerToken)) return { kind: "dev-token" };
+    }
+    return null;
+  }
+
+  private async viewRepositoriesFor(
+    actor: OperatorActor,
+  ): Promise<Array<{ owner: string; name: string; id: number; role: Role }>> {
+    if (actor.type === "dev-token" && !this.config.production) {
+      return [];
+    }
+    const result: Array<{ owner: string; name: string; id: number; role: Role }> = [];
+    for (const repo of this.config.allowedRepositories) {
+      const role = await this.roleFor(actor, repo);
+      if (role !== null && repo.id !== undefined) {
+        result.push({ owner: repo.owner, name: repo.name, id: repo.id, role });
+      } else if (role !== null) {
+        // Dev allowlists may omit ids; include with placeholder id 0 for filtering only.
+        result.push({ owner: repo.owner, name: repo.name, id: repo.id ?? 0, role });
+      }
+    }
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Routes
+  // -------------------------------------------------------------------------
 
   private registerRoutes(): void {
     this.app.get("/healthz", async () => ({
@@ -244,14 +628,51 @@ export class ControlPlaneServer {
       }
     });
 
-    this.app.get("/api/session", async (request) => ({
-      authenticated: isOperatorAuthorized(request.headers, this.config.operatorToken),
-    }));
+    this.app.get("/api/session", async (request, reply) => {
+      if (hasTokenQueryParameter(request.raw.url)) {
+        reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
+        return;
+      }
+      const actor = await this.authenticateOperator(request);
+      const authMode = this.config.production ? "github" : "token";
+      if (actor === null) {
+        return {
+          authenticated: false,
+          authMode,
+          ...(this.config.githubOAuth !== undefined
+            ? { loginUrl: "/api/auth/github/start" }
+            : {}),
+        };
+      }
+      const repositories = await this.viewRepositoriesFor(actor);
+      return {
+        authenticated: true,
+        authMode,
+        user: { id: actor.userId, login: actor.login },
+        repositories: repositories.map((repo) => ({
+          owner: repo.owner,
+          name: repo.name,
+          role: repo.role,
+        })),
+        canDispatch: actor.type === "dev-token" || repositories.some((repo) => repo.role === "admin"),
+        ...(this.config.githubOAuth !== undefined
+          ? { loginUrl: "/api/auth/github/start" }
+          : {}),
+      };
+    });
 
     this.app.post("/api/session", async (request, reply) => {
-      if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
-        reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
-        return;
+      if (!this.checkOriginAndQuery(request, reply)) return reply;
+      if (this.config.production) {
+        await this.audit.recordBestEffort({
+          actor: { type: "operator", login: "anonymous" },
+          action: "auth_login",
+          target: "token",
+          result: "denied",
+          details: { reason: "token_auth_disabled" },
+        });
+        reply.code(403).send({ error: "TOKEN_AUTH_DISABLED" });
+        return reply;
       }
       const body = request.body as { token?: unknown } | null | undefined;
       if (
@@ -262,36 +683,217 @@ export class ControlPlaneServer {
         body.token.length > 512
       ) {
         reply.code(400).send({ error: "INVALID_REQUEST" });
-        return;
+        return reply;
       }
-      if (!safeEqual(body.token, this.config.operatorToken)) {
+      if (this.config.operatorToken === undefined || !safeEqual(body.token, this.config.operatorToken)) {
+        await this.audit.recordBestEffort({
+          actor: { type: "operator", login: "anonymous" },
+          action: "auth_login",
+          target: "token",
+          result: "denied",
+          details: { reason: "invalid_token" },
+        });
         reply.code(401).send({ error: "INVALID_TOKEN" });
-        return;
+        return reply;
       }
       reply.header(
         "set-cookie",
         buildSessionCookie(this.config.operatorToken, { secure: this.config.cookieSecure }),
       );
+      await this.audit.recordBestEffort({
+        actor: { type: "dev-token", id: "dev", login: "dev-operator" },
+        action: "auth_login",
+        target: "token",
+        result: "success",
+      });
       return { authenticated: true };
     });
 
     this.app.delete("/api/session", async (request, reply) => {
-      if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
-        reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
-        return;
+      if (!this.checkOriginAndQuery(request, reply)) return reply;
+      const cookies = parseCookies(request.headers.cookie);
+      const sessionCookie = cookies[OPERATOR_SESSION_COOKIE];
+      if (sessionCookie !== undefined && sessionCookie.startsWith("aac_os_")) {
+        const session = await this.operatorSessions.findValidByToken(sessionCookie, this.now());
+        await this.operatorSessions.revokeByToken(sessionCookie);
+        if (session !== null) {
+          await this.audit.recordBestEffort({
+            actor: { type: "operator", id: String(session.githubUserId), login: session.githubLogin },
+            action: "auth_logout",
+            target: "session",
+            result: "success",
+          });
+        }
       }
-      reply.header("set-cookie", buildClearSessionCookie({ secure: this.config.cookieSecure }));
+      reply.header("set-cookie", buildClearOperatorSessionCookie({ secure: this.config.cookieSecure }));
       reply.code(204).send();
-      return;
+      return reply;
     });
 
-    const requireOperator = async (
-      request: FastifyRequest,
-      reply: FastifyReply,
-    ): Promise<FastifyReply | undefined> => {
-      if (!this.operatorAuth(request, reply)) return reply;
-      return undefined;
-    };
+    this.app.get("/api/auth/github/start", async (request, reply) => {
+      if (this.config.githubOAuth === undefined) {
+        reply.code(404).send({ error: "OAUTH_NOT_CONFIGURED" });
+        return reply;
+      }
+      if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
+        reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
+        return reply;
+      }
+      if (hasTokenQueryParameter(request.raw.url)) {
+        reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
+        return reply;
+      }
+      const state = await this.operatorSessions.createOAuthState();
+      const authorizeUrl = this.githubClient.buildAuthorizeUrl(state.state);
+      reply.header(
+        "set-cookie",
+        buildOAuthStateCookie(state.nonceCookie, {
+          secure: this.config.cookieSecure,
+          maxAgeSeconds: Math.floor(this.config.oauthStateTtlMs / 1000),
+        }),
+      );
+      reply.header("cache-control", "no-store");
+      reply.code(302).header("location", authorizeUrl).send();
+      return reply;
+    });
+
+    this.app.get("/api/auth/github/callback", async (request, reply) => {
+      if (this.config.githubOAuth === undefined) {
+        reply.code(404).send({ error: "OAUTH_NOT_CONFIGURED" });
+        return reply;
+      }
+      if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
+        reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
+        return reply;
+      }
+      const query = request.query as { code?: unknown; state?: unknown; error?: unknown };
+      const cookies = parseCookies(request.headers.cookie);
+      const nonceCookie = cookies[OAUTH_STATE_COOKIE];
+      const clearState = buildClearOAuthStateCookie({ secure: this.config.cookieSecure });
+      if (typeof query.error === "string" && query.error.length > 0) {
+        reply.header("set-cookie", clearState);
+        await this.audit.recordBestEffort({
+          actor: { type: "operator", login: "anonymous" },
+          action: "auth_login",
+          target: "github",
+          result: "denied",
+          details: { reason: "oauth_denied" },
+        });
+        reply.code(403).send({ error: "OAUTH_DENIED" });
+        return reply;
+      }
+      if (
+        typeof query.code !== "string" ||
+        query.code.length === 0 ||
+        query.code.length > 512 ||
+        typeof query.state !== "string" ||
+        query.state.length < 16 ||
+        query.state.length > 256 ||
+        nonceCookie === undefined ||
+        nonceCookie.length === 0
+      ) {
+        reply.header("set-cookie", clearState);
+        reply.code(400).send({ error: "INVALID_REQUEST" });
+        return reply;
+      }
+      const stateValid = await this.operatorSessions.consumeOAuthState(query.state, nonceCookie);
+      if (!stateValid) {
+        reply.header("set-cookie", clearState);
+        await this.audit.recordBestEffort({
+          actor: { type: "operator", login: "anonymous" },
+          action: "auth_login",
+          target: "github",
+          result: "denied",
+          details: { reason: "oauth_state_invalid" },
+        });
+        reply.code(403).send({ error: "OAUTH_STATE_INVALID" });
+        return reply;
+      }
+      let user;
+      let accessToken: string;
+      try {
+        const tokens = await this.githubClient.exchangeOAuthCode(query.code);
+        accessToken = tokens.accessToken;
+        user = await this.githubClient.getAuthenticatedUser(accessToken);
+      } catch {
+        reply.header("set-cookie", clearState);
+        await this.audit.recordBestEffort({
+          actor: { type: "operator", login: "anonymous" },
+          action: "auth_login",
+          target: "github",
+          result: "failure",
+          details: { reason: "oauth_exchange_failed" },
+        });
+        reply.code(401).send({ error: "OAUTH_FAILED" });
+        return reply;
+      }
+      let hasRepositoryAccess = false;
+      for (const repo of this.config.allowedRepositories) {
+        try {
+          const access = await this.githubClient.getRepositoryAccess(
+            accessToken,
+            repo.owner,
+            repo.name,
+            user.login,
+          );
+          if (
+            access.permission !== "none" &&
+            (repo.id === undefined || access.repositoryId === repo.id)
+          ) {
+            hasRepositoryAccess = true;
+            break;
+          }
+        } catch {
+          // Fail closed for this repository; continue checking other allowlisted repos.
+        }
+      }
+      if (!hasRepositoryAccess) {
+        reply.header("set-cookie", clearState);
+        await this.audit.recordBestEffort({
+          actor: { type: "github", id: String(user.id), login: user.login },
+          action: "auth_login",
+          target: "github",
+          result: "denied",
+          details: { reason: "no_allowlisted_repository_access" },
+        });
+        reply.code(403).send({ error: "NOT_AUTHORIZED" });
+        return reply;
+      }
+      const existingSessionCookie = cookies[OPERATOR_SESSION_COOKIE];
+      let rotatedFrom: string | null = null;
+      if (existingSessionCookie !== undefined && existingSessionCookie.startsWith("aac_os_")) {
+        const existing = await this.operatorSessions.findValidByToken(existingSessionCookie, this.now());
+        if (existing !== null) {
+          rotatedFrom = existing.id;
+          await this.operatorSessions.revokeById(existing.id);
+        }
+      }
+      const session = await this.operatorSessions.createSession({
+        githubUserId: user.id,
+        githubLogin: user.login,
+        oauthAccessToken: accessToken,
+        rotatedFrom,
+      });
+      this.permissions.clearCache();
+      const maxAgeSeconds = Math.floor(this.config.sessionTtlMs / 1000);
+      const sessionCookie = buildOperatorSessionCookie(session.token, {
+        secure: this.config.cookieSecure,
+        maxAgeSeconds,
+      });
+      reply.header("set-cookie", [clearState, sessionCookie]);
+      reply.header("cache-control", "no-store");
+      await this.audit.recordBestEffort({
+        actor: { type: "operator", id: String(user.id), login: user.login },
+        action: "auth_login",
+        target: "github",
+        result: "success",
+        details: { rotated: rotatedFrom !== null },
+      });
+      reply.code(302).header("location", "/").send();
+      return reply;
+    });
+
+    const requireOperator = this.requireOperator;
 
     this.app.get("/api/runs", { preHandler: requireOperator }, async (request, reply) => {
       const query = request.query as { limit?: unknown };
@@ -308,7 +910,15 @@ export class ControlPlaneServer {
         }
         limit = Math.min(parsed, this.config.maxPageLimit);
       }
-      const runs = await this.runs.listSummaries(limit);
+      const actor = this.actorOf(request);
+      if (actor.type === "dev-token" && !this.config.production) {
+        const runs = await this.runs.listSummaries(limit);
+        return { runs };
+      }
+      const accessible = await this.viewRepositoriesFor(actor);
+      const runs = await this.runs.listSummaries(limit, {
+        repositories: accessible.map((repo) => ({ owner: repo.owner, name: repo.name })),
+      });
       return { runs };
     });
 
@@ -326,7 +936,25 @@ export class ControlPlaneServer {
           reply.code(404).send({ error: "RUN_NOT_FOUND" });
           return;
         }
-        return { run: toRunDetail(run) };
+        if (
+          !(await this.requireRole(
+            request,
+            reply,
+            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+            "view",
+            run.id,
+          ))
+        ) {
+          return;
+        }
+        const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id).catch(() => null);
+        return {
+          run: {
+            ...toRunDetail(run),
+            checkpoint: checkpoint?.summary ?? null,
+            checkpointStatus: checkpoint?.status ?? null,
+          },
+        };
       },
     );
 
@@ -342,6 +970,17 @@ export class ControlPlaneServer {
         const run = await this.runs.findById(id);
         if (!run) {
           reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (
+          !(await this.requireRole(
+            request,
+            reply,
+            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+            "view",
+            run.id,
+          ))
+        ) {
           return;
         }
         const query = request.query as { after?: unknown; limit?: unknown };
@@ -386,21 +1025,423 @@ export class ControlPlaneServer {
       },
     );
 
+    this.app.post(
+      "/api/runs",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        const actor = this.actorOf(request);
+        const first = DispatchFirstPassSchema.safeParse(request.body);
+        if (!first.success) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const [owner, name] = first.data.repository.split("/");
+        if (owner === undefined || name === undefined) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const allowed = findAllowedRepository(this.config, owner, name);
+        if (allowed === null) {
+          await this.audit.recordBestEffort({
+            actor: { type: actor.type, id: actor.userId, login: actor.login },
+            action: "run_dispatch",
+            target: "dispatch",
+            result: "denied",
+            details: { reason: "repository_not_allowed" },
+          });
+          reply.code(403).send({ error: "REPOSITORY_NOT_ALLOWED" });
+          return;
+        }
+        if (
+          !(await this.requireRole(
+            request,
+            reply,
+            { owner: allowed.owner, name: allowed.name, ...(allowed.id !== undefined ? { id: allowed.id } : {}) },
+            "dispatch",
+          ))
+        ) {
+          return;
+        }
+        const rawIdempotency = request.headers["idempotency-key"];
+        const idempotencyKey = Array.isArray(rawIdempotency)
+          ? rawIdempotency[0]
+          : rawIdempotency;
+        try {
+          const result = await this.dispatchService.dispatch(
+            request.body,
+            { id: actor.userId, login: actor.login, type: actor.type },
+            idempotencyKey,
+          );
+          reply.code(result.statusCode).send(result.body);
+        } catch (error) {
+          this.handleDispatchError(reply, error);
+        }
+      },
+    );
+
+    this.app.post(
+      "/api/runs/:id/cancel",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        const { id } = request.params as { id?: string };
+        if (id === undefined || !UUID_PATTERN.test(id)) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        const run = await this.runs.findById(id);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (
+          !(await this.requireRole(
+            request,
+            reply,
+            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+            "cancel",
+            run.id,
+          ))
+        ) {
+          return;
+        }
+        const actor = this.actorOf(request);
+        try {
+          const result = await this.dispatchService.cancelRun(
+            run.id,
+            { id: actor.userId, login: actor.login, type: actor.type },
+            request.id,
+          );
+          reply.code(result.statusCode).send(result.body);
+        } catch (error) {
+          this.handleDispatchError(reply, error);
+        }
+      },
+    );
+
+    this.app.get(
+      "/api/audit",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        const actor = this.actorOf(request);
+        const query = request.query as { runId?: unknown; limit?: unknown };
+        let limit = 100;
+        if (query.limit !== undefined) {
+          if (typeof query.limit !== "string" || !/^\d+$/.test(query.limit)) {
+            reply.code(400).send({ error: "INVALID_QUERY" });
+            return;
+          }
+          limit = Math.min(Math.max(Number(query.limit), 1), 1_000);
+        }
+        if (query.runId !== undefined) {
+          if (typeof query.runId !== "string" || !UUID_PATTERN.test(query.runId)) {
+            reply.code(400).send({ error: "INVALID_QUERY" });
+            return;
+          }
+          const run = await this.runs.findById(query.runId);
+          if (!run) {
+            reply.code(404).send({ error: "RUN_NOT_FOUND" });
+            return;
+          }
+          if (
+            !(await this.requireRole(
+              request,
+              reply,
+              { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+              "audit",
+              run.id,
+            ))
+          ) {
+            return;
+          }
+          const records = (await this.audit.listRecent(1_000)).filter((record) => record.runId === query.runId);
+          return { records: records.slice(0, limit) };
+        }
+        if (!(await this.requireAdminAnyRepository(request, reply))) return;
+        void actor;
+        return { records: await this.audit.listRecent(limit) };
+      },
+    );
+
+    this.app.get(
+      "/api/metrics",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        if (!(await this.requireAdminAnyRepository(request, reply))) return;
+        const query = request.query as { format?: unknown };
+        if (query.format === "prometheus") {
+          reply.type("text/plain; version=0.0.4; charset=utf-8");
+          return reply.send(this.metrics.renderPrometheus());
+        }
+        return { metrics: this.metrics.snapshot() };
+      },
+    );
+
+    this.app.put(
+      "/api/runner/checkpoints/:checkpointId",
+      { bodyLimit: Math.ceil(CHECKPOINT_LIMITS.maxTotalBytes * 1.5) + 1_048_576 },
+      async (request, reply) => {
+        if (this.artifactStore === null) {
+          reply.code(503).send({ error: "ARTIFACT_STORE_UNAVAILABLE" });
+          return;
+        }
+        const { checkpointId } = request.params as { checkpointId?: string };
+        if (checkpointId === undefined || !UUID_PATTERN.test(checkpointId)) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const auth = await this.authenticateRunnerSession(request, reply);
+        if (auth === null) return;
+        const run = await this.runs.findById(auth.session.runId);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.endedAt !== null || run.result !== null) {
+          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
+          return;
+        }
+        const parsed = CheckpointUploadSchema.safeParse(request.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        const { summary, artifacts } = parsed.data;
+        if (summary.checkpointId !== checkpointId) {
+          reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        if (summary.sourceRunId !== run.id) {
+          reply.code(403).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        if (
+          summary.repository === null ||
+          summary.repository.owner !== run.repositoryOwner ||
+          summary.repository.name !== run.repositoryName ||
+          summary.repository.id !== run.repositoryId
+        ) {
+          reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        const latestState = await this.events.latestRunState(run.id);
+        if (latestState !== null) {
+          const safe =
+            (latestState.status === "ready" || latestState.status === "stopping") &&
+            latestState.agentActive === false &&
+            latestState.pendingDialogIds.length === 0 &&
+            latestState.queue.steering.length === 0 &&
+            latestState.queue.followUp.length === 0;
+          if (!safe) {
+            reply.code(409).send({ error: "CHECKPOINT_UNSAFE_BOUNDARY" });
+            return;
+          }
+        }
+        const manifestByName = new Map(summary.artifacts.map((artifact) => [artifact.name, artifact]));
+        if (manifestByName.size !== summary.artifacts.length || manifestByName.size !== artifacts.length) {
+          reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        const decoded: Array<{ name: string; data: Buffer; bytes: number; sha256: string }> = [];
+        const names = new Set<string>();
+        let totalBytes = 8;
+        for (const artifact of artifacts) {
+          if (names.has(artifact.name)) {
+            reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          names.add(artifact.name);
+          if (!CHECKPOINT_ARTIFACT_DATA_PATTERN.test(artifact.data)) {
+            reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          let data: Buffer;
+          try {
+            data = Buffer.from(artifact.data, "base64");
+          } catch {
+            reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          if (data.byteLength > CHECKPOINT_LIMITS.maxArtifactBytes) {
+            reply.code(413).send({ error: "CHECKPOINT_TOO_LARGE" });
+            return;
+          }
+          totalBytes += data.byteLength;
+          if (totalBytes > CHECKPOINT_LIMITS.maxTotalBytes) {
+            reply.code(413).send({ error: "CHECKPOINT_TOO_LARGE" });
+            return;
+          }
+          const sha256 = createHash("sha256").update(data).digest("hex");
+          const manifest = manifestByName.get(artifact.name);
+          if (
+            manifest === undefined ||
+            manifest.bytes !== data.byteLength ||
+            manifest.sha256 !== sha256
+          ) {
+            reply.code(400).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          decoded.push({ name: artifact.name, data, bytes: data.byteLength, sha256 });
+        }
+        const existing = await this.checkpoints.findById(checkpointId);
+        if (existing !== null) {
+          if (existing.sourceRunId !== run.id) {
+            reply.code(409).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          const existingByName = new Map(
+            existing.artifacts.map((artifact) => [artifact.name, `${artifact.bytes}:${artifact.sha256}`]),
+          );
+          const sameManifest =
+            existingByName.size === manifestByName.size &&
+            summary.artifacts.every(
+              (artifact) => existingByName.get(artifact.name) === `${artifact.bytes}:${artifact.sha256}`,
+            );
+          if (!sameManifest) {
+            reply.code(409).send({ error: "CHECKPOINT_INVALID" });
+            return;
+          }
+          reply.code(200).send({ checkpoint: existing.summary, idempotent: true });
+          return;
+        }
+        const storedArtifacts: Array<{ name: string; bytes: number; sha256: string; storageKey: string }> = [];
+        try {
+          for (const artifact of decoded) {
+            const storageKey = `checkpoints/${checkpointId}/${artifact.name}.aac`;
+            const stored = await this.artifactStore.put(storageKey, artifact.data);
+            storedArtifacts.push({
+              name: artifact.name,
+              bytes: stored.bytes,
+              sha256: stored.sha256,
+              storageKey,
+            });
+          }
+          const expiresAt = new Date(
+            this.now() + this.config.runRetentionDays * 24 * 60 * 60 * 1000,
+          ).toISOString();
+          await this.checkpoints.create(summary, storedArtifacts, expiresAt);
+        } catch {
+          await this.artifactStore.deletePrefix(`checkpoints/${checkpointId}`).catch(() => undefined);
+          reply.code(500).send({ error: "CHECKPOINT_STORE_FAILED" });
+          return;
+        }
+        this.metrics.inc("checkpoints_created_total");
+        this.metrics.inc("checkpoint_bytes_total", decoded.reduce((sum, item) => sum + item.bytes, 0));
+        this.metrics.set(
+          "artifact_store_bytes",
+          await this.artifactStore.usageBytes().catch(() => 0),
+        );
+        await this.audit.recordBestEffort({
+          actor: {
+            type: "runner",
+            id: String(run.repositoryId),
+            login: `${run.repositoryOwner}/${run.repositoryName}`,
+          },
+          runId: run.id,
+          action: "checkpoint_created",
+          target: checkpointId,
+          result: "success",
+          details: {
+            checkpointId,
+            artifactCount: decoded.length,
+            bytes: decoded.reduce((sum, item) => sum + item.bytes, 0),
+            reason: summary.reason,
+          },
+        });
+        reply.code(201).send({ checkpoint: summary });
+      },
+    );
+
+    this.app.get(
+      "/api/runner/checkpoints/:checkpointId",
+      async (request, reply) => {
+        if (this.artifactStore === null) {
+          reply.code(503).send({ error: "ARTIFACT_STORE_UNAVAILABLE" });
+          return;
+        }
+        const { checkpointId } = request.params as { checkpointId?: string };
+        if (checkpointId === undefined || !UUID_PATTERN.test(checkpointId)) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const auth = await this.authenticateRunnerSession(request, reply);
+        if (auth === null) return;
+        const run = await this.runs.findById(auth.session.runId);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.resumeFromCheckpointId !== checkpointId) {
+          reply.code(403).send({ error: "FORBIDDEN" });
+          return;
+        }
+        const checkpoint = await this.checkpoints.findById(checkpointId);
+        if (!checkpoint) {
+          reply.code(404).send({ error: "CHECKPOINT_NOT_FOUND" });
+          return;
+        }
+        if (
+          checkpoint.status === "expired" ||
+          checkpoint.status === "revoked" ||
+          Date.parse(checkpoint.expiresAt) <= this.now()
+        ) {
+          reply.code(409).send({ error: "CHECKPOINT_UNAVAILABLE" });
+          return;
+        }
+        if (
+          checkpoint.summary.repository === null ||
+          checkpoint.summary.repository.owner !== run.repositoryOwner ||
+          checkpoint.summary.repository.name !== run.repositoryName ||
+          checkpoint.summary.repository.id !== run.repositoryId
+        ) {
+          reply.code(403).send({ error: "CHECKPOINT_INVALID" });
+          return;
+        }
+        const artifacts: Array<{ name: string; data: string }> = [];
+        let totalBytes = 0;
+        try {
+          for (const artifact of checkpoint.artifacts) {
+            const data = await this.artifactStore.get(artifact.storageKey);
+            if (data === null) {
+              reply.code(500).send({ error: "CHECKPOINT_CORRUPT" });
+              return;
+            }
+            totalBytes += data.byteLength;
+            if (
+              data.byteLength !== artifact.bytes ||
+              createHash("sha256").update(data).digest("hex") !== artifact.sha256 ||
+              totalBytes > CHECKPOINT_LIMITS.maxTotalBytes
+            ) {
+              reply.code(500).send({ error: "CHECKPOINT_CORRUPT" });
+              return;
+            }
+            artifacts.push({ name: artifact.name, data: data.toString("base64") });
+          }
+        } catch {
+          reply.code(500).send({ error: "CHECKPOINT_CORRUPT" });
+          return;
+        }
+        this.metrics.inc("checkpoint_downloads_total");
+        await this.audit.recordBestEffort({
+          actor: { type: "runner", login: `${run.repositoryOwner}/${run.repositoryName}` },
+          runId: run.id,
+          action: "checkpoint_download",
+          target: checkpointId,
+          result: "success",
+          details: { checkpointId, artifactCount: artifacts.length, bytes: totalBytes },
+        });
+        return { checkpoint: checkpoint.summary, artifacts };
+      },
+    );
+
     this.app.get(
       "/ws",
       {
         websocket: true,
         preValidation: async (request, reply) => {
-          if (hasTokenQueryParameter(request.raw.url)) {
-            reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
-            return;
-          }
-          if (!isOperatorAuthorized(request.headers, this.config.operatorToken)) {
+          if (!this.checkOriginAndQuery(request, reply)) return;
+          const actor = await this.authenticateOperator(request);
+          if (actor === null) {
             reply.code(401).send({ error: "UNAUTHORIZED" });
-            return;
-          }
-          if (!isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)) {
-            reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
             return;
           }
           const query = request.query as { runId?: unknown };
@@ -408,16 +1449,36 @@ export class ControlPlaneServer {
             reply.code(400).send({ error: "RUN_ID_REQUIRED" });
             return;
           }
-          const exists = await this.pool.query("SELECT 1 FROM runs WHERE id = $1", [query.runId]);
-          if (exists.rowCount === 0) {
+          const run = await this.runs.findById(query.runId);
+          if (!run) {
             reply.code(404).send({ error: "RUN_NOT_FOUND" });
             return;
           }
+          const role = await this.roleFor(actor, {
+            owner: run.repositoryOwner,
+            name: run.repositoryName,
+            id: run.repositoryId,
+          });
+          if (!isAuthorizedForAction(role, "view")) {
+            await this.audit.recordBestEffort({
+              actor: { type: actor.type, id: actor.userId, login: actor.login },
+              runId: run.id,
+              action: "websocket_connect",
+              target: run.id,
+              result: "denied",
+              details: { repository: `${run.repositoryOwner}/${run.repositoryName}` },
+            });
+            reply.code(403).send({ error: "FORBIDDEN" });
+            return;
+          }
+          (request as AuthenticatedRequest).aacActor = actor;
+          (request as AuthenticatedRequest).aacRole = role;
         },
       },
       (socket: WebSocket, request: FastifyRequest) => {
         const query = request.query as { runId?: string };
-        if (typeof query.runId !== "string") {
+        const req = request as AuthenticatedRequest;
+        if (typeof query.runId !== "string" || req.aacActor === undefined) {
           try {
             socket.close(1008, "runId required");
           } catch {
@@ -425,7 +1486,12 @@ export class ControlPlaneServer {
           }
           return;
         }
-        void this.operatorManager.handleConnection(socket, query.runId);
+        void this.operatorManager.handleConnection(
+          socket,
+          query.runId,
+          req.aacActor,
+          req.aacRole ?? null,
+        );
       },
     );
 
@@ -438,10 +1504,6 @@ export class ControlPlaneServer {
             reply.code(400).send({ error: "TOKEN_IN_QUERY_NOT_ALLOWED" });
             return;
           }
-          if (!isRunnerAuthorized(request.headers, this.config.runnerToken)) {
-            reply.code(401).send({ error: "UNAUTHORIZED" });
-            return;
-          }
           if (
             request.headers.origin !== undefined &&
             !isAllowedOrigin(request.headers.origin, this.config.publicUrl, request.headers.host)
@@ -449,14 +1511,35 @@ export class ControlPlaneServer {
             reply.code(403).send({ error: "ORIGIN_NOT_ALLOWED" });
             return;
           }
+          const auth = await this.resolveRunnerHandshakeAuth(request);
+          if (auth === null) {
+            this.metrics.inc("runner_handshake_rejected_total");
+            reply.code(401).send({ error: "UNAUTHORIZED" });
+            return;
+          }
+          (request as AuthenticatedRequest).aacRunnerAuth = auth;
         },
       },
-      (socket: WebSocket) => {
-        this.runnerManager.handleConnection(socket);
+      (socket: WebSocket, request: FastifyRequest) => {
+        const req = request as AuthenticatedRequest;
+        this.runnerManager.handleConnection(socket, req.aacRunnerAuth ?? { kind: "dev-token" });
       },
     );
   }
+
+  async runRetentionCleanup(): Promise<ReturnType<typeof runRetentionCleanup>> {
+    const deps: RetentionDeps = {
+      pool: this.pool,
+      config: this.config,
+      store: this.artifactStore,
+      audit: this.audit,
+      now: this.now,
+    };
+    return runRetentionCleanup(deps);
+  }
 }
+
+export { GitHubApiError };
 
 export function toSummary(run: Parameters<typeof toRunSummary>[0]): ReturnType<typeof toRunSummary> {
   return toRunSummary(run);

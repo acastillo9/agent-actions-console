@@ -958,3 +958,76 @@ ul {
     flex: 1 1 auto;
   }
 }
+
+.new-run-panel,
+.checkpoint-card {
+  margin-bottom: 1rem;
+}
+
+.new-run-form {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.new-run-form label,
+.checkpoint-card label {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.new-run-form input,
+.new-run-form select,
+.new-run-form textarea,
+.checkpoint-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
+}
+
+.button-link {
+  display: inline-block;
+  padding: 0.55rem 0.9rem;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.checkpoint-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.checkpoint-meta {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 1fr;
+  gap: 0.25rem 0.75rem;
+  font-size: 0.78rem;
+}
+
+.checkpoint-meta dt {
+  color: var(--muted);
+}
+
+.checkpoint-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.checkpoint-question pre {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 0.45rem;
+  font-size: 0.76rem;
+}

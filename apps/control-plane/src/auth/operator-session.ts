@@ -1,0 +1,326 @@
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
+import type { ControlPlaneConfig } from "../config.js";
+import type { GitHubClient } from "./github-api.js";
+import { decryptSecret, encryptSecret, hashSecret, randomToken, sha256Hex } from "./crypto.js";
+import { findAllowedRepository, roleFromGitHubPermission, type Role } from "./policy.js";
+
+export const OPERATOR_SESSION_COOKIE = "aac_operator_session";
+export const OAUTH_STATE_COOKIE = "aac_oauth_state";
+export const OPERATOR_SESSION_PREFIX = "aac_os_";
+
+export interface OperatorSessionRecord {
+  id: string;
+  githubUserId: number;
+  githubLogin: string;
+  oauthAccessToken: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+interface OperatorSessionRow {
+  id: string;
+  github_user_id: string | number;
+  github_login: string;
+  oauth_token_encrypted: string;
+  created_at: Date | string;
+  expires_at: Date | string;
+  revoked_at: Date | string | null;
+}
+
+function iso(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+export class OperatorSessionStore {
+  constructor(
+    private readonly pool: Pool,
+    private readonly config: ControlPlaneConfig,
+  ) {}
+
+  private hashSessionToken(token: string): string {
+    return hashSecret(this.config.sessionSecret, `operator-session:v1:${token}`);
+  }
+
+  private hashState(value: string): string {
+    return hashSecret(this.config.sessionSecret, `oauth-state:v1:${value}`);
+  }
+
+  isOperatorSessionToken(token: string): boolean {
+    return token.startsWith(OPERATOR_SESSION_PREFIX);
+  }
+
+  async createSession(input: {
+    githubUserId: number;
+    githubLogin: string;
+    oauthAccessToken: string;
+    rotatedFrom?: string | null;
+  }): Promise<{ id: string; token: string; expiresAt: string }> {
+    const id = randomUUID();
+    const token = `${OPERATOR_SESSION_PREFIX}${randomToken(32)}`;
+    const expiresAt = new Date(Date.now() + this.config.sessionTtlMs).toISOString();
+    const encrypted = encryptSecret(input.oauthAccessToken, this.config.sessionSecret);
+    await this.pool.query(
+      `INSERT INTO operator_sessions
+         (id, token_hash, github_user_id, github_login, oauth_token_encrypted, expires_at, rotated_from)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        id,
+        this.hashSessionToken(token),
+        input.githubUserId,
+        input.githubLogin,
+        encrypted,
+        expiresAt,
+        input.rotatedFrom ?? null,
+      ],
+    );
+    return { id, token, expiresAt };
+  }
+
+  private mapRow(row: OperatorSessionRow): OperatorSessionRecord | null {
+    const oauthAccessToken = decryptSecret(row.oauth_token_encrypted, this.config.sessionSecret);
+    if (oauthAccessToken === null) return null;
+    return {
+      id: row.id,
+      githubUserId: Number(row.github_user_id),
+      githubLogin: row.github_login,
+      oauthAccessToken,
+      createdAt: iso(row.created_at),
+      expiresAt: iso(row.expires_at),
+      revokedAt: row.revoked_at === null ? null : iso(row.revoked_at),
+    };
+  }
+
+  async findValidByToken(token: string, nowMs: number = Date.now()): Promise<OperatorSessionRecord | null> {
+    if (!this.isOperatorSessionToken(token)) return null;
+    const result = await this.pool.query<OperatorSessionRow>(
+      `SELECT * FROM operator_sessions
+       WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2`,
+      [this.hashSessionToken(token), new Date(nowMs).toISOString()],
+    );
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  async findValidById(id: string, nowMs: number = Date.now()): Promise<OperatorSessionRecord | null> {
+    const result = await this.pool.query<OperatorSessionRow>(
+      `SELECT * FROM operator_sessions
+       WHERE id = $1 AND revoked_at IS NULL AND expires_at > $2`,
+      [id, new Date(nowMs).toISOString()],
+    );
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  async touch(id: string): Promise<void> {
+    await this.pool
+      .query("UPDATE operator_sessions SET last_seen_at = now() WHERE id = $1", [id])
+      .catch(() => undefined);
+  }
+
+  async revokeById(id: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE operator_sessions SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1`,
+      [id],
+    );
+  }
+
+  async revokeByToken(token: string): Promise<void> {
+    if (!this.isOperatorSessionToken(token)) return;
+    await this.pool.query(
+      `UPDATE operator_sessions SET revoked_at = COALESCE(revoked_at, now())
+       WHERE token_hash = $1`,
+      [this.hashSessionToken(token)],
+    );
+  }
+
+  async createOAuthState(): Promise<{ state: string; nonceCookie: string; expiresAt: string }> {
+    const state = randomToken(32);
+    const nonceCookie = randomToken(32);
+    const expiresAt = new Date(Date.now() + this.config.oauthStateTtlMs).toISOString();
+    await this.pool.query(
+      `INSERT INTO oauth_states (state_hash, nonce_cookie_hash, expires_at)
+       VALUES ($1,$2,$3)`,
+      [this.hashState(`state:${state}`), this.hashState(`nonce:${nonceCookie}`), expiresAt],
+    );
+    return { state, nonceCookie, expiresAt };
+  }
+
+  async consumeOAuthState(state: string, nonceCookie: string): Promise<boolean> {
+    if (state.length < 16 || state.length > 256 || nonceCookie.length < 16 || nonceCookie.length > 256) {
+      return false;
+    }
+    const result = await this.pool.query<{ state_hash: string }>(
+      `UPDATE oauth_states SET consumed_at = now()
+       WHERE state_hash = $1 AND nonce_cookie_hash = $2
+         AND consumed_at IS NULL AND expires_at > now()
+       RETURNING state_hash`,
+      [this.hashState(`state:${state}`), this.hashState(`nonce:${nonceCookie}`)],
+    );
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async pruneExpired(nowMs: number = Date.now()): Promise<number> {
+    const nowIso = new Date(nowMs).toISOString();
+    const sessions = await this.pool.query(
+      "DELETE FROM operator_sessions WHERE expires_at < $1",
+      [nowIso],
+    );
+    const states = await this.pool.query("DELETE FROM oauth_states WHERE expires_at < $1", [nowIso]);
+    return (sessions.rowCount ?? 0) + (states.rowCount ?? 0);
+  }
+}
+
+export interface OperatorActor {
+  type: "operator" | "dev-token";
+  sessionId: string;
+  userId: string;
+  login: string;
+}
+
+interface CacheEntry {
+  role: Role | null;
+  expiresAtMs: number;
+}
+
+export class PermissionService {
+  private readonly cache = new Map<string, CacheEntry>();
+
+  constructor(
+    private readonly config: ControlPlaneConfig,
+    private readonly github: GitHubClient,
+    private readonly sessions: OperatorSessionStore,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  clearCache(): void {
+    this.cache.clear();
+  }
+
+  private cacheKey(actor: OperatorActor, owner: string, name: string): string {
+    return `${actor.userId}:${owner.toLowerCase()}/${name.toLowerCase()}`;
+  }
+
+  private pruneCache(nowMs: number): void {
+    for (const [key, entry] of this.cache) {
+      if (entry.expiresAtMs <= nowMs) this.cache.delete(key);
+    }
+    while (this.cache.size > 10_000) {
+      const oldest = this.cache.keys().next();
+      if (oldest.done) break;
+      this.cache.delete(oldest.value);
+    }
+  }
+
+  async getRole(
+    actor: OperatorActor,
+    repository: { owner: string; name: string; id?: number },
+  ): Promise<Role | null> {
+    if (actor.type === "dev-token") {
+      return this.config.production ? null : "admin";
+    }
+    const allowed = findAllowedRepository(this.config, repository.owner, repository.name);
+    if (allowed === null) return null;
+    if (
+      allowed.id !== undefined &&
+      repository.id !== undefined &&
+      allowed.id !== repository.id
+    ) {
+      return null;
+    }
+    const nowMs = this.now();
+    this.pruneCache(nowMs);
+    const key = this.cacheKey(actor, allowed.owner, allowed.name);
+    const cached = this.cache.get(key);
+    if (cached !== undefined && cached.expiresAtMs > nowMs) return cached.role;
+
+    let role: Role | null = null;
+    try {
+      const session = await this.sessions.findValidById(actor.sessionId, nowMs);
+      if (session !== null && session.githubLogin.toLowerCase() === actor.login.toLowerCase()) {
+        const access = await this.github.getRepositoryAccess(
+          session.oauthAccessToken,
+          allowed.owner,
+          allowed.name,
+          session.githubLogin,
+        );
+        if (
+          access.permission !== "none" &&
+          (allowed.id === undefined ||
+            access.repositoryId === null ||
+            access.repositoryId === allowed.id) &&
+          (repository.id === undefined || access.repositoryId === null || access.repositoryId === repository.id)
+        ) {
+          role = roleFromGitHubPermission(access.permission, session.githubLogin, this.config);
+        }
+      }
+    } catch {
+      role = null;
+    }
+    const expires = nowMs + (role === null ? Math.min(this.config.permissionCacheTtlMs, 10_000) : this.config.permissionCacheTtlMs);
+    this.cache.set(key, { role, expiresAtMs: expires });
+    return role;
+  }
+
+}
+
+function buildOpaqueCookie(
+  name: string,
+  value: string,
+  options: { secure: boolean; maxAgeSeconds: number; sameSite: "Strict" | "Lax"; path?: string },
+): string {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    "HttpOnly",
+    `SameSite=${options.sameSite}`,
+    `Path=${options.path ?? "/"}`,
+    `Max-Age=${options.maxAgeSeconds}`,
+  ];
+  if (options.secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function buildOperatorSessionCookie(
+  token: string,
+  options: { secure: boolean; maxAgeSeconds: number },
+): string {
+  return buildOpaqueCookie(OPERATOR_SESSION_COOKIE, token, {
+    secure: options.secure,
+    maxAgeSeconds: options.maxAgeSeconds,
+    sameSite: "Strict",
+  });
+}
+
+export function buildClearOperatorSessionCookie(options: { secure: boolean }): string {
+  return buildOpaqueCookie(OPERATOR_SESSION_COOKIE, "", {
+    secure: options.secure,
+    maxAgeSeconds: 0,
+    sameSite: "Strict",
+  });
+}
+
+export function buildOAuthStateCookie(
+  nonce: string,
+  options: { secure: boolean; maxAgeSeconds: number },
+): string {
+  return buildOpaqueCookie(OAUTH_STATE_COOKIE, nonce, {
+    secure: options.secure,
+    maxAgeSeconds: options.maxAgeSeconds,
+    sameSite: "Lax",
+    path: "/api/auth/github",
+  });
+}
+
+export function buildClearOAuthStateCookie(options: { secure: boolean }): string {
+  return buildOpaqueCookie(OAUTH_STATE_COOKIE, "", {
+    secure: options.secure,
+    maxAgeSeconds: 0,
+    sameSite: "Lax",
+    path: "/api/auth/github",
+  });
+}
+
+export function githubLoginHash(login: string): string {
+  return sha256Hex(`github-login:${login.toLowerCase()}`);
+}

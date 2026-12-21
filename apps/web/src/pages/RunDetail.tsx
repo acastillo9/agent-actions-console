@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { ConsoleSocket, type BrowserCommandInput } from "../api/socket";
 import {
   ApiError,
+  cancelRun,
+  dispatchRun,
   getRun,
   hydrateRunEvents,
+  type OperatorSessionInfo,
   type RunDetail as RunDetailRecord,
 } from "../api/runs";
+import { CheckpointCard } from "../components/CheckpointCard";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { RunStore } from "../state/run";
@@ -14,13 +18,28 @@ export interface RunDetailProps {
   runId: string;
   onBack: () => void;
   onUnauthorized: () => void;
+  session?: OperatorSessionInfo | null;
+  onOpenRun?: (runId: string) => void;
 }
 
 function shortSha(sha: string): string {
   return sha.length > 12 ? sha.slice(0, 12) : sha;
 }
 
-export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
+function newIdempotencyKey(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function RunDetail({
+  runId,
+  onBack,
+  onUnauthorized,
+  session,
+  onOpenRun,
+}: RunDetailProps) {
   const storeRef = useRef<RunStore | null>(null);
   if (storeRef.current === null) storeRef.current = new RunStore();
   const store = storeRef.current;
@@ -30,11 +49,17 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
   const [hydrated, setHydrated] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [socketReady, setSocketReady] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const handleError = useCallback(
     (caught: unknown, fallback: string): void => {
       if (caught instanceof ApiError && caught.status === 401) {
         onUnauthorized();
+        return;
+      }
+      if (caught instanceof ApiError && caught.status === 403) {
+        setLoadError("You are not authorized to view this run.");
         return;
       }
       if (caught instanceof ApiError && caught.status === 404) {
@@ -53,6 +78,7 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
     setHydrated(false);
     setLoadError(null);
     setSocketReady(false);
+    setActionError(null);
 
     const load = async (): Promise<void> => {
       try {
@@ -92,8 +118,11 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
           if (!cancelled) setRunRecord(detail);
         })
         .catch((caught: unknown) => {
-          if (!cancelled && caught instanceof ApiError && caught.status === 401) {
+          if (cancelled) return;
+          if (caught instanceof ApiError && caught.status === 401) {
             onUnauthorized();
+          } else if (caught instanceof ApiError && caught.status === 403) {
+            setLoadError("You are not authorized to view this run.");
           }
         });
     }, 1_000);
@@ -126,9 +155,54 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
     return socket.sendCommand(input) !== null;
   }, []);
 
+  const refreshRun = useCallback(async (): Promise<void> => {
+    try {
+      const detail = await getRun(runId);
+      setRunRecord(detail);
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Unable to refresh run");
+    }
+  }, [runId]);
+
+  const handleCancel = useCallback(async (): Promise<void> => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      await cancelRun(runId);
+      await refreshRun();
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Unable to cancel run");
+    } finally {
+      setActionBusy(false);
+    }
+  }, [actionBusy, refreshRun, runId]);
+
+  const handleResume = useCallback(
+    async (pendingAnswer?: string): Promise<void> => {
+      if (!runRecord) return;
+      const response = await dispatchRun(
+        {
+          repository: `${runRecord.repository.owner}/${runRecord.repository.name}`,
+          resumeFromRunId: runRecord.id,
+          ...(pendingAnswer !== undefined ? { pendingAnswer } : {}),
+        },
+        newIdempotencyKey("ui-resume"),
+      );
+      onOpenRun?.(response.run.id);
+    },
+    [onOpenRun, runRecord],
+  );
+
   const displayStatus = state.runFinalized?.status ?? runRecord?.status ?? "queued";
   const result = state.runFinalized ?? runRecord?.result ?? null;
   const errorSummary = runRecord?.errorSummary ?? null;
+  const canAdmin = session?.canDispatch === true;
+  const terminalStatus =
+    displayStatus === "completed" ||
+    displayStatus === "failed" ||
+    displayStatus === "cancelled" ||
+    displayStatus === "checkpointed";
 
   const topbarExtra = (
     <div className="run-detail-header" data-testid="run-detail-header">
@@ -144,10 +218,46 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
             {runRecord.repository.owner}/{runRecord.repository.name}
           </span>
           <span className="muted">
-            run {runRecord.githubRunId}.{runRecord.githubRunAttempt} · {runRecord.ref} @{" "}
-            {shortSha(runRecord.sha)}
+            {runRecord.githubRunId !== null
+              ? `run ${runRecord.githubRunId}.${runRecord.githubRunAttempt ?? 1}`
+              : "pending dispatch"}
+            {" · "}
+            {runRecord.ref} @ {shortSha(runRecord.sha)}
+            {runRecord.dispatchState ? ` · dispatch: ${runRecord.dispatchState}` : ""}
           </span>
           {runRecord.model ? <span className="muted">Model: {runRecord.model}</span> : null}
+          {runRecord.resumeFromRunId ? (
+            <span className="muted" data-testid="resumed-from">
+              resumed from {runRecord.resumeFromRunId}
+            </span>
+          ) : null}
+          {canAdmin ? (
+            <>
+              <button
+                type="button"
+                data-testid="checkpoint-run-button"
+                disabled={actionBusy || !socketReady || terminalStatus}
+                title="Stop new work, wait for an agent_settled safe boundary, and checkpoint this run"
+                onClick={() => sendCommand({ type: "checkpoint" })}
+              >
+                Checkpoint run
+              </button>
+              <button
+                type="button"
+                data-testid="cancel-run-button"
+                disabled={actionBusy || terminalStatus}
+                title="Cancel the GitHub Actions workflow run (distinct from Stop agent and Finish run)"
+                onClick={() => void handleCancel()}
+              >
+                {actionBusy ? "Cancelling…" : "Cancel run"}
+              </button>
+            </>
+          ) : null}
+          {actionError ? (
+            <span className="error" role="alert" data-testid="run-action-error">
+              {actionError}
+            </span>
+          ) : null}
         </>
       ) : (
         <span className="badge" data-testid="run-status">
@@ -201,7 +311,17 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
       connectionLabel="Control plane"
       shutdownLabel="Finish run"
       resultPanel={
-        <RunResult result={result} status={displayStatus} errorSummary={errorSummary} />
+        <>
+          {runRecord?.checkpoint ? (
+            <CheckpointCard
+              checkpoint={runRecord.checkpoint}
+              status={runRecord.checkpointStatus ?? null}
+              canResume={canAdmin}
+              onResume={handleResume}
+            />
+          ) : null}
+          <RunResult result={result} status={displayStatus} errorSummary={errorSummary} />
+        </>
       }
     />
   );

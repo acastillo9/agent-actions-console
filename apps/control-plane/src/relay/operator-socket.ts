@@ -11,9 +11,18 @@ import {
   type EventPayloads,
 } from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
+import type { AuditRepository } from "../audit.js";
 import type { CommandsRepository } from "../commands/repository.js";
 import { stableJson, type EventsRepository } from "../events/repository.js";
-import type { RunsRepository } from "../runs/repository.js";
+import type { MetricsRegistry } from "../metrics.js";
+import type { OperatorActor, PermissionService } from "../auth/operator-session.js";
+import {
+  commandAction,
+  isAuthorizedForAction,
+  requiredRoleForAction,
+  type Role,
+} from "../auth/policy.js";
+import type { RunRecord, RunsRepository } from "../runs/repository.js";
 import type { OperatorConnection, RunRegistry } from "./run-registry.js";
 
 export interface OperatorSocketDeps {
@@ -22,6 +31,10 @@ export interface OperatorSocketDeps {
   runs: RunsRepository;
   events: EventsRepository;
   commands: CommandsRepository;
+  audit: AuditRepository;
+  metrics: MetricsRegistry;
+  permissions: PermissionService;
+  now?: () => number;
 }
 
 function rawDataToString(data: RawData): string {
@@ -39,37 +52,62 @@ interface OperatorRecord extends OperatorConnection {
   readonly connectionId: string;
   readonly runId: string;
   readonly socket: WebSocket;
+  readonly actor: OperatorActor;
+  readonly role: Role | null;
   active: boolean;
   closed: boolean;
   lastSentSequence: number;
   lastSeenAt: number;
   bufferedEvents: BridgeEvent[];
   messageChain: Promise<void>;
+  pendingMessages: number;
+  rateWindowStart: number;
+  rateCount: number;
+  rateViolations: number;
 }
 
 export class OperatorSocketManager {
   private readonly records = new Set<OperatorRecord>();
+  private readonly now: () => number;
 
-  constructor(private readonly deps: OperatorSocketDeps) {}
+  constructor(private readonly deps: OperatorSocketDeps) {
+    this.now = deps.now ?? Date.now;
+  }
 
-  async handleConnection(socket: WebSocket, runId: string): Promise<void> {
+  async handleConnection(
+    socket: WebSocket,
+    runId: string,
+    actor: OperatorActor = {
+      type: "dev-token",
+      sessionId: "dev-token",
+      userId: "dev",
+      login: "dev-operator",
+    },
+    role: Role | null = this.deps.config.production ? null : "admin",
+  ): Promise<void> {
+    this.deps.metrics.inc("operator_connections_total");
     const record: OperatorRecord = {
       connectionId: randomUUID(),
       runId,
       socket,
+      actor,
+      role,
       active: false,
       closed: false,
       lastSentSequence: 0,
-      lastSeenAt: Date.now(),
+      lastSeenAt: this.now(),
       bufferedEvents: [],
       messageChain: Promise.resolve(),
+      pendingMessages: 0,
+      rateWindowStart: this.now(),
+      rateCount: 0,
+      rateViolations: 0,
       deliverLive: (event: BridgeEvent) => this.deliverLive(record, event),
     };
     this.records.add(record);
+    this.deps.metrics.set("operator_connections_active", this.records.size);
     this.deps.registry.addOperator(record);
 
-    // Attach listeners before the asynchronous bounds query so a client that
-    // sends resume immediately on open never loses its first frames.
     const listenersAttached = Promise.resolve();
     const setup = (async () => {
       try {
@@ -92,18 +130,49 @@ export class OperatorSocketManager {
     })();
 
     socket.on("pong", () => {
-      record.lastSeenAt = Date.now();
+      record.lastSeenAt = this.now();
     });
 
     socket.on("message", (data: RawData) => {
-      record.lastSeenAt = Date.now();
+      const nowMs = this.now();
+      record.lastSeenAt = nowMs;
       if (record.closed) return;
+      if (nowMs - record.rateWindowStart >= this.deps.config.rateLimitWindowMs) {
+        record.rateWindowStart = nowMs;
+        record.rateCount = 0;
+      }
+      record.rateCount += 1;
+      if (record.rateCount > this.deps.config.maxOperatorMessagesPerWindow) {
+        record.rateViolations += 1;
+        this.deps.metrics.inc("operator_messages_rate_limited_total");
+        if (record.rateViolations > this.deps.config.maxOperatorMessagesPerWindow) {
+          this.closeWithError(record, 1008, "operator rate limit exceeded");
+          return;
+        }
+        this.sendTransientCommandError(
+          record,
+          undefined,
+          undefined,
+          "RATE_LIMITED",
+          "Operator message rate limit exceeded",
+        );
+        return;
+      }
+      if (record.pendingMessages >= 256) {
+        this.deps.metrics.inc("operator_queue_overflows_total");
+        this.closeWithError(record, 1013, "operator message queue is full");
+        return;
+      }
       const raw = rawDataToString(data);
+      record.pendingMessages += 1;
       record.messageChain = record.messageChain
         .then(() => listenersAttached)
         .then(() => setup)
         .then(() => this.handleMessage(record, raw))
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          record.pendingMessages = Math.max(0, record.pendingMessages - 1);
+        });
     });
 
     const cleanup = (): void => this.cleanup(record);
@@ -112,11 +181,15 @@ export class OperatorSocketManager {
     await setup;
   }
 
-  sweepHeartbeats(now: number = Date.now()): void {
+  sweepHeartbeats(now: number = this.now()): void {
     const threshold = this.deps.config.heartbeatIntervalMs * 2.5;
     for (const record of [...this.records]) {
       if (record.closed) continue;
       if (now - record.lastSeenAt > threshold) {
+        if (record.socket.bufferedAmount > 0) {
+          this.closeWithError(record, 1013, "slow consumer; reconnect with resume");
+          continue;
+        }
         try {
           record.socket.terminate();
         } catch {
@@ -136,6 +209,7 @@ export class OperatorSocketManager {
         this.cleanup(record);
       }
     }
+    this.deps.metrics.set("operator_connections_active", this.records.size);
   }
 
   closeAll(): void {
@@ -158,8 +232,10 @@ export class OperatorSocketManager {
     if (record.closed) return;
     record.closed = true;
     this.records.delete(record);
+    this.deps.metrics.set("operator_connections_active", this.records.size);
     this.deps.registry.removeOperator(record);
     record.bufferedEvents = [];
+    this.updateBufferedGauge();
   }
 
   private closeWithError(record: OperatorRecord, code: number, reason: string): void {
@@ -184,6 +260,13 @@ export class OperatorSocketManager {
       return;
     }
     record.bufferedEvents.push(event);
+    this.updateBufferedGauge();
+  }
+
+  private updateBufferedGauge(): void {
+    let total = 0;
+    for (const candidate of this.records) total += candidate.bufferedEvents.length;
+    this.deps.metrics.set("operator_buffered_events", total);
   }
 
   private sendEvent(record: OperatorRecord, event: BridgeEvent): void {
@@ -275,6 +358,7 @@ export class OperatorSocketManager {
     if (record.closed) return;
     const parsed = parseCommandBytes(raw);
     if (!parsed.ok) {
+      this.deps.metrics.inc("operator_invalid_commands_total");
       this.sendTransientCommandError(
         record,
         parsed.error.commandId,
@@ -285,6 +369,51 @@ export class OperatorSocketManager {
       return;
     }
     const command = parsed.command;
+    const run = await this.deps.runs.findById(record.runId);
+    if (!run) {
+      this.sendTransientCommandError(
+        record,
+        command.commandId,
+        command.type,
+        "RUN_NOT_FOUND",
+        "Run does not exist",
+      );
+      return;
+    }
+    // Re-check the current repository role with the bounded permission cache on
+    // every message so access removal is denied within the cache bound even for
+    // an already-open WebSocket.
+    const role = await this.deps.permissions.getRole(record.actor, {
+      owner: run.repositoryOwner,
+      name: run.repositoryName,
+      id: run.repositoryId,
+    });
+    if (!isAuthorizedForAction(role, "view")) {
+      this.deps.metrics.inc("operator_commands_denied_total");
+      await this.deps.audit.recordBestEffort({
+        actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+        runId: record.runId,
+        action: "command",
+        target: command.type,
+        result: "denied",
+        correlationId: command.commandId,
+        details: {
+          commandType: command.type,
+          requiredRole: "viewer",
+          role: null,
+          reason: "session_or_repository_access_removed",
+        },
+      });
+      this.sendTransientCommandError(
+        record,
+        command.commandId,
+        command.type,
+        "FORBIDDEN",
+        "Repository access is no longer authorized",
+      );
+      this.closeWithError(record, 1008, "repository access denied");
+      return;
+    }
     if (command.type === "ping") {
       const bounds = await this.deps.events.bounds(record.runId);
       this.sendTransientCommandAck(record, command.commandId, "ping", {
@@ -296,7 +425,7 @@ export class OperatorSocketManager {
       await this.handleResume(record, command);
       return;
     }
-    await this.handleRunnerCommand(record, command);
+    await this.handleRunnerCommand(record, command, run, role);
   }
 
   private async handleResume(
@@ -382,6 +511,7 @@ export class OperatorSocketManager {
       if (record.closed) break;
       this.sendEvent(record, event);
     }
+    this.updateBufferedGauge();
     this.sendTransientCommandAck(record, command.commandId, "resume", {
       data: {
         replayed,
@@ -392,18 +522,54 @@ export class OperatorSocketManager {
     });
   }
 
-  private async handleRunnerCommand(record: OperatorRecord, command: BrowserCommand): Promise<void> {
-    const run = await this.deps.runs.findById(record.runId);
-    if (!run) {
+  private async approvalKindFor(
+    runId: string,
+    requestId: string,
+  ): Promise<string | null> {
+    const projection = await this.deps.events.latestWorkflowProjection(runId).catch(() => null);
+    if (!projection) return null;
+    const approval = projection.approvals.find((candidate) => candidate.dialogRequestId === requestId);
+    return approval?.kind ?? null;
+  }
+
+  private async handleRunnerCommand(
+    record: OperatorRecord,
+    command: BrowserCommand,
+    run: RunRecord,
+    currentRole: Role | null,
+  ): Promise<void> {
+    let approvalKind: string | null = null;
+    if (command.type === "dialog_response") {
+      approvalKind = await this.approvalKindFor(record.runId, command.requestId);
+    }
+    const action = commandAction(command, { approvalKind });
+    const requiredRole = requiredRoleForAction(action);
+    if (!isAuthorizedForAction(currentRole, action)) {
+      this.deps.metrics.inc("operator_commands_denied_total");
+      await this.deps.audit.recordBestEffort({
+        actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+        runId: record.runId,
+        action: "command",
+        target: command.type,
+        result: "denied",
+        correlationId: command.commandId,
+        details: {
+          commandType: command.type,
+          requiredRole,
+          role: currentRole,
+          ...(approvalKind !== null ? { approvalKind } : {}),
+        },
+      });
       this.sendTransientCommandError(
         record,
         command.commandId,
         command.type,
-        "RUN_NOT_FOUND",
-        "Run does not exist",
+        "FORBIDDEN",
+        `Action requires ${requiredRole} role`,
       );
       return;
     }
+
     if (isTerminalRunStatus(run.status) || run.endedAt !== null) {
       this.sendTransientCommandError(
         record,
@@ -416,7 +582,13 @@ export class OperatorSocketManager {
     }
 
     const requestHash = stableCommandHash(command);
-    const inserted = await this.deps.commands.insertPending(record.runId, command, requestHash);
+    const inserted = await this.deps.commands.insertPending(
+      record.runId,
+      command,
+      requestHash,
+      undefined,
+      record.actor.login,
+    );
     const recordCommand = inserted.record;
     if (!inserted.inserted) {
       if (recordCommand.requestHash !== requestHash) {
@@ -451,6 +623,12 @@ export class OperatorSocketManager {
       }
     }
 
+    const auditDetails: Record<string, unknown> = {
+      commandType: command.type,
+      role: currentRole,
+      ...(approvalKind !== null ? { approvalKind } : {}),
+    };
+
     const runner = this.deps.registry.getRunner(record.runId);
     if (!runner) {
       const error = {
@@ -458,6 +636,15 @@ export class OperatorSocketManager {
         message: "Runner is not connected for this run",
       };
       await this.deps.commands.markFailedDelivery(record.runId, command.commandId, error);
+      await this.deps.audit.recordBestEffort({
+        actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+        runId: record.runId,
+        action: "command",
+        target: command.type,
+        result: "failure",
+        correlationId: command.commandId,
+        details: { ...auditDetails, reason: "runner_disconnected" },
+      });
       this.sendTransientCommandError(
         record,
         command.commandId,
@@ -479,6 +666,15 @@ export class OperatorSocketManager {
         message: "Failed to send command to runner",
       };
       await this.deps.commands.markFailedDelivery(record.runId, command.commandId, error);
+      await this.deps.audit.recordBestEffort({
+        actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+        runId: record.runId,
+        action: "command",
+        target: command.type,
+        result: "failure",
+        correlationId: command.commandId,
+        details: { ...auditDetails, reason: "send_failed" },
+      });
       this.sendTransientCommandError(
         record,
         command.commandId,
@@ -489,5 +685,15 @@ export class OperatorSocketManager {
       return;
     }
     await this.deps.commands.markDelivered(record.runId, command.commandId);
+    this.deps.metrics.inc("operator_commands_allowed_total");
+    await this.deps.audit.recordBestEffort({
+      actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+      runId: record.runId,
+      action: "command",
+      target: command.type,
+      result: "allowed",
+      correlationId: command.commandId,
+      details: auditDetails,
+    });
   }
 }

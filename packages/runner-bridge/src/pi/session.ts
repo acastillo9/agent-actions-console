@@ -52,6 +52,7 @@ export class PiSession {
   private state: PiGetStateData = {};
   private shuttingDown = false;
   private shutdownPromise: Promise<PiExitInfo> | null = null;
+  private resumeSessionFile: string | null = null;
 
   private readonly eventListeners = new Set<(event: PiSessionEvent) => void>();
   private readonly uiRequestListeners = new Set<(request: PiExtensionUiRequest) => void>();
@@ -62,7 +63,11 @@ export class PiSession {
     this.config = options.config;
     this.client = new PiRpcClient({
       executable: this.config.piBin,
-      args: buildPiArgs(this.config),
+      args: () =>
+        buildPiArgs(
+          this.config,
+          this.resumeSessionFile !== null ? { sessionFile: this.resumeSessionFile } : {},
+        ),
       cwd: this.config.cwd,
       ...(options.env !== undefined ? { env: options.env } : {}),
       requestTimeoutMs: this.config.requestTimeoutMs,
@@ -129,6 +134,17 @@ export class PiSession {
 
   getPid(): number | undefined {
     return this.client.hasExited ? undefined : this.client.pid;
+  }
+
+  getPendingRequestCount(): number {
+    return this.client.getPendingRequestCount();
+  }
+
+  setResumeSessionFile(path: string | null): void {
+    if (this.lifecycle !== "idle") {
+      throw new PiSessionStateError("Resume session file must be set before Pi starts");
+    }
+    this.resumeSessionFile = path;
   }
 
   onEvent(listener: (event: PiSessionEvent) => void): () => void {

@@ -1,4 +1,6 @@
 export * from "./artifacts.js";
+export * from "./auth/oidc.js";
+export * from "./checkpoint.js";
 export * from "./config.js";
 export * from "./event-log.js";
 export * from "./lifecycle.js";

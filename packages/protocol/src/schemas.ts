@@ -9,6 +9,7 @@ import type { BridgeEvent, ErrorCode } from "./events.js";
 import { RunFinalizedPayloadSchema } from "./finalized.js";
 import { WorkflowArtifactSnapshotSchema } from "./artifacts.js";
 import { WorkflowProjectionSnapshotSchema, WorkflowReportPayloadSchema } from "./workflow.js";
+import { CheckpointRestoredPayloadSchema, CheckpointSummarySchema } from "./checkpoint.js";
 
 export const LIMITS = {
   maxCommandBytes: 256 * 1024,
@@ -124,6 +125,13 @@ export const BrowserCommandSchema = z.discriminatedUnion("type", [
     .object({
       ...baseCommandFields,
       type: z.literal("shutdown"),
+    })
+    .strict(),
+  z
+    .object({
+      ...baseCommandFields,
+      type: z.literal("checkpoint"),
+      reason: z.string().max(128).optional(),
     })
     .strict(),
 ]);
@@ -303,6 +311,11 @@ const errorCodeSchema = z.enum([
   "RUNNER_DISCONNECTED",
   "RUN_NOT_FOUND",
   "RUN_ALREADY_FINISHED",
+  "FORBIDDEN",
+  "RATE_LIMITED",
+  "CHECKPOINT_UNSAFE_BOUNDARY",
+  "CHECKPOINT_FAILED",
+  "RESUME_FAILED",
   "INTERNAL_ERROR",
 ]);
 
@@ -549,6 +562,8 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
   eventSchema("workflow_report", WorkflowReportPayloadSchema),
   eventSchema("workflow_projection", WorkflowProjectionSnapshotSchema),
   eventSchema("workflow_artifact", WorkflowArtifactSnapshotSchema),
+  eventSchema("checkpoint_created", CheckpointSummarySchema),
+  eventSchema("checkpoint_restored", CheckpointRestoredPayloadSchema),
 ]);
 
 export function validateBridgeEvent(

@@ -1,0 +1,465 @@
+import { createSign } from "node:crypto";
+import type { ControlPlaneConfig } from "../config.js";
+
+export class GitHubApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number = 0) {
+    super(message);
+    this.name = "GitHubApiError";
+    this.status = status;
+  }
+}
+
+export type GitHubPermission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
+
+export interface GitHubUser {
+  id: number;
+  login: string;
+}
+
+export interface GitHubRepositoryAccess {
+  permission: GitHubPermission;
+  repositoryId: number | null;
+}
+
+export interface GitHubRepositoryInfo {
+  id: number;
+  owner: string;
+  name: string;
+  fullName: string;
+  fork: boolean;
+}
+
+export interface GitHubOAuthTokens {
+  accessToken: string;
+  tokenType: string;
+  scope: string | null;
+}
+
+interface FetchResponseLike {
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null };
+  json(): Promise<unknown>;
+  text(): Promise<string>;
+}
+
+type FetchLike = (input: string, init?: RequestInit) => Promise<FetchResponseLike>;
+
+function base64Url(value: Buffer | string): string {
+  return Buffer.from(value).toString("base64url");
+}
+
+function permissionFromObject(value: unknown): GitHubPermission | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.role_name === "string") {
+    const normalized = record.role_name.toLowerCase();
+    if (["admin", "maintain", "write", "triage", "read"].includes(normalized)) {
+      return normalized as GitHubPermission;
+    }
+    if (normalized === "push") return "write";
+    if (normalized === "pull") return "read";
+    if (normalized === "none") return "none";
+  }
+  if (typeof record.permission === "string") {
+    const normalized = record.permission.toLowerCase();
+    if (normalized === "push") return "write";
+    if (normalized === "pull") return "read";
+    if (["admin", "maintain", "write", "triage", "read", "none"].includes(normalized)) {
+      return normalized as GitHubPermission;
+    }
+  }
+  const permissions = record.permissions;
+  if (typeof permissions === "object" && permissions !== null) {
+    const p = permissions as Record<string, unknown>;
+    if (p.admin === true) return "admin";
+    if (p.maintain === true) return "maintain";
+    if (p.push === true) return "write";
+    if (p.triage === true) return "triage";
+    if (p.pull === true) return "read";
+    return "none";
+  }
+  return null;
+}
+
+export class GitHubClient {
+  private readonly fetchImpl: FetchLike;
+  private readonly now: () => number;
+  private readonly installationTokens = new Map<string, { token: string; expiresAtMs: number }>();
+
+  constructor(
+    private readonly config: ControlPlaneConfig,
+    options: { fetchImpl?: FetchLike; now?: () => number } = {},
+  ) {
+    this.fetchImpl = options.fetchImpl ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
+    this.now = options.now ?? Date.now;
+  }
+
+  private ensureOAuth() {
+    if (!this.config.githubOAuth) {
+      throw new GitHubApiError("GitHub OAuth is not configured");
+    }
+    return this.config.githubOAuth;
+  }
+
+  private ensureApp() {
+    if (!this.config.githubApp) {
+      throw new GitHubApiError("GitHub App is not configured");
+    }
+    return this.config.githubApp;
+  }
+
+  private async request(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number = 10_000,
+  ): Promise<FetchResponseLike> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+    } catch {
+      throw new GitHubApiError("GitHub API request failed");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  buildAuthorizeUrl(state: string, redirectUrl?: string): string {
+    const oauth = this.ensureOAuth();
+    const url = new URL("/login/oauth/authorize", `${oauth.baseUrl}/`);
+    url.searchParams.set("client_id", oauth.clientId);
+    url.searchParams.set("redirect_uri", redirectUrl ?? oauth.redirectUrl);
+    url.searchParams.set("state", state);
+    if (oauth.scope.length > 0) url.searchParams.set("scope", oauth.scope);
+    return url.toString();
+  }
+
+  async exchangeOAuthCode(code: string): Promise<GitHubOAuthTokens> {
+    const oauth = this.ensureOAuth();
+    const url = new URL("/login/oauth/access_token", `${oauth.baseUrl}/`);
+    const body = new URLSearchParams({
+      client_id: oauth.clientId,
+      client_secret: oauth.clientSecret,
+      code,
+      redirect_uri: oauth.redirectUrl,
+    });
+    const response = await this.request(url.toString(), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "agent-actions-console",
+      },
+      body: body.toString(),
+    });
+    if (!response.ok) {
+      throw new GitHubApiError(`GitHub OAuth token exchange failed with HTTP ${response.status}`, response.status);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new GitHubApiError("GitHub OAuth token exchange returned invalid JSON", response.status);
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new GitHubApiError("GitHub OAuth token exchange returned an invalid response", response.status);
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.error === "string") {
+      throw new GitHubApiError(`GitHub OAuth error: ${record.error.slice(0, 80)}`, response.status);
+    }
+    if (typeof record.access_token !== "string" || record.access_token.length === 0) {
+      throw new GitHubApiError("GitHub OAuth token exchange returned no access token", response.status);
+    }
+    return {
+      accessToken: record.access_token,
+      tokenType: typeof record.token_type === "string" ? record.token_type : "bearer",
+      scope: typeof record.scope === "string" ? record.scope : null,
+    };
+  }
+
+  private apiHeaders(token: string): Record<string, string> {
+    return {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "agent-actions-console",
+    };
+  }
+
+  async getAuthenticatedUser(accessToken: string): Promise<GitHubUser> {
+    const apiBase = this.ensureOAuth().apiBaseUrl;
+    const response = await this.request(`${apiBase}/user`, {
+      method: "GET",
+      headers: this.apiHeaders(accessToken),
+    });
+    if (!response.ok) {
+      throw new GitHubApiError(`GitHub user lookup failed with HTTP ${response.status}`, response.status);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new GitHubApiError("GitHub user lookup returned invalid JSON", response.status);
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new GitHubApiError("GitHub user lookup returned an invalid response", response.status);
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.id !== "number" || !Number.isSafeInteger(record.id) || record.id <= 0) {
+      throw new GitHubApiError("GitHub user lookup returned no numeric user id", response.status);
+    }
+    if (typeof record.login !== "string" || !/^[A-Za-z0-9-]{1,100}$/.test(record.login)) {
+      throw new GitHubApiError("GitHub user lookup returned no valid login", response.status);
+    }
+    return { id: record.id, login: record.login };
+  }
+
+  async getRepositoryAccess(
+    accessToken: string,
+    owner: string,
+    name: string,
+    login?: string,
+  ): Promise<GitHubRepositoryAccess> {
+    const apiBase = this.ensureOAuth().apiBaseUrl;
+    const repoUrl = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+    const response = await this.request(repoUrl, {
+      method: "GET",
+      headers: this.apiHeaders(accessToken),
+    });
+    if (response.status === 404) return { permission: "none", repositoryId: null };
+    if (!response.ok) {
+      throw new GitHubApiError(`GitHub repository lookup failed with HTTP ${response.status}`, response.status);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new GitHubApiError("GitHub repository lookup returned invalid JSON", response.status);
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new GitHubApiError("GitHub repository lookup returned an invalid response", response.status);
+    }
+    const record = parsed as Record<string, unknown>;
+    const repositoryId =
+      typeof record.id === "number" && Number.isSafeInteger(record.id) && record.id > 0
+        ? record.id
+        : null;
+    let permission = permissionFromObject(record);
+    if (typeof record.role_name === "string") {
+      permission = permissionFromObject({ role_name: record.role_name });
+    }
+    if (permission === null && login !== undefined && login.length > 0) {
+      const collaboratorUrl = `${repoUrl}/collaborators/${encodeURIComponent(login)}/permission`;
+      const collaborator = await this.request(collaboratorUrl, {
+        method: "GET",
+        headers: this.apiHeaders(accessToken),
+      });
+      if (collaborator.status === 404) return { permission: "none", repositoryId };
+      if (!collaborator.ok) {
+        throw new GitHubApiError(
+          `GitHub repository permission lookup failed with HTTP ${collaborator.status}`,
+          collaborator.status,
+        );
+      }
+      let collaboratorJson: unknown;
+      try {
+        collaboratorJson = await collaborator.json();
+      } catch {
+        throw new GitHubApiError("GitHub repository permission lookup returned invalid JSON", collaborator.status);
+      }
+      permission = permissionFromObject(collaboratorJson) ?? "none";
+    }
+    return { permission: permission ?? "none", repositoryId };
+  }
+
+  private createAppJwt(): string {
+    const app = this.ensureApp();
+    const nowSeconds = Math.floor(this.now() / 1000);
+    const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const payload = base64Url(
+      JSON.stringify({
+        iss: app.appId,
+        iat: nowSeconds - 30,
+        exp: nowSeconds + 540,
+      }),
+    );
+    const signer = createSign("RSA-SHA256");
+    signer.update(`${header}.${payload}`);
+    signer.end();
+    const signature = signer.sign(app.privateKeyPem);
+    return `${header}.${payload}.${base64Url(signature)}`;
+  }
+
+  private async getInstallationToken(owner: string, name: string): Promise<{ token: string; installationId: number }> {
+    const apiBase = this.ensureApp().apiBaseUrl;
+    const appJwt = this.createAppJwt();
+    const installationResponse = await this.request(
+      `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`,
+      {
+        method: "GET",
+        headers: this.apiHeaders(appJwt),
+      },
+    );
+    if (!installationResponse.ok) {
+      throw new GitHubApiError(
+        `GitHub App installation lookup failed with HTTP ${installationResponse.status}`,
+        installationResponse.status,
+      );
+    }
+    let installationJson: unknown;
+    try {
+      installationJson = await installationResponse.json();
+    } catch {
+      throw new GitHubApiError("GitHub App installation lookup returned invalid JSON", installationResponse.status);
+    }
+    const installationId =
+      typeof installationJson === "object" &&
+      installationJson !== null &&
+      typeof (installationJson as Record<string, unknown>).id === "number"
+        ? ((installationJson as Record<string, unknown>).id as number)
+        : null;
+    if (installationId === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
+      throw new GitHubApiError("GitHub App installation lookup returned no installation id", installationResponse.status);
+    }
+    const cacheKey = String(installationId);
+    const cached = this.installationTokens.get(cacheKey);
+    if (cached !== undefined && cached.expiresAtMs - 60_000 > this.now()) {
+      return { token: cached.token, installationId };
+    }
+    const tokenResponse = await this.request(
+      `${apiBase}/app/installations/${installationId}/access_tokens`,
+      {
+        method: "POST",
+        headers: {
+          ...this.apiHeaders(this.createAppJwt()),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          // Never exceed the App's configured least-privilege permissions.
+          permissions: { actions: "write" },
+        }),
+      },
+    );
+    if (!tokenResponse.ok) {
+      throw new GitHubApiError(
+        `GitHub App installation token request failed with HTTP ${tokenResponse.status}`,
+        tokenResponse.status,
+      );
+    }
+    let tokenJson: unknown;
+    try {
+      tokenJson = await tokenResponse.json();
+    } catch {
+      throw new GitHubApiError("GitHub App installation token response was invalid JSON", tokenResponse.status);
+    }
+    if (typeof tokenJson !== "object" || tokenJson === null) {
+      throw new GitHubApiError("GitHub App installation token response was invalid", tokenResponse.status);
+    }
+    const record = tokenJson as Record<string, unknown>;
+    if (typeof record.token !== "string" || record.token.length === 0) {
+      throw new GitHubApiError("GitHub App installation token response had no token", tokenResponse.status);
+    }
+    const expiresAt =
+      typeof record.expires_at === "string" && !Number.isNaN(Date.parse(record.expires_at))
+        ? Date.parse(record.expires_at)
+        : this.now() + 50 * 60 * 1000;
+    this.installationTokens.set(cacheKey, { token: record.token, expiresAtMs: expiresAt });
+    return { token: record.token, installationId };
+  }
+
+  async getRepositoryInfo(owner: string, name: string): Promise<GitHubRepositoryInfo> {
+    const { token } = await this.getInstallationToken(owner, name);
+    const apiBase = this.ensureApp().apiBaseUrl;
+    const response = await this.request(
+      `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+      { method: "GET", headers: this.apiHeaders(token) },
+    );
+    if (!response.ok) {
+      throw new GitHubApiError(`GitHub repository lookup failed with HTTP ${response.status}`, response.status);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new GitHubApiError("GitHub repository lookup returned invalid JSON", response.status);
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new GitHubApiError("GitHub repository lookup returned an invalid response", response.status);
+    }
+    const record = parsed as Record<string, unknown>;
+    const repoOwner =
+      typeof record.owner === "object" && record.owner !== null &&
+      typeof (record.owner as Record<string, unknown>).login === "string"
+        ? ((record.owner as Record<string, unknown>).login as string)
+        : "";
+    const repoName = typeof record.name === "string" ? record.name : "";
+    const fullName = typeof record.full_name === "string" ? record.full_name : `${repoOwner}/${repoName}`;
+    if (
+      typeof record.id !== "number" ||
+      !Number.isSafeInteger(record.id) ||
+      record.id <= 0 ||
+      repoOwner === "" ||
+      repoName === ""
+    ) {
+      throw new GitHubApiError("GitHub repository lookup returned incomplete metadata", response.status);
+    }
+    return {
+      id: record.id,
+      owner: repoOwner,
+      name: repoName,
+      fullName,
+      fork: record.fork === true,
+    };
+  }
+
+  async dispatchWorkflow(
+    owner: string,
+    name: string,
+    workflowRef: string,
+    inputs: Record<string, string>,
+  ): Promise<void> {
+    const workflowFile = this.config.githubOidc?.workflowFile ?? this.config.workflowFile;
+    const workflowName = workflowFile.split("/").at(-1) ?? workflowFile;
+    const { token } = await this.getInstallationToken(owner, name);
+    const apiBase = this.ensureApp().apiBaseUrl;
+    const branch = workflowRef.startsWith("refs/heads/")
+      ? workflowRef.slice("refs/heads/".length)
+      : workflowRef;
+    const response = await this.request(
+      `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/workflows/${encodeURIComponent(workflowName)}/dispatches`,
+      {
+        method: "POST",
+        headers: { ...this.apiHeaders(token), "Content-Type": "application/json" },
+        body: JSON.stringify({ ref: branch, inputs }),
+      },
+    );
+    if (!response.ok) {
+      throw new GitHubApiError(
+        `GitHub workflow dispatch failed with HTTP ${response.status}`,
+        response.status,
+      );
+    }
+  }
+
+  async cancelWorkflowRun(owner: string, name: string, githubRunId: number): Promise<void> {
+    const { token } = await this.getInstallationToken(owner, name);
+    const apiBase = this.ensureApp().apiBaseUrl;
+    const response = await this.request(
+      `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/runs/${githubRunId}/cancel`,
+      {
+        method: "POST",
+        headers: this.apiHeaders(token),
+      },
+    );
+    if (!response.ok) {
+      throw new GitHubApiError(
+        `GitHub workflow cancel failed with HTTP ${response.status}`,
+        response.status,
+      );
+    }
+  }
+}

@@ -2,6 +2,7 @@ import type { CommandType, ProtocolVersion } from "./commands.js";
 import type { RunFinalizedPayload } from "./finalized.js";
 import type { WorkflowArtifactSnapshot } from "./artifacts.js";
 import type { WorkflowProjectionSnapshot, WorkflowReportPayload } from "./workflow.js";
+import type { CheckpointRestoredPayload, CheckpointSummary } from "./checkpoint.js";
 
 export type RunStatus =
   | "not_started"
@@ -143,6 +144,11 @@ export type ErrorCode =
   | "RUNNER_DISCONNECTED"
   | "RUN_NOT_FOUND"
   | "RUN_ALREADY_FINISHED"
+  | "FORBIDDEN"
+  | "RATE_LIMITED"
+  | "CHECKPOINT_UNSAFE_BOUNDARY"
+  | "CHECKPOINT_FAILED"
+  | "RESUME_FAILED"
   | "INTERNAL_ERROR";
 
 export interface CommandErrorPayload {
@@ -228,6 +234,8 @@ export interface EventPayloads {
   workflow_report: WorkflowReportPayload;
   workflow_projection: WorkflowProjectionSnapshot;
   workflow_artifact: WorkflowArtifactSnapshot;
+  checkpoint_created: CheckpointSummary;
+  checkpoint_restored: CheckpointRestoredPayload;
 }
 
 export type EventType = keyof EventPayloads;

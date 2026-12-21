@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 type JsonRecord = Record<string, unknown>;
@@ -70,6 +70,58 @@ let streaming = false;
 let messageCount = 0;
 const completedMessages: Array<Record<string, unknown>> = [];
 
+const cliArgs = process.argv.slice(2);
+function argValue(flag: string): string | undefined {
+  const index = cliArgs.indexOf(flag);
+  if (index !== -1 && cliArgs[index + 1] !== undefined) return cliArgs[index + 1];
+  const prefixed = cliArgs.find((arg) => arg.startsWith(`${flag}=`));
+  return prefixed ? prefixed.slice(flag.length + 1) : undefined;
+}
+const sessionDirArg = argValue("--session-dir") ?? join(process.cwd(), ".agent-actions-console", "sessions");
+const requestedSessionFile = argValue("--session");
+let sessionId = `fake-session-${process.pid}`;
+let sessionFile = join(sessionDirArg, `fake-session-${process.pid}.jsonl`);
+mkdirSync(sessionDirArg, { recursive: true });
+if (requestedSessionFile !== undefined) {
+  sessionFile = requestedSessionFile;
+  let existing: string;
+  try {
+    existing = readFileSync(requestedSessionFile, "utf8");
+  } catch {
+    process.stderr.write("fake-pi: requested session file does not exist\n");
+    process.exit(23);
+  }
+  const lines = existing.split("\n").filter((line) => line.trim().length > 0);
+  for (const line of lines) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      process.stderr.write("fake-pi: requested session file is malformed\n");
+      process.exit(24);
+    }
+    if (parsed.type === "session" && typeof parsed.id === "string") {
+      sessionId = parsed.id;
+    } else if (parsed.type === "message" && typeof parsed.message === "object" && parsed.message !== null) {
+      completedMessages.push(parsed.message as Record<string, unknown>);
+    }
+  }
+  messageCount = completedMessages.length;
+} else {
+  writeFileSync(
+    sessionFile,
+    `${JSON.stringify({ type: "session", id: sessionId })}\n`,
+    { mode: 0o600 },
+  );
+}
+function persistMessage(message: Record<string, unknown>): void {
+  completedMessages.push(message);
+  appendFileSync(sessionFile, `${JSON.stringify({ type: "message", message })}\n`);
+}
+function currentLeafId(): string {
+  return `fake-leaf-${sessionId}-${completedMessages.length}`;
+}
+
 interface ActiveRun {
   token: number;
   interval: ReturnType<typeof setInterval> | null;
@@ -80,6 +132,7 @@ interface ActiveRun {
 
 let activeRun: ActiveRun | null = null;
 let runToken = 0;
+let stubbornAbort = false;
 let dialogCounter = 0;
 const pendingDialogs = new Map<string, (response: JsonRecord) => void>();
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -105,7 +158,7 @@ function emitUserMessage(text: string): void {
   const timestamp = nextTimestamp();
   messageCount += 1;
   const message = { role: "user", content: text, timestamp };
-  completedMessages.push(message);
+  persistMessage(message);
   emit({
     type: "message_start",
     message,
@@ -146,7 +199,7 @@ function endAssistant(
     stopReason: options.stopReason ?? "stop",
     ...(options.errorMessage !== undefined ? { errorMessage: options.errorMessage } : {}),
   };
-  completedMessages.push(message);
+  persistMessage(message);
   emit({
     type: "message_update",
     assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text },
@@ -191,6 +244,13 @@ function runDialogScenario(message: string): void {
   const timestamp = nextTimestamp();
   beginAssistant(timestamp);
   emitDelta("Waiting for your answer");
+  activeRun = {
+    token: ++runToken,
+    interval: null,
+    timers: [],
+    assistantTimestamp: timestamp,
+    assistantText: "Waiting for your answer",
+  };
 
   let promise: Promise<JsonRecord>;
   if (message.includes("dialog:select")) {
@@ -338,6 +398,50 @@ function runLongScenario(message: string): void {
   };
   emitTick();
   run.interval = setInterval(emitTick, 35);
+}
+
+function runOpenToolScenario(message: string): void {
+  emitUserMessage(message);
+  emit({ type: "agent_start" });
+  streaming = true;
+  const timestamp = nextTimestamp();
+  beginAssistant(timestamp);
+  emitDelta("Working with an in-flight subagent tool");
+  emit({
+    type: "tool_execution_start",
+    toolCallId: "tc-open-subagent",
+    toolName: "subagent",
+    args: { description: "long-running task" },
+  });
+  activeRun = {
+    token: ++runToken,
+    interval: null,
+    timers: [],
+    assistantTimestamp: timestamp,
+    assistantText: "Working with an in-flight subagent tool",
+  };
+}
+
+function runStubbornScenario(message: string): void {
+  emitUserMessage(message);
+  emit({ type: "agent_start" });
+  streaming = true;
+  stubbornAbort = true;
+  const timestamp = nextTimestamp();
+  beginAssistant(timestamp);
+  emitDelta("unsettled agent that ignores abort");
+  const run: ActiveRun = {
+    token: ++runToken,
+    interval: null,
+    timers: [],
+    assistantTimestamp: timestamp,
+    assistantText: "unsettled agent that ignores abort",
+  };
+  activeRun = run;
+  run.interval = setInterval(() => {
+    if (activeRun !== run) return;
+    emitDelta("still-working ");
+  }, 40);
 }
 
 function runDefaultScenario(message: string): void {
@@ -805,6 +909,14 @@ function startScenario(message: string, rawEmitMalformed: boolean): void {
     runPhase3Scenario(message);
     return;
   }
+  if (message.includes("open-tool")) {
+    runOpenToolScenario(message);
+    return;
+  }
+  if (message.includes("stubborn-abort")) {
+    runStubbornScenario(message);
+    return;
+  }
   if (message.includes("long")) {
     runLongScenario(message);
     return;
@@ -868,8 +980,8 @@ function handleCommand(command: JsonRecord): void {
         isCompacting: false,
         steeringMode: "all",
         followUpMode: "one-at-a-time",
-        sessionFile: `/tmp/fake-session-${process.pid}.jsonl`,
-        sessionId: `fake-session-${process.pid}`,
+        sessionFile,
+        sessionId,
         autoCompactionEnabled: false,
         messageCount,
         pendingMessageCount: queue.steering.length + queue.followUp.length,
@@ -881,7 +993,14 @@ function handleCommand(command: JsonRecord): void {
       return;
 
     case "get_entries":
-      respond(id, "get_entries", true, { entries: [], leafId: null });
+      respond(id, "get_entries", true, {
+        entries: completedMessages.map((message, index) => ({
+          type: "message",
+          id: `entry-${index}`,
+          message,
+        })),
+        leafId: currentLeafId(),
+      });
       return;
 
     case "prompt": {
@@ -961,7 +1080,7 @@ function handleCommand(command: JsonRecord): void {
     }
 
     case "abort": {
-      abortActiveRun();
+      if (!stubbornAbort) abortActiveRun();
       respond(id, "abort", true);
       return;
     }

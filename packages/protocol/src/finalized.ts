@@ -15,7 +15,7 @@ export const RELAY_LIMITS = {
   maxCommandsPerReconnect: 100,
 } as const;
 
-export const RUN_FINAL_STATUSES = ["completed", "failed", "cancelled"] as const;
+export const RUN_FINAL_STATUSES = ["completed", "failed", "cancelled", "checkpointed"] as const;
 export type RunFinalStatus = (typeof RUN_FINAL_STATUSES)[number];
 
 export interface RunArtifactRef {

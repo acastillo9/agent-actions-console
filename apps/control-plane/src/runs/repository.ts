@@ -12,8 +12,8 @@ export interface RunRecord {
   repositoryOwner: string;
   repositoryName: string;
   repositoryId: number;
-  githubRunId: number;
-  githubRunAttempt: number;
+  githubRunId: number | null;
+  githubRunAttempt: number | null;
   ref: string;
   sha: string;
   target: string | null;
@@ -37,14 +37,26 @@ export interface RunRecord {
   endedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  dispatchRequestId: string | null;
+  dispatchState: string | null;
+  dispatchError: string | null;
+  dispatchedAt: string | null;
+  createdBy: string | null;
+  workflowRef: string | null;
+  workflowSha: string | null;
+  resumeFromRunId: string | null;
+  resumeFromCheckpointId: string | null;
+  resumeAnswer: string | null;
+  resumeAnswerDeliveredAt: string | null;
+  cancelRequestedAt: string | null;
 }
 
 export interface RunSummary {
   id: string;
   runId: string;
   repository: { owner: string; name: string; id: number };
-  githubRunId: number;
-  githubRunAttempt: number;
+  githubRunId: number | null;
+  githubRunAttempt: number | null;
   ref: string;
   sha: string;
   status: ControlRunStatus;
@@ -58,6 +70,10 @@ export interface RunSummary {
   piSessionId: string | null;
   branch: string | null;
   pullRequest: RunPullRequestRef | null;
+  dispatchState?: string | null;
+  dispatchError?: string | null;
+  resumeFromRunId?: string | null;
+  createdBy?: string | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -67,13 +83,20 @@ export interface RunDetail extends RunSummary {
   errorSummary: string | null;
   result: RunFinalizedPayload | null;
   latestSequence: number;
+  ref: string;
+  sha: string;
+  workflowRef?: string | null;
+  workflowSha?: string | null;
+  resumeFromCheckpointId?: string | null;
+  resumeAnswerDeliveredAt?: string | null;
+  cancelRequestedAt?: string | null;
 }
 
 export interface CreateRunInput {
   id: string;
   repository: { owner: string; name: string; id: number };
-  githubRunId: number;
-  githubRunAttempt: number;
+  githubRunId?: number | null;
+  githubRunAttempt?: number | null;
   ref: string;
   sha: string;
   target?: string;
@@ -81,6 +104,15 @@ export interface CreateRunInput {
   model?: string;
   executionMode?: string;
   status?: ControlRunStatus;
+  dispatchRequestId?: string;
+  dispatchState?: string;
+  dispatchedAt?: string;
+  createdBy?: string;
+  workflowRef?: string;
+  workflowSha?: string;
+  resumeFromRunId?: string;
+  resumeFromCheckpointId?: string;
+  resumeAnswer?: string;
 }
 
 interface RunRow {
@@ -88,8 +120,8 @@ interface RunRow {
   repository_owner: string;
   repository_name: string;
   repository_id: string | number;
-  github_run_id: string | number;
-  github_run_attempt: number;
+  github_run_id: string | number | null;
+  github_run_attempt: number | null;
   ref: string;
   sha: string;
   target: string | null;
@@ -113,6 +145,18 @@ interface RunRow {
   ended_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  dispatch_request_id: string | null;
+  dispatch_state: string | null;
+  dispatch_error: string | null;
+  dispatched_at: Date | string | null;
+  created_by: string | null;
+  workflow_ref: string | null;
+  workflow_sha: string | null;
+  resume_from_run_id: string | null;
+  resume_from_checkpoint_id: string | null;
+  resume_answer: string | null;
+  resume_answer_delivered_at: Date | string | null;
+  cancel_requested_at: Date | string | null;
 }
 
 function iso(value: Date | string | null): string | null {
@@ -126,7 +170,7 @@ function mapRunRow(row: RunRow): RunRecord {
     repositoryOwner: row.repository_owner,
     repositoryName: row.repository_name,
     repositoryId: Number(row.repository_id),
-    githubRunId: Number(row.github_run_id),
+    githubRunId: row.github_run_id === null ? null : Number(row.github_run_id),
     githubRunAttempt: row.github_run_attempt,
     ref: row.ref,
     sha: row.sha,
@@ -151,6 +195,18 @@ function mapRunRow(row: RunRow): RunRecord {
     endedAt: iso(row.ended_at),
     createdAt: iso(row.created_at) ?? new Date(0).toISOString(),
     updatedAt: iso(row.updated_at) ?? new Date(0).toISOString(),
+    dispatchRequestId: row.dispatch_request_id,
+    dispatchState: row.dispatch_state,
+    dispatchError: row.dispatch_error,
+    dispatchedAt: iso(row.dispatched_at),
+    createdBy: row.created_by,
+    workflowRef: row.workflow_ref,
+    workflowSha: row.workflow_sha,
+    resumeFromRunId: row.resume_from_run_id,
+    resumeFromCheckpointId: row.resume_from_checkpoint_id,
+    resumeAnswer: row.resume_answer,
+    resumeAnswerDeliveredAt: iso(row.resume_answer_delivered_at),
+    cancelRequestedAt: iso(row.cancel_requested_at),
   };
 }
 
@@ -161,7 +217,8 @@ export function toRunSummary(run: RunRecord): RunSummary {
     run.status !== "queued" &&
     run.status !== "completed" &&
     run.status !== "failed" &&
-    run.status !== "cancelled";
+    run.status !== "cancelled" &&
+    run.status !== "checkpointed";
   return {
     id: run.id,
     runId: run.id,
@@ -181,6 +238,10 @@ export function toRunSummary(run: RunRecord): RunSummary {
     piSessionId: run.piSessionId,
     branch: run.branch,
     pullRequest: run.pullRequest,
+    dispatchState: run.dispatchState,
+    dispatchError: run.dispatchError,
+    resumeFromRunId: run.resumeFromRunId,
+    createdBy: run.createdBy,
   };
 }
 
@@ -193,7 +254,18 @@ export function toRunDetail(run: RunRecord): RunDetail {
     errorSummary: run.errorSummary,
     result: run.result,
     latestSequence: run.latestSequence,
+    ref: run.ref,
+    sha: run.sha,
+    workflowRef: run.workflowRef,
+    workflowSha: run.workflowSha,
+    resumeFromCheckpointId: run.resumeFromCheckpointId,
+    resumeAnswerDeliveredAt: run.resumeAnswerDeliveredAt,
+    cancelRequestedAt: run.cancelRequestedAt,
   };
+}
+
+export interface RunListFilter {
+  repositories?: Array<{ owner: string; name: string }>;
 }
 
 export class RunsRepository {
@@ -225,16 +297,18 @@ export class RunsRepository {
       `INSERT INTO runs (
          id, repository_owner, repository_name, repository_id,
          github_run_id, github_run_attempt, ref, sha, target, objective,
-         model, execution_mode, status
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         model, execution_mode, status, dispatch_request_id, dispatch_state,
+         dispatched_at, created_by, workflow_ref, workflow_sha,
+         resume_from_run_id, resume_from_checkpoint_id, resume_answer
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
        RETURNING *`,
       [
         input.id,
         input.repository.owner,
         input.repository.name,
         input.repository.id,
-        input.githubRunId,
-        input.githubRunAttempt,
+        input.githubRunId ?? null,
+        input.githubRunAttempt ?? null,
         input.ref,
         input.sha,
         input.target ?? null,
@@ -242,11 +316,130 @@ export class RunsRepository {
         input.model ?? null,
         input.executionMode ?? null,
         input.status ?? "runner_connecting",
+        input.dispatchRequestId ?? null,
+        input.dispatchState ?? null,
+        input.dispatchedAt ?? null,
+        input.createdBy ?? null,
+        input.workflowRef ?? null,
+        input.workflowSha ?? null,
+        input.resumeFromRunId ?? null,
+        input.resumeFromCheckpointId ?? null,
+        input.resumeAnswer ?? null,
       ],
     );
     const row = result.rows[0];
     if (!row) throw new Error("Run insert returned no row");
     return mapRunRow(row);
+  }
+
+  async bindDispatchedIdentity(
+    runId: string,
+    identity: {
+      githubRunId: number;
+      githubRunAttempt: number;
+      ref: string;
+      sha: string;
+      workflowRef?: string;
+      workflowSha?: string;
+    },
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord | null> {
+    const result = await queryable.query<RunRow>(
+      `UPDATE runs SET
+         github_run_id = COALESCE(github_run_id, $2),
+         github_run_attempt = COALESCE(github_run_attempt, $3),
+         ref = $4,
+         sha = $5,
+         workflow_ref = COALESCE($6, workflow_ref),
+         workflow_sha = COALESCE($7, workflow_sha),
+         updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        runId,
+        identity.githubRunId,
+        identity.githubRunAttempt,
+        identity.ref,
+        identity.sha,
+        identity.workflowRef ?? null,
+        identity.workflowSha ?? null,
+      ],
+    );
+    const row = result.rows[0];
+    return row ? mapRunRow(row) : null;
+  }
+
+  async updateDispatchState(
+    runId: string,
+    state: string,
+    error: string | null,
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord | null> {
+    const result = await queryable.query<RunRow>(
+      `UPDATE runs SET dispatch_state = $2, dispatch_error = $3, updated_at = now()
+       WHERE id = $1 RETURNING *`,
+      [runId, state, error],
+    );
+    const row = result.rows[0];
+    return row ? mapRunRow(row) : null;
+  }
+
+  async markCancelRequested(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord | null> {
+    const result = await queryable.query<RunRow>(
+      `UPDATE runs SET cancel_requested_at = COALESCE(cancel_requested_at, now()), updated_at = now()
+       WHERE id = $1 RETURNING *`,
+      [runId],
+    );
+    const row = result.rows[0];
+    return row ? mapRunRow(row) : null;
+  }
+
+  async markResumeAnswerDelivered(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<void> {
+    await queryable.query(
+      `UPDATE runs SET resume_answer_delivered_at = COALESCE(resume_answer_delivered_at, now()),
+         updated_at = now()
+       WHERE id = $1`,
+      [runId],
+    );
+  }
+
+  async countActiveByRepository(
+    repositoryId: number,
+    queryable: Queryable = this.pool,
+  ): Promise<number> {
+    const result = await queryable.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM runs
+       WHERE repository_id = $1
+         AND ended_at IS NULL
+         AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
+      [repositoryId],
+    );
+    return Number(result.rows[0]?.count ?? 0);
+  }
+
+  async listPendingDispatchesOlderThan(
+    olderThanIso: string,
+    limit: number = 100,
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord[]> {
+    const result = await queryable.query<RunRow>(
+      `SELECT * FROM runs
+       WHERE status = 'queued'
+         AND ended_at IS NULL
+         AND github_run_id IS NULL
+         AND dispatch_state IN ('pending','dispatched')
+         AND COALESCE(dispatched_at, created_at) < $1
+       ORDER BY created_at ASC
+       LIMIT $2`,
+      [olderThanIso, limit],
+    );
+    return result.rows.map(mapRunRow);
   }
 
   async markRunnerConnected(
@@ -314,10 +507,27 @@ export class RunsRepository {
     return row ? mapRunRow(row) : null;
   }
 
-  async listSummaries(limit: number): Promise<RunSummary[]> {
+  async listSummaries(limit: number, filter: RunListFilter = {}): Promise<RunSummary[]> {
+    const repos = filter.repositories;
+    if (repos === undefined) {
+      const result = await this.pool.query<RunRow>(
+        "SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT $1",
+        [limit],
+      );
+      return result.rows.map((row) => toRunSummary(mapRunRow(row)));
+    }
+    if (repos.length === 0) return [];
+    const params: unknown[] = [limit];
+    const clauses: string[] = [];
+    for (const repo of repos) {
+      const ownerParam = params.push(repo.owner.toLowerCase());
+      const nameParam = params.push(repo.name.toLowerCase());
+      clauses.push(`(lower(repository_owner) = $${ownerParam} AND lower(repository_name) = $${nameParam})`);
+    }
     const result = await this.pool.query<RunRow>(
-      "SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT $1",
-      [limit],
+      `SELECT * FROM runs WHERE ${clauses.join(" OR ")}
+       ORDER BY created_at DESC, id DESC LIMIT $1`,
+      params,
     );
     return result.rows.map((row) => toRunSummary(mapRunRow(row)));
   }

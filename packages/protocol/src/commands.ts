@@ -11,6 +11,7 @@ export const COMMAND_TYPES = [
   "resume",
   "ping",
   "shutdown",
+  "checkpoint",
 ] as const;
 export type CommandType = (typeof COMMAND_TYPES)[number];
 
@@ -66,6 +67,11 @@ export interface PingCommand extends CommandBase<"ping"> {
 
 export type ShutdownCommand = CommandBase<"shutdown">;
 
+export interface CheckpointCommand extends CommandBase<"checkpoint"> {
+  /** Optional operator-supplied reason for the run checkpoint. */
+  reason?: string;
+}
+
 export type BrowserCommand =
   | StartCommand
   | PromptCommand
@@ -75,6 +81,7 @@ export type BrowserCommand =
   | DialogResponseCommand
   | ResumeCommand
   | PingCommand
-  | ShutdownCommand;
+  | ShutdownCommand
+  | CheckpointCommand;
 
 export type CommandFor<T extends CommandType> = Extract<BrowserCommand, { type: T }>;

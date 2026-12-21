@@ -88,15 +88,23 @@ describe("control plane PostgreSQL schema and repositories", () => {
   it("migrates an empty database and is idempotent", async () => {
     const db = await setup({ migrate: false });
     const applied = await runMigrations(db.pool);
-    expect(applied).toEqual([1]);
+    expect(applied).toEqual([1, 2]);
     expect(await runMigrations(db.pool)).toEqual([]);
     const tables = await db.pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
        WHERE table_schema = 'public' ORDER BY table_name`,
     );
     expect(tables.rows.map((row) => row.table_name)).toEqual([
+      "audit_log",
+      "checkpoint_artifacts",
+      "checkpoints",
       "commands",
+      "dispatch_requests",
+      "oauth_states",
+      "oidc_replays",
+      "operator_sessions",
       "run_events",
+      "runner_sessions",
       "runs",
       "schema_migrations",
     ]);

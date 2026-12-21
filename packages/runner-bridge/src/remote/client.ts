@@ -4,6 +4,7 @@ import {
   RELAY_LIMITS,
   parseControlToRunnerFrame,
   type BrowserCommand,
+  type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
   type RelayErrorCode,
   type RunnerRegistration,
@@ -16,6 +17,8 @@ export interface RemoteClientRegistrationInfo {
   lastPersistedSequence: number;
   heartbeatIntervalMs: number;
   firstRegistration: boolean;
+  resume?: CheckpointResumeDescriptor;
+  sessionToken?: string;
 }
 
 export interface RemoteClientFatalError {
@@ -25,7 +28,8 @@ export interface RemoteClientFatalError {
 
 export interface RemoteClientOptions {
   url: string;
-  token: string;
+  token?: string;
+  authProvider?: (forceRefresh: boolean) => Promise<string>;
   registration: RemoteRegistrationFields;
   outbox: Outbox;
   onRegistered: (info: RemoteClientRegistrationInfo) => Promise<void> | void;
@@ -63,6 +67,10 @@ export class RemoteClient {
   private fatalStop = false;
   private fatalNotified = false;
   private reconnectAttempt = 0;
+  private opening = false;
+  private sessionToken: string | null = null;
+  private authRetry = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatIntervalMs: number;
@@ -88,6 +96,10 @@ export class RemoteClient {
     return this.runId;
   }
 
+  getSessionToken(): string | undefined {
+    return this.sessionToken ?? undefined;
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -99,6 +111,12 @@ export class RemoteClient {
   stop(): void {
     this.running = false;
     this.registered = false;
+    this.sessionToken = null;
+    this.authRetry = false;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.clearReconnectTimer();
     this.stopHeartbeat();
     this.sentAt.clear();
@@ -139,42 +157,66 @@ export class RemoteClient {
     }
   }
 
+  private async resolveBearer(forceRefresh: boolean): Promise<string> {
+    if (!forceRefresh && this.sessionToken !== null) return this.sessionToken;
+    if (this.options.authProvider !== undefined) {
+      return this.options.authProvider(forceRefresh || this.authRetry);
+    }
+    return this.options.token ?? "";
+  }
+
   private open(): void {
     if (!this.running || this.fatalStop) return;
-    if (this.ws) return;
+    if (this.ws || this.opening) return;
+    this.opening = true;
+    void (async () => {
+      let bearer: string;
+      try {
+        bearer = await this.resolveBearer(false);
+      } catch {
+        this.options.onError?.("Failed to obtain runner authentication token");
+        this.opening = false;
+        if (this.running && !this.fatalStop) this.scheduleReconnect();
+        return;
+      }
+      this.opening = false;
+      if (!this.running || this.fatalStop || this.ws) return;
+      if (bearer.length === 0) {
+        this.notifyFatal("HANDSHAKE_FAILED", "Runner authentication token is unavailable");
+        return;
+      }
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.options.url, {
+          headers: { Authorization: `Bearer ${bearer}` },
+          maxPayload: this.maxFrameBytes,
+          handshakeTimeout: 10_000,
+        });
+      } catch (error) {
+        this.options.onError?.(
+          `Failed to open control-plane socket: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        this.scheduleReconnect();
+        return;
+      }
+      this.ws = ws;
+      this.registered = false;
+      this.sentAt.clear();
 
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(this.options.url, {
-        headers: { Authorization: `Bearer ${this.options.token}` },
-        maxPayload: this.maxFrameBytes,
-        handshakeTimeout: 10_000,
+      ws.on("open", () => {
+        if (this.ws !== ws) return;
+        this.lastServerSeen = Date.now();
+        const registration: RunnerRegistration = {
+          ...this.options.registration,
+          ...(this.runId !== undefined ? { runId: this.runId } : {}),
+          lastAckedSequence: this.options.outbox.lastAckedSequence,
+        };
+        this.sendFrame({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "runner_register",
+          registration,
+        });
       });
-    } catch (error) {
-      this.options.onError?.(
-        `Failed to open control-plane socket: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      this.scheduleReconnect();
-      return;
-    }
-    this.ws = ws;
-    this.registered = false;
-    this.sentAt.clear();
-
-    ws.on("open", () => {
-      if (this.ws !== ws) return;
-      this.lastServerSeen = Date.now();
-      const registration: RunnerRegistration = {
-        ...this.options.registration,
-        ...(this.runId !== undefined ? { runId: this.runId } : {}),
-        lastAckedSequence: this.options.outbox.lastAckedSequence,
-      };
-      this.sendFrame({
-        protocolVersion: PROTOCOL_VERSION,
-        type: "runner_register",
-        registration,
-      });
-    });
 
     ws.on("pong", () => {
       if (this.ws !== ws) return;
@@ -231,15 +273,29 @@ export class RemoteClient {
       request.destroy();
       this.ws = null;
       this.registered = false;
+      this.stopHeartbeat();
+      if (status === 401 && !this.authRetry && this.options.authProvider !== undefined) {
+        this.sessionToken = null;
+        this.authRetry = true;
+        this.clearReconnectTimer();
+        if (this.running && !this.fatalStop && this.retryTimer === null) {
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this.open();
+          }, 25);
+          this.retryTimer.unref?.();
+        }
+        return;
+      }
       this.running = false;
       this.fatalStop = true;
-      this.stopHeartbeat();
       this.clearReconnectTimer();
       this.notifyFatal(
         "HANDSHAKE_FAILED",
         `Control plane rejected the runner connection with HTTP ${status}`,
       );
     });
+    })();
   }
 
   private async handleFrame(ws: WebSocket, frame: ControlToRunnerFrame): Promise<void> {
@@ -253,6 +309,10 @@ export class RemoteClient {
         const firstRegistration = !this.everRegistered;
         this.runId = frame.runId;
         this.registered = true;
+        this.authRetry = false;
+        if (frame.sessionToken !== undefined) {
+          this.sessionToken = frame.sessionToken;
+        }
         this.reconnectAttempt = 0;
         this.heartbeatIntervalMs = Math.max(20, frame.heartbeatIntervalMs);
         this.startHeartbeat();
@@ -266,6 +326,8 @@ export class RemoteClient {
           lastPersistedSequence: frame.lastPersistedSequence,
           heartbeatIntervalMs: frame.heartbeatIntervalMs,
           firstRegistration,
+          ...(frame.resume !== undefined ? { resume: frame.resume } : {}),
+          ...(frame.sessionToken !== undefined ? { sessionToken: frame.sessionToken } : {}),
         });
         this.everRegistered = true;
         this.flushOutbox();

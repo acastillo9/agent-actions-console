@@ -10,7 +10,7 @@ import {
 
 export interface PiProcessOptions {
   executable: string;
-  args: string[];
+  args: string[] | (() => string[]);
   cwd: string;
   env?: NodeJS.ProcessEnv;
   maxRecordBytes?: number;
@@ -104,7 +104,9 @@ export class PiProcess {
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(this.options.executable, this.options.args, {
+      const args =
+        typeof this.options.args === "function" ? this.options.args() : this.options.args;
+      child = spawn(this.options.executable, args, {
         cwd: this.options.cwd,
         env: { ...process.env, ...this.options.env },
         stdio: ["pipe", "pipe", "pipe"],

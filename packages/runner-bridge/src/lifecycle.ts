@@ -2,18 +2,22 @@ import {
   RELAY_LIMITS,
   type BridgeEvent,
   type BridgeEventFor,
+  type CheckpointSummary,
   type RunFinalizedPayload,
 } from "@agent-actions-console/protocol";
 import { writeRunArtifacts } from "./artifacts.js";
 import { redactText } from "./redact.js";
 import type { FinalSnapshot, LocalRun } from "./run.js";
+import { RunCommandError } from "./commands.js";
 
-export type LifecycleIntent = "normal" | "cancelled" | "timeout" | "failure";
+export type LifecycleIntent = "normal" | "cancelled" | "timeout" | "failure" | "checkpoint";
 
 export interface LifecycleOptions {
   run: LocalRun;
   artifactDir: string;
   inactivityTimeoutMs: number;
+  awaitingHumanTimeoutMs?: number;
+  deadlineMs?: number;
   env?: NodeJS.ProcessEnv;
   settleTimeoutMs?: number;
   onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
@@ -94,6 +98,8 @@ export class LifecycleController {
   private readonly run: LocalRun;
   private readonly artifactDir: string;
   private readonly inactivityTimeoutMs: number;
+  private readonly awaitingHumanTimeoutMs: number;
+  private readonly deadlineMs: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly settleTimeoutMs: number;
   private readonly onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
@@ -106,12 +112,19 @@ export class LifecycleController {
   private finalizing: Promise<BridgeEventFor<"run_finalized"> | null> | null = null;
   private normalFinalizePromise: Promise<BridgeEventFor<"run_finalized"> | null> | null = null;
   private inactivityTimer: NodeJS.Timeout | null = null;
+  private awaitingHumanTimer: NodeJS.Timeout | null = null;
+  private deadlineTimer: NodeJS.Timeout | null = null;
+  private awaitingHuman = false;
   private unsubscribe: (() => void) | null = null;
 
   constructor(options: LifecycleOptions) {
     this.run = options.run;
     this.artifactDir = options.artifactDir;
     this.inactivityTimeoutMs = options.inactivityTimeoutMs;
+    this.awaitingHumanTimeoutMs =
+      options.awaitingHumanTimeoutMs ??
+      (options.inactivityTimeoutMs > 0 ? options.inactivityTimeoutMs : 0);
+    this.deadlineMs = options.deadlineMs ?? 0;
     this.env = options.env ?? process.env;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 15_000;
     if (options.onFinalized) this.onFinalized = options.onFinalized;
@@ -123,13 +136,33 @@ export class LifecycleController {
     this.unsubscribe = this.run.subscribe((event) => {
       this.handleRunEvent(event);
     });
+    const initialState = this.run.getStateSnapshot();
+    if (initialState.pendingDialogIds.length > 0) {
+      this.awaitingHuman = true;
+      this.startAwaitingHumanTimer();
+    }
     this.recordActivity();
+    if (this.deadlineMs > 0) {
+      this.deadlineTimer = setTimeout(() => {
+        this.deadlineTimer = null;
+        void this.handleDeadline();
+      }, this.deadlineMs);
+      this.deadlineTimer.unref?.();
+    }
   }
 
   dispose(): void {
     if (this.inactivityTimer) {
       clearTimeout(this.inactivityTimer);
       this.inactivityTimer = null;
+    }
+    if (this.awaitingHumanTimer) {
+      clearTimeout(this.awaitingHumanTimer);
+      this.awaitingHumanTimer = null;
+    }
+    if (this.deadlineTimer) {
+      clearTimeout(this.deadlineTimer);
+      this.deadlineTimer = null;
     }
     if (this.unsubscribe) {
       this.unsubscribe();
@@ -138,14 +171,35 @@ export class LifecycleController {
   }
 
   recordActivity(): void {
-    if (this.finalized) return;
+    if (this.finalized || this.awaitingHuman) return;
     if (this.inactivityTimer) clearTimeout(this.inactivityTimer);
     if (this.inactivityTimeoutMs <= 0) return;
     this.inactivityTimer = setTimeout(() => {
       this.inactivityTimer = null;
-      void this.timeout();
+      if (this.finalized || this.finalizing || this.intent !== null) return;
+      // A run that is still spawning Pi is bounded by startupTimeoutMs; give it
+      // another inactivity window rather than killing a healthy startup. A run
+      // that never starts (not_started, waiting for a browser) still times out.
+      if (this.run.getStateSnapshot().status === "starting") {
+        this.recordActivity();
+        return;
+      }
+      void this.timeout("inactivity_timeout", "Run exceeded the inactivity timeout");
     }, this.inactivityTimeoutMs);
     this.inactivityTimer.unref?.();
+  }
+
+  private startAwaitingHumanTimer(): void {
+    if (this.awaitingHumanTimer) clearTimeout(this.awaitingHumanTimer);
+    if (this.awaitingHumanTimeoutMs <= 0) return;
+    this.awaitingHumanTimer = setTimeout(() => {
+      this.awaitingHumanTimer = null;
+      void this.timeout(
+        "awaiting_human_timeout",
+        "Run exceeded the awaiting-human timeout while a dialog was pending; nothing was auto-approved",
+      );
+    }, this.awaitingHumanTimeoutMs);
+    this.awaitingHumanTimer.unref?.();
   }
 
   /** Called by LocalRun.shutdown() before Pi is closed. */
@@ -181,6 +235,7 @@ export class LifecycleController {
     if (this.intent === "failure" || this.intent === "cancelled" || this.intent === "timeout") {
       return Promise.resolve(null);
     }
+    if (this.intent === "checkpoint") return Promise.resolve(null);
     if (this.normalFinalizePromise) return this.normalFinalizePromise;
     this.normalFinalizePromise = (async () => {
       if (this.finalized) return null;
@@ -219,7 +274,52 @@ export class LifecycleController {
     return this.finalizing;
   }
 
-  private async timeout(): Promise<void> {
+  async finalizeCheckpointed(
+    summary: CheckpointSummary,
+  ): Promise<BridgeEventFor<"run_finalized"> | null> {
+    if (this.finalized) return null;
+    if (this.finalizing) return this.finalizing;
+    this.intent = "checkpoint";
+    this.finalizing = (async () => {
+      const snapshot = this.snapshot ?? (await this.run.collectFinalSnapshot().catch(() => null));
+      this.snapshot = snapshot;
+      if (this.run.pid !== undefined) {
+        try {
+          await this.run.shutdownDirect();
+        } catch {
+          // Checkpoint remains durable even if shutdown is rough.
+        }
+      }
+      return this.emitOutcome({
+        status: "checkpointed",
+        reason: (summary.reason || "checkpoint").slice(0, 128),
+        summary: boundedSummary(snapshot),
+        branch: null,
+        pullRequest: null,
+        error: null,
+      });
+    })();
+    return this.finalizing;
+  }
+
+  private async handleDeadline(): Promise<void> {
+    if (this.intent !== null || this.finalizing || this.finalized) return;
+    try {
+      const summary = await this.run.performCheckpoint("checkpoint_deadline");
+      await this.finalizeCheckpointed(summary);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Checkpoint at deadline could not be created";
+      this.onError?.(`Deadline checkpoint failed: ${message}`);
+      const reason =
+        error instanceof RunCommandError && error.code === "CHECKPOINT_UNSAFE_BOUNDARY"
+          ? "checkpoint_unsafe_boundary"
+          : "checkpoint_failed";
+      await this.fail(reason, message);
+    }
+  }
+
+  private async timeout(reason: string, error: string): Promise<void> {
     if (this.intent !== null || this.finalizing || this.finalized) return;
     this.intent = "timeout";
     this.finalizing = (async () => {
@@ -234,17 +334,35 @@ export class LifecycleController {
       }
       return this.emitOutcome({
         status: "failed",
-        reason: "inactivity_timeout",
+        reason: reason.slice(0, 128),
         summary: boundedSummary(snapshot),
         branch: null,
         pullRequest: null,
-        error: "Run exceeded the inactivity timeout",
+        error: redactText(error, RELAY_LIMITS.maxErrorChars, this.env).text,
       });
     })();
     await this.finalizing;
   }
 
   private handleRunEvent(event: BridgeEvent): void {
+    if (event.type === "run_state") {
+      const waiting = event.payload.pendingDialogIds.length > 0;
+      if (waiting && !this.awaitingHuman) {
+        this.awaitingHuman = true;
+        if (this.inactivityTimer) {
+          clearTimeout(this.inactivityTimer);
+          this.inactivityTimer = null;
+        }
+        this.startAwaitingHumanTimer();
+      } else if (!waiting && this.awaitingHuman) {
+        this.awaitingHuman = false;
+        if (this.awaitingHumanTimer) {
+          clearTimeout(this.awaitingHumanTimer);
+          this.awaitingHumanTimer = null;
+        }
+        this.recordActivity();
+      }
+    }
     this.recordActivity();
     if (this.finalized || this.finalizing) return;
     if (event.type === "process_exit" && !event.payload.expected) {
@@ -255,7 +373,10 @@ export class LifecycleController {
       return;
     }
     if (event.type === "run_state" && event.payload.status === "failed") {
-      void this.fail("pi_failure", event.payload.lastError ?? "Pi run failed");
+      void this.fail(
+        this.run.getFailureReason() ?? "pi_failure",
+        event.payload.lastError ?? "Pi run failed",
+      );
     }
   }
 
@@ -300,12 +421,20 @@ export class LifecycleController {
     } catch {
       finishMetadata = null;
     }
-    const effectiveOutcome: OutcomeWithoutArtifacts = {
-      ...outcome,
-      branch: outcome.branch ?? boundedBranch(finishMetadata?.branch ?? null),
-      commit: outcome.commit ?? finishMetadata?.commit ?? null,
-      pullRequest: outcome.pullRequest ?? finishMetadata?.pullRequest ?? null,
-    };
+    const effectiveOutcome: OutcomeWithoutArtifacts =
+      outcome.status === "checkpointed"
+        ? {
+            ...outcome,
+            branch: null,
+            commit: null,
+            pullRequest: null,
+          }
+        : {
+            ...outcome,
+            branch: outcome.branch ?? boundedBranch(finishMetadata?.branch ?? null),
+            commit: outcome.commit ?? finishMetadata?.commit ?? null,
+            pullRequest: outcome.pullRequest ?? finishMetadata?.pullRequest ?? null,
+          };
     let artifacts: RunFinalizedPayload["artifacts"] = [];
     try {
       const written = writeRunArtifacts({

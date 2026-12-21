@@ -1,30 +1,39 @@
-# Operations — Phase 1, Phase 2, and Phase 3
+# Operations — Phases 1–4
 
 Phase 1 provides a loopback-only bridge for supervising Pi + Superpowers. Phase 2 adds a private
-control plane with PostgreSQL durable history and an outbound runner relay for `workflow_dispatch`
-GitHub Actions jobs. Phase 3 adds the Superpowers-aware dashboard, bounded safe artifact/diff/task/
-review/verification views, workflow projections, and the companion Pi reporting/approval extension
-(loaded alongside the pinned Superpowers checkout). It remains a private proof of concept; static
-shared tokens are acceptable only in a private, access-controlled test environment and must not be
-exposed publicly. Phase 4 auth/OIDC/App-dispatch/HA is out of scope.
+PostgreSQL-backed control plane and outbound runner relay for `workflow_dispatch` GitHub Actions
+jobs. Phase 3 adds the Superpowers-aware dashboard, bounded safe artifact/diff/task/review/
+verification views, workflow projections, and the companion Pi reporting/approval extension.
+Phase 4 adds production authentication and hardening: GitHub OIDC runner identity, GitHub OAuth
+operator sessions with per-repository roles, least-privilege GitHub App browser dispatch/cancel,
+per-action authorization, append-only audit, centralized limits/redaction, content-free metrics,
+30-day run/artifact and 365-day audit retention, an encrypted local artifact store, and safe-
+boundary cross-run checkpoint/resume. Production is a **containerized single-node** deployment
+behind TLS; shared Phase 2 tokens remain only for local/test mode and are rejected in production.
+The owner decisions and threat model are in [threat-model.md](threat-model.md).
 
 ## Requirements
 
-- Node.js 22.19+ (repo `.nvmrc`: 22.23.1). Some pinned tooling (Vitest 5) supports Node 22/24/26+,
-  not odd-numbered Node 25; use an LTS line.
+- Node.js 22.19+ (repo `.nvmrc`: 22.23.1). Pinned tooling (Vitest 5) supports Node 22/24/26+, not
+  odd-numbered Node 25; use Node 22.23.1 for the gate.
 - pnpm 11.5.3 via `corepack` / `packageManager`.
-- PostgreSQL for the control plane and its tests. Local PostgreSQL 18.7 was used for Phase 2
-  acceptance (`postgres://127.0.0.1:5432/postgres` by default; override with `TEST_DATABASE_URL` for
-  tests or `DATABASE_URL` for the server). The test helper needs permission to create/drop temporary
-  databases. An existing local PostgreSQL service is the equivalent of a `docker-compose.yml` setup.
-- Pi CLI 1.10.0 for live use (`PI_BIN` or `pi` on `PATH`); the Actions workflow installs it locally
-  into a pinned prefix.
-- A local model provider configured in Pi's normal config/auth for live calls. No secrets belong in
-  this repository or its `.env` files.
+- PostgreSQL 18.7 for production/tests. Tests default to
+  `postgres://127.0.0.1:5432/postgres` (override `TEST_DATABASE_URL`) and need permission to
+  create/drop temporary databases. Backup-drill tests also use `pg_dump`/`pg_restore` from the
+  PostgreSQL client tools.
+- Pi CLI 1.10.0 for live use (`PI_BIN` or `pi` on `PATH`); the Actions workflow installs it into a
+  pinned local prefix.
+- A local model provider configured in Pi's normal config/auth for opt-in live calls. No secrets
+  belong in this repository or committed files.
+- Containers for the reference deployment: Docker Engine + Compose v2 (PostgreSQL 18.7 image, Node
+  22.23.1 image, Caddy 2.10.2-alpine proxy). Production also needs a GitHub OAuth/App configuration
+  and GitHub Actions repository variables.
 - Playwright Chromium once for e2e:
   `pnpm --filter @agent-actions-console/web exec playwright install chromium`.
 
 ## Install and automated gate
+
+Run with Node 22.23.1:
 
 ```bash
 pnpm install
@@ -36,30 +45,171 @@ pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 ```
 
-Phase 2/3 gate commands (PostgreSQL must be reachable):
+Full Phase 2/3/4 focused gate commands (PostgreSQL reachable):
 
 ```bash
 pnpm --filter control-plane test
 pnpm --filter runner-bridge test:remote
 pnpm --filter runner-bridge test:superpowers
 pnpm --filter pi-extension test
-pnpm test:integration
+pnpm --filter control-plane test:security
+pnpm --filter runner-bridge test:security
+pnpm test:integration -- security
+pnpm test:integration -- resume
 pnpm --filter @agent-actions-console/web test:e2e
 ```
 
-The pinned-Pi companion contract test in `pnpm --filter pi-extension test` runs when Pi 1.10.0 is
-available (`pi --version`); it makes no paid model call and skips cleanly when Pi is absent. The
-Superpowers skill-load half runs only when the pinned local checkout exists (`.local/checkouts/
-superpowers` from `./scripts/prepare-superpowers.sh`). Playwright e2e requires ports 4317, 4318,
-and 4319 free (the Phase 3 fixture starts its own control-plane/runner on 4319).
+The root `pnpm test` includes protocol/bridge/remote/Superpowers/pi-extension/control-plane/web unit
+tests and static workflow security checks. Integration tests run with real PostgreSQL and fake Pi
+(`tests/fixtures/fake-pi.ts` + disposable target copies); Phase 4 security tests use generated
+OIDC/App RSA keys and a local fake GitHub API server, never real credentials or paid model calls.
+Playwright e2e requires ports 4317, 4318, and 4319 free. The pinned-Pi companion contract test in
+`pnpm --filter pi-extension test` runs when Pi 1.10.0 is available and skips cleanly when absent.
+`pnpm audit --prod` and production-equivalent empty-database migrations are part of the Phase 4
+evidence in [verification/phase-4.md](verification/phase-4.md).
 
-The root `pnpm test` also includes the control-plane and remote-runner unit tests; `pnpm
-test:integration` includes both the Phase 1 bridge suite and the control-plane/runner suite with
-real PostgreSQL and fake Pi. These commands never call a paid model. They use
-`tests/fixtures/fake-pi.ts`, a disposable copy of `tests/fixtures/target-repo/`, and temporary
-PostgreSQL databases. `pnpm --filter @agent-actions-console/web test:e2e` runs both the Phase 1
-loopback console test (port 4317) and the control-plane/runner test (port 4318); both ports must be
-free.
+## Production deployment (containerized single-node)
+
+Reference files: `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`,
+`deploy/env.production.example`, `scripts/ops/backup.sh`, `scripts/ops/restore.sh`.
+
+1. **Prepare secrets/config privately.** Copy `deploy/env.production.example` to `.env.production`
+   (git-ignored; never commit), fill random high-entropy secrets, and export `POSTGRES_PASSWORD`,
+   `PUBLIC_URL`, and `PUBLIC_DOMAIN` for Compose. Keep the file mode `0600`. Production starts with
+   `NODE_ENV=production`; config validation fails closed if any shared Phase 2 token is present,
+   `PUBLIC_URL` is not `https://`, `COOKIE_SECURE` is disabled, or GitHub OAuth/OIDC/App, exact
+   repository allowlist/id, workflow-ref policy, `SESSION_SECRET`, artifact store path/key, or
+   GitHub endpoints are missing/invalid.
+2. **Configure GitHub OAuth/App/OIDC.** See “GitHub production configuration” below. The control
+   plane container only needs outbound HTTPS to GitHub APIs over the internal/network path; the
+   runner connects outbound to `PUBLIC_URL` through Caddy.
+3. **Start the single-node stack.**
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
+   Compose runs one control-plane container (non-root, read-only root filesystem, dropped
+   capabilities, tmpfs `/tmp`, private artifact volume `/var/lib/aac/artifacts`), PostgreSQL 18.7
+   with a persistent volume/healthcheck, and Caddy terminating HTTPS/WSS with security headers and
+   proxying only to the internal control-plane port. The app port is not published directly.
+4. **Verify liveness/readiness/TLS.** `GET https://<domain>/healthz` returns protocol metadata with
+   no secrets; `/readyz` checks PostgreSQL. All run/artifact/WebSocket/audit/metrics routes require
+   a GitHub-authenticated operator session. Do not bypass Caddy or publish shared tokens.
+5. **Allow only trusted repositories/refs.** Production is not a sandbox for untrusted repository
+   code: the trusted workflow checks out an allowlisted same-repository ref and receives
+   `PI_AUTH_JSON` model credentials. Configure the exact repository allowlist and workflow refs
+   deliberately.
+
+### Production control-plane configuration
+
+Configuration is strict environment-only; startup diagnostics (`describeConfig`) omit secrets,
+tokens, keys, and database URLs.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `NODE_ENV` / `CONTROL_PLANE_ENV` | — | `production` enables fail-closed production validation |
+| `HOST` / `PORT` | `127.0.0.1` / `4320` | Inside Compose `0.0.0.0:4320` on private network |
+| `DATABASE_URL` | required | `postgres://`/`postgresql://`; never logged; Compose sets it |
+| `DATABASE_SSL` | `false` | `true` enables verified TLS to PostgreSQL |
+| `PUBLIC_URL` | loopback default | Must be `https://` in production; no credentials/query/fragment |
+| `WEB_DIR` | none | Built `apps/web/dist` served same-origin with SPA fallback |
+| `SESSION_SECRET` | required production | 32–512 chars; encrypts OAuth token at rest and hashes sessions/states |
+| `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` | required production | GitHub OAuth/App user-authorization credentials |
+| `GITHUB_OAUTH_REDIRECT_URL` | `${PUBLIC_URL}/api/auth/github/callback` | Must be same origin as `PUBLIC_URL` |
+| `GITHUB_OAUTH_SCOPE` | empty | Optional classic OAuth app scope; use `read:user repo` for private repo permission checks if needed; empty for GitHub App user authorization |
+| `GITHUB_OAUTH_BASE_URL` / `GITHUB_API_BASE_URL` | `https://github.com` / `https://api.github.com` | HTTPS required except loopback test fixtures |
+| `GITHUB_OIDC_AUDIENCE` | required production | Control-plane-specific audience also set on workflow variable |
+| `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_JWKS_URL` | GitHub Actions issuer/JWKS | HTTPS/loopback override |
+| `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` | required production | Least-privilege App for fixed workflow dispatch/cancel; PEM with `\n` escapes accepted |
+| `ALLOWED_REPOSITORIES` | required production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty |
+| `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries; only `.github/workflows/superpowers-agent.yml` may dispatch |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume |
+| `APPROVER_GITHUB_LOGINS` / `ADMIN_GITHUB_LOGINS` | empty | Optional comma-separated logins elevated to approver/admin only while repository access remains current |
+| `ARTIFACT_STORE_DIR` | required production | Private encrypted local artifact directory (Compose `/var/lib/aac/artifacts`) |
+| `ARTIFACT_ENCRYPTION_KEY` | required production | 32-byte base64 or 64-hex AES-256-GCM active key |
+| `ARTIFACT_ENCRYPTION_PREVIOUS_KEYS` | empty | Comma-separated previous 32-byte keys for read-during-rotation |
+| `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` | `30` / `365` | Ended runs/events/commands/checkpoints/artifact blobs; append-only audit metadata |
+| `PERMISSION_CACHE_TTL_MS` | `60000` | Removed repository access denied within bound; max `300000` |
+| `SESSION_TTL_MS` / `OAUTH_STATE_TTL_MS` | 12h / 10m | Browser session and single-use OAuth state lifetimes |
+| `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Short-lived OIDC-exchanged runner sessions and finalization revocation grace |
+| `DISPATCH_TIMEOUT_MS` | `120000` | Pending browser dispatch timeout -> `failed/dispatch_timeout` |
+| `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency/rate limits |
+| `MAX_OPERATOR_MESSAGES_PER_WINDOW` / `MAX_RUNNER_FRAMES_PER_WINDOW` / `RATE_LIMIT_WINDOW_MS` | `120` / `300` / `1000` | Per-connection flood protection |
+| `MAX_EVENTS_PER_RUN` | `100000` | Persisted event limit; overflow closes runner with `OVERLOADED` |
+| `HEARTBEAT_INTERVAL_MS` / `RUNNER_OFFLINE_TIMEOUT_MS` | `15000` / `300000` | Relay heartbeat/half-open/offline finalization |
+| `MAX_EVENT_BYTES` | `2097152` | Persisted event validation byte bound |
+| `DEFAULT_PAGE_LIMIT` / `MAX_PAGE_LIMIT` | `200` / `500` | Bounded history pagination |
+| `MAX_OPERATOR_BUFFER_BYTES` / `MAX_BUFFERED_OPERATOR_EVENTS` | `8388608` / `5000` | Slow/resume-buffering operator bounds (close 1013) |
+| `COOKIE_SECURE` | auto from `https://`; must be true production | Force Secure session cookie |
+| `CONTROL_PLANE_OPERATOR_TOKEN` / `CONTROL_PLANE_RUNNER_TOKEN` | forbidden production | Phase 2 local/test dev tokens only; presence in production is a startup error |
+
+### GitHub production configuration
+
+- **OAuth/operator identity:** Create/authorize a GitHub OAuth app or GitHub App user authorization
+  with redirect URL `https://<domain>/api/auth/github/callback`. On login the control plane exchanges
+  the code server-side, verifies the user, requires access to at least one allowlisted repository
+  with matching immutable repository id, stores the OAuth token encrypted server-side for bounded
+  permission re-checks, and issues an `HttpOnly; SameSite=Strict; Secure` opaque session cookie.
+  Logout/rotation/expiry revoke sessions. Repository permissions are re-checked with cache TTL;
+  explicit approver/admin lists only elevate users with current repository access.
+- **Runner GitHub OIDC:** Set repository variable `CONTROL_PLANE_OIDC_AUDIENCE` to the same value
+  as production `GITHUB_OIDC_AUDIENCE`. The trusted workflow requests a token via `id-token: write`
+  and GitHub's request environment; no static runner token secret exists. The control plane verifies
+  JWKS signature/issuer/audience/expiry/not-before, replay (`jti`), repository owner/name/id,
+  workflow_dispatch event, allowlisted ref, reviewed workflow identity, run id/attempt and
+  workflow SHA binding. Valid OIDC is exchanged for a short-lived bound session token; reconnect
+  uses that token (with one fresh OIDC refresh on 401). Session tokens are revoked on finalization
+  with bounded grace. OIDC/session tokens never enter history/audit/browser responses.
+- **GitHub App (browser dispatch/cancel):** Configure a GitHub App installed only on allowlisted
+  repositories with least privilege (`actions: write`, metadata/contents read as needed; no broad
+  PAT in browser or control plane). Set `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY`. The control
+  plane signs a short-lived App JWT, resolves the repository installation, caches the installation
+  token near expiry, verifies repository metadata (exact owner/name/id, rejects forks), and calls
+  only the fixed workflow dispatch endpoint and Actions cancel endpoint with validated inputs
+  (`target_ref`, bounded objective, allowlisted model, execution mode, resume source, optional
+  pending answer) plus `control_plane_run_id`. Duplicate idempotency keys dispatch at most once;
+  missing runners time out. Cancellation is admin-only, audited, and distinct from RPC `abort`.
+
+### Backups, restore, retention, and key/credential rotation
+
+- **Backup:** `scripts/ops/backup.sh [dir]` requires Compose variables and writes
+  `database.dump` (`pg_dump -Fc`), `artifacts.tgz` (encrypted artifact volume), and `manifest.txt`
+  with mode `0600` inside a `0700` directory. Back up PostgreSQL and the artifact volume together;
+  store backups privately. The encrypted artifact blobs still require the encryption key ring.
+- **Restore:** `scripts/ops/restore.sh <backup-dir>` stops control-plane/Caddy, restores
+  PostgreSQL with `pg_restore`, replaces the artifact volume contents in a temporary one-shot
+  container, and restarts services. Verify `/readyz`, repository authorization, run history,
+  checkpoint metadata/artifact decryption, and audit rows before admitting operators. The
+  automated Phase 4 drill performs `pg_dump`/`pg_restore` into a fresh disposable database, copies
+  the encrypted artifact tree, and verifies run/events/audit and artifact decryption.
+- **Retention cleanup:** Run `node apps/control-plane/dist/cli.js --retention-cleanup` in the
+  control-plane environment/container on a schedule (for example daily). It deletes ended runs,
+  events, commands, checkpoint rows, and encrypted artifact blobs older than `RUN_RETENTION_DAYS`
+  (default 30; active runs with no `ended_at` are never deleted), purges audit rows older than
+  `AUDIT_RETENTION_DAYS` (default 365), prunes expired operator/runner sessions/OAuth states/OIDC
+  replay rows, writes a content-free `retention_cleanup` audit summary, and prints JSON counts.
+  GitHub Actions artifact uploads retain the existing separate 7-day retention.
+- **Artifact key rotation:** Generate a new 32-byte key, set `ARTIFACT_ENCRYPTION_KEY` to it and
+  move the old key into `ARTIFACT_ENCRYPTION_PREVIOUS_KEYS` (comma-separated), restart the control
+  plane, and keep prior keys available while old checkpoints within retention remain readable.
+  New writes use the new active key; reads try the key id in the encrypted header. Remove retired
+  keys only after old checkpoints have expired/deleted. Tampered blobs fail GCM authentication.
+- **Credential/session revocation:** Suspected operator session compromise -> revoke the session
+  row/log out affected user, rotate GitHub OAuth client secret if needed, and restart; active
+  WebSocket commands also fail closed when repository permission is removed within the cache
+  bound/on re-check. Suspected runner compromise -> finalization/offline/cancel revokes bound runner
+  sessions; rotate the workflow environment/OIDC audience if policy changes. Suspected model or
+  GitHub App credential compromise -> rotate `PI_AUTH_JSON`/App private key/OAuth secret in
+  secrets storage, update repo/App settings, redeploy, and audit access. Disposable drill evidence
+  covers session revocation, PostgreSQL restore, and key-rotation read/write behavior.
+
+## Local development/test mode (not production)
+
+Development keeps Phase 1 loopback bridge and static dev tokens for fixtures only:
+`CONTROL_PLANE_OPERATOR_TOKEN` and `CONTROL_PLANE_RUNNER_TOKEN` are accepted only when
+`NODE_ENV !== production` and `CONTROL_PLANE_ENV !== production`; non-loopback `PUBLIC_URL` still
+requires `https://`. Production rejects those tokens and `POST /api/session` token login with
+`TOKEN_AUTH_DISABLED`. Never expose dev-token mode publicly.
 
 ## Local Phase 1 bridge CLI
 
@@ -86,117 +236,70 @@ Run `node packages/runner-bridge/dist/cli.js --help` for the authoritative list.
 | `--startup-timeout-ms` | `10000` | `get_state` startup deadline |
 | `--replay-buffer-events` | `2000` | Bounded event log count |
 | `--replay-buffer-bytes` | `8388608` | Bounded event log size |
+| `--checkpoint-settle-timeout-ms` | `15000` | Wait for `agent_settled` before safe-boundary checkpoint |
 
-### Disposable target repository guidance
+The Phase 1 bridge has no checkpoint storage/control plane, so `checkpoint` fails cleanly with
+`CHECKPOINT_FAILED` there. For real Pi testing, use a disposable target outside this repository
+(or `git init` inside the copy) and never point the bridge at a valuable repository. The local
+console offers `Shutdown bridge`; remote/control-plane runs use `Finish run`.
 
-When running manually with real Pi, create the disposable target **outside** this repository (for
-example `mktemp -d`) or run `git init` inside the copy before starting Pi. Otherwise Pi/Superpowers
-git operations can resolve to this console repository and create branches/worktrees here.
-`scripts/live-smoke.ts` copies the fixture to an OS temp directory. Remote runners also never delete
-untracked files or force-clean the target.
+## Control plane local CLI
 
-### Model selection
-
-The bridge does not override Pi's provider/model by default: it inherits Pi's local settings
-(`defaultProvider` / `defaultModel`). Pass `--provider <name> --model <pattern>` to override for one
-run. Check availability with `pi list-models` and readiness with `pi auth check --provider <name>`.
-
-Superpowers loading (no global Pi config mutation):
-
-```bash
-./scripts/prepare-superpowers.sh   # pinned commit 522986dabe61efd8bee711a6ffe30df679cf6195, v7.1.0
-node packages/runner-bridge/dist/cli.js \
-  --host 127.0.0.1 --port 4310 \
-  --cwd /path/to/disposable-repo \
-  --extension .local/checkouts/superpowers \
-  --extension packages/pi-extension/src/index.ts \
-  --extension tests/fixtures/extensions/rpc-dialogs.ts \
-  --web-dir apps/web/dist
-```
-
-Load `packages/pi-extension/src/index.ts` alongside the pinned Superpowers checkout (Pi uses its
-temporary extension mechanism; no global Pi config is modified). The local bridge does not allow
-push/PR finish options unless `--allow-finish-publish` is explicitly passed; even then nothing is
-merged/discarded automatically and the companion guard requires an explicit approved finish dialog
-before `git push`/`gh pr create`. In local mode the dashboard offers a local merge option as metadata
-only; detached CI never offers local merge.
-
-Relative `--cwd`, extension/skill paths, `--pi-bin` path-like values, and `--web-dir` resolve from
-the CLI process working directory. The Phase 1 console UI remains available when served directly by
-the bridge; when served by the control plane, the same web build shows login/run list/run detail.
-
-## Control plane CLI and configuration
-
-Build first (`pnpm build`), then:
+Build first (`pnpm build`):
 
 ```bash
 DATABASE_URL=postgres://user:pass@127.0.0.1:5432/aac \
 CONTROL_PLANE_OPERATOR_TOKEN='<random >=16 chars>' \
 CONTROL_PLANE_RUNNER_TOKEN='<different random >=16 chars>' \
-PUBLIC_URL=https://console.example.com \
+PUBLIC_URL=http://127.0.0.1:4320 \
 WEB_DIR=apps/web/dist \
 node apps/control-plane/dist/cli.js
 ```
 
-`pnpm start:control-plane` runs the built CLI. Configuration is strict and validated from
-environment variables; startup diagnostics never print tokens or the database URL.
+`node apps/control-plane/dist/cli.js --retention-cleanup` runs retention deletion against the
+configured database/artifact store and prints JSON counts; it requires complete config env and a
+database that has already been migrated (it does not create tables itself). `--help` lists CLI
+options. Production configuration is environment-only and validated strictly; `describeConfig`
+never prints secrets, tokens, or database URLs. A self-contained disposable-database drill command
+is in [docs/verification/phase-4.md](verification/phase-4.md).
 
-| Variable | Default | Notes |
-|---|---|---|
-| `HOST` | `127.0.0.1` | Non-loopback listeners require an `https://` `PUBLIC_URL` |
-| `PORT` | `4320` | `0` picks an ephemeral port |
-| `DATABASE_URL` | required | `postgres://` or `postgresql://` URL; never logged |
-| `DATABASE_SSL` | `false` | `true` enables TLS with certificate verification |
-| `CONTROL_PLANE_OPERATOR_TOKEN` | required | 16–512 chars, no whitespace; differs from runner token |
-| `CONTROL_PLANE_RUNNER_TOKEN` | required | 16–512 chars, no whitespace; runner-only bearer |
-| `PUBLIC_URL` | `http://<host>:<port>` | Must be `https://` for non-loopback or non-loopback listener; no credentials/query |
-| `WEB_DIR` | none | Production web build (`apps/web/dist`); served same-origin with SPA fallback |
-| `HEARTBEAT_INTERVAL_MS` | `15000` | Relay ping/heartbeat interval |
-| `RUNNER_OFFLINE_TIMEOUT_MS` | `300000` | Disconnect grace before finalizing a run as `runner_unreachable` |
-| `MAX_EVENT_BYTES` | `2097152` | Validated event size bound before persistence |
-| `DEFAULT_PAGE_LIMIT` | `200` | Default `/events` page size |
-| `MAX_PAGE_LIMIT` | `500` | Clamp for `limit` query parameter |
-| `MAX_OPERATOR_BUFFER_BYTES` | `8388608` | Slow operator socket close threshold (1013) |
-| `MAX_BUFFERED_OPERATOR_EVENTS` | `5000` | Pre-resume operator event buffer bound; excess closes 1013 |
-| `COOKIE_SECURE` | auto from `PUBLIC_URL` | Force Secure cookie flag |
+## Durable data, audit, and recovery behavior
 
-Deployment requirements:
-
-- Serve only behind TLS for non-loopback use (reverse proxy terminating HTTPS/WSS is acceptable; set
-  `PUBLIC_URL=https://...`). Do not publish the temporary shared-token proof of concept.
-- CORS is disabled; serve the web build from the control plane or the same origin. Operator login
-  posts the token to `/api/session` and receives an `HttpOnly; SameSite=Strict` cookie; tokens in
-  URL query parameters are rejected and never appear in responses or logs.
-- `/healthz` reports liveness without secrets; `/readyz` checks PostgreSQL. API routes return
-  run summaries/detail/events only; `GET /api/runs` never includes event payloads, result bodies, or
-  tokens. Run events pagination is bounded by `MAX_PAGE_LIMIT`.
-- Tokens come from secrets/environment only. Rotate both tokens if exposed; Phase 4 replaces shared
-  runner auth with per-run OIDC.
-
-### Durable data and recovery behavior
-
-- PostgreSQL tables: `runs`, `run_events` (unique `(run_id, sequence)`), `commands` (unique
-  `(run_id, command_id)`), `schema_migrations`. Migrations run at startup on an empty database and
-  are idempotent.
-- Runner events are validated, persisted transactionally with run/command state updates,
-  acknowledged to the runner, then broadcast to subscribed operators. Idempotent retries with the
-  same sequence/hash are acknowledged without duplication; conflicting sequence content is rejected.
-- Runner disconnect marks the run `disconnected` while preserving its previous status for restore;
-  reconnects use `runId` + matching identity and the durable high-water sequence, redelivering only
-  unpersisted events and unfinished commands. A run that remains disconnected beyond
-  `RUNNER_OFFLINE_TIMEOUT_MS` is finalized as `failed` (`runner_unreachable`) with a synthetic durable
-  `run_finalized` event; late runner registrations for finished runs are rejected.
-- One active runner writer is allowed per run attempt; there is no implicit takeover. Closing an
-  operator socket never aborts Pi. Exceptions/timeouts are bounded and stale sockets are terminated
-  by heartbeat sweeps.
-- Run statuses are `queued`, `runner_connecting`, `ready`, `waiting_for_input`, `running`,
-  `disconnected`, `completed`, `failed`, `cancelled`. `waiting_for_input` is derived from pending
-  extension dialogs. Terminal outcomes are `completed`, `failed`, or `cancelled` with a reason
-  (for example `normal_completion`, `provider_error`, `pi_exit`, `inactivity_timeout`,
-  `runner_unreachable`, `cancelled`).
-- Control-plane restart preserves run list/detail/history/results; operator reconnect resumes from
-  its cursor. The in-memory active connection registry is single-instance; multi-instance/HA is out of
-  scope for Phase 2.
+- PostgreSQL migration 2 tables: `runs` (adds dispatch/resume/workflow fields and `checkpointed`
+  status), `run_events` (unique `(run_id, sequence)`), `commands` (unique `(run_id, command_id)`),
+  `operator_sessions` (hashed tokens/encrypted OAuth token), `oauth_states` (single-use hashed
+  state/nonce), `runner_sessions` (hashed bound tokens/revocation/grace), `oidc_replays` (hashed
+  `jti`/token expiry), `dispatch_requests` (actor idempotency key/request hash/state),
+  `checkpoints`/`checkpoint_artifacts` (bounded metadata/references), `audit_log` (append-only
+  trigger rejects UPDATE/DELETE), and `schema_migrations`. Migrations run under an advisory lock
+  and are idempotent.
+- Runner events are bounded/validated, centrally redacted deterministically, persisted
+  transactionally with run/command state updates, acknowledged, then broadcast. Duplicate
+  sequence same-hash retry is idempotent; conflicting/gap/oversized/over-limit events are rejected
+  with typed runner errors. Commands are run-scoped and idempotent by request hash; duplicate
+  outcomes/transient sequence-0 acks/errors are never persisted.
+- Runner disconnect marks the run `disconnected`; reconnects use a bound session token or fresh
+  OIDC exchange and durable high-water resync, redelivering only unpersisted events/unfinished
+  commands. One active runner writer is allowed per run attempt; there is no implicit takeover.
+  Finalization/cancellation revokes bound runner sessions with bounded grace; finished runs reject
+  late registrations. Offline timeout finalizes `failed/runner_unreachable`; browser dispatch timeout
+  finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
+- Operator reconnect with `resume` replays durable history after the cursor, buffers live
+  broadcasts until replay completes, deduplicates overlaps, and closes slow/non-resuming clients
+  with 1013 at configured bounds. Closing an operator never aborts Pi. Control-plane restart
+  preserves runs/events/commands/sessions/audit/checkpoint metadata; operator reconnect resumes from
+  cursor.
+- Run statuses: `queued`, `runner_connecting`, `ready`, `waiting_for_input`, `running`,
+  `disconnected`, `completed`, `failed`, `cancelled`, `checkpointed`. Terminal outcomes are
+  `completed`, `failed`, `cancelled`, and `checkpointed` with reasons (`normal_completion`,
+  `provider_error`, `pi_exit`, `inactivity_timeout`, `awaiting_human_timeout`,
+  `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`, `cancelled_before_dispatch`,
+  `checkpoint_deadline`, operator checkpoint reason, `resume_failed`, `checkpoint_unsafe_boundary`,
+  etc.).
+- Audit records contain actor type/id/login (when applicable), run id, action/target, result,
+  correlation id, and redacted bounded details (no prompts/tokens/secrets/content). Use admin-only
+  `GET /api/audit?limit=...` or `?runId=...` for recent records and SQL for retention checks.
+  Content-free metrics are admin-only via `GET /api/metrics` (add `?format=prometheus` for text).
 
 ## Remote runner mode
 
@@ -205,7 +308,9 @@ Actions workflow:
 
 ```bash
 CONTROL_PLANE_URL=https://console.example.com \
-CONTROL_PLANE_RUNNER_TOKEN='<secret>' \
+CONTROL_PLANE_OIDC_AUDIENCE=agent-actions-console-production \
+RUN_CONTROL_PLANE_RUN_ID=<optional dispatch correlation UUID> \
+RUN_WORKFLOW_REF=refs/heads/main RUN_WORKFLOW_SHA=<40-hex> \
 RUN_REPOSITORY_OWNER=acme RUN_REPOSITORY_NAME=target RUN_REPOSITORY_ID=42 \
 RUN_GITHUB_RUN_ID=123 RUN_GITHUB_RUN_ATTEMPT=1 RUN_REF=main RUN_SHA=<40-hex> \
 node packages/runner-bridge/dist/cli.js --remote \
@@ -213,72 +318,82 @@ node packages/runner-bridge/dist/cli.js --remote \
   --pi-bin /path/to/pinned/pi \
   --session-dir "$RUNNER_TEMP/pi-sessions" \
   --extension /path/to/pinned/superpowers \
+  --extension packages/pi-extension/src/index.ts \
   --artifact-dir "$RUNNER_TEMP/runner-artifacts"
 ```
 
-Remote flags (env alternatives in parentheses; secrets are read from environment only):
+Authentication: production workflow has `id-token: write` and no static runner token secret. The
+runner requests a fresh OIDC token from `ACTIONS_ID_TOKEN_REQUEST_URL` with
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` in headers for `CONTROL_PLANE_OIDC_AUDIENCE`, sends it as the
+runner WebSocket/bearer handshake, receives a short-lived `aac_rs_...` session token in
+`runner_registered` (never logged/URL/database plaintext), and uses that for reconnects; a 401
+triggers one fresh OIDC token request. Dev/test mode can still supply
+`CONTROL_PLANE_RUNNER_TOKEN` or `RUNNER_OIDC_TOKEN`; tokens are environment-only (never CLI flags
+or URLs).
 
 | Flag / env | Default | Notes |
 |---|---|---|
 | `--remote` | off | Enables outbound remote mode |
 | `CONTROL_PLANE_URL` / `--control-plane-url` | required | Base URL; `wss://`/`https://` required for non-loopback |
-| `CONTROL_PLANE_RUNNER_TOKEN` | required | Never accepted as a CLI flag or URL |
-| `--repository-owner` / `RUN_REPOSITORY_OWNER` | required | GitHub owner |
-| `--repository-name` / `RUN_REPOSITORY_NAME` | required | GitHub repository name |
-| `--repository-id` / `RUN_REPOSITORY_ID` | required | GitHub repository numeric id |
-| `--github-run-id` / `RUN_GITHUB_RUN_ID` | required | GitHub run id |
-| `--github-run-attempt` / `RUN_GITHUB_RUN_ATTEMPT` | required | GitHub run attempt |
-| `--run-ref` / `RUN_REF` | required | Trusted ref name |
-| `--run-sha` / `RUN_SHA` | required | Resolved lowercase hex commit |
-| `--objective` / `RUN_OBJECTIVE` | none | Bounded 16,000-char initial objective metadata |
-| `--model` / `RUN_MODEL` | none | Allowlisted model passed to Pi |
-| `--execution-mode` / `RUN_EXECUTION_MODE` | none | `inline` or `subagent` metadata |
-| `--allow-finish-publish` / `RUN_FINISH_PUBLISH_ENABLED` | off | Explicit opt-in for finish Push/PR options; strict `true/false/1/0`; detached CI never enables local merge |
-| `--target` / `RUN_TARGET` | none | Target path metadata |
-| `--inactivity-timeout-ms` / `RUN_INACTIVITY_TIMEOUT_MS` | `1800000` | `0` disables; resets on run events/commands |
-| `--artifact-dir` / `RUN_ARTIFACT_DIR` | `.agent-actions-console/artifacts` | Run `run-summary.json`/`events.jsonl`; use a temp dir outside the target repo |
-| `--final-ack-timeout-ms` / `RUN_FINAL_ACK_TIMEOUT_MS` | `15000` | Wait for durable `run_finalized` ack before exit |
+| `CONTROL_PLANE_OIDC_AUDIENCE` / `--oidc-audience` | required for OIDC request env | Matches control plane audience |
+| `RUNNER_OIDC_TOKEN` | none | Opt-in/manual/test static OIDC token (env only) |
+| `CONTROL_PLANE_RUNNER_TOKEN` | none | Dev/test static token only (env only); rejected by production control plane |
+| `RUN_CONTROL_PLANE_RUN_ID` / `--control-plane-run-id` | none | Pending browser-dispatch run correlation UUID |
+| `RUN_WORKFLOW_REF` / `--workflow-ref` | none | OIDC-bound workflow ref (`refs/heads/...`) |
+| `RUN_WORKFLOW_SHA` / `--workflow-sha` | none | OIDC-bound workflow SHA |
+| `RUN_REPOSITORY_OWNER` / `--repository-owner` | required | GitHub owner |
+| `RUN_REPOSITORY_NAME` / `--repository-name` | required | GitHub repository name |
+| `RUN_REPOSITORY_ID` / `--repository-id` | required | GitHub repository numeric id |
+| `RUN_GITHUB_RUN_ID` / `--github-run-id` | required | GitHub run id |
+| `RUN_GITHUB_RUN_ATTEMPT` / `--github-run-attempt` | required | GitHub run attempt |
+| `RUN_REF` / `--run-ref` | required | Trusted target ref name or base SHA for resume checkout |
+| `RUN_SHA` / `--run-sha` | required | Resolved lowercase hex commit |
+| `RUN_OBJECTIVE` / `--objective` | none | Bounded 16,000-char initial objective metadata |
+| `RUN_MODEL` / `--model` | none | Allowlisted model passed to Pi |
+| `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` or `subagent` metadata |
+| `RUN_FINISH_PUBLISH_ENABLED` / `--allow-finish-publish` | off | Explicit opt-in for finish Push/PR options; strict `true/false/1/0`; detached CI never enables local merge |
+| `RUN_INACTIVITY_TIMEOUT_MS` / `--inactivity-timeout-ms` | `1800000` | `0` disables; resets on activity |
+| `RUN_AWAITING_HUMAN_TIMEOUT_MS` / `--awaiting-human-timeout-ms` | `1800000` | Separate pending-dialog timeout; no auto-approval |
+| `RUN_DEADLINE_MS` / `--deadline-ms` | `19500000` (325m) | Below GitHub 6h limit with reserve; triggers safe-boundary checkpoint/finalization before termination |
+| `RUN_ARTIFACT_DIR` / `--artifact-dir` | `.agent-actions-console/artifacts` | `run-summary.json`/`events.jsonl`; use temp outside repo |
+| `RUN_FINAL_ACK_TIMEOUT_MS` / `--final-ack-timeout-ms` | `15000` | Wait for durable `run_finalized` ack before exit |
 | `--heartbeat-interval-ms`, `--reconnect-base-delay-ms`, `--reconnect-max-delay-ms` | `15000` / `500` / `15000` | Heartbeat/backoff with jitter |
 | `--outbox-max-events`, `--outbox-max-bytes` | `10000` / `33554432` | Bounded unacknowledged-event memory |
 | `--settle-timeout-ms` | `15000` | Wait for `agent_settled` during normal shutdown |
 
-Normal shutdown waits for `agent_settled` (aborting active work first), collects final Pi state and
-messages, checks/refreshes bounded workflow artifacts, writes bounded redacted artifacts, emits
-`run_finalized`, waits for the control plane's durability acknowledgement, then exits. Provider
-errors/unexpected Pi exits/timeouts/cancellation produce failed/cancelled outcomes with available
-redacted artifacts. An RPC `abort` command stops agent work but leaves the session ready; it is
-distinct from job cancellation via signal. Untracked files in the target repository are never deleted
-or force-cleaned. Phase 3 finish metadata (`branch`/`commit`/`pullRequest`) is attached to
-`run_finalized` only after an explicit finish decision; cancellation/unselected finish leaves them
-null. Push/branch/PR creation is never automatic; `RUN_FINISH_PUBLISH_ENABLED` is disabled in the
-trusted read-only workflow, and the companion extension blocks push/PR/merge/cleanup commands until
-an explicit approved finish choice. Phase 3 adds bounded workflow events to durable history:
-`workflow_report`, `workflow_artifact` (redacted preview content, not a full artifact store), and
-`workflow_projection` snapshots rebuildable deterministically from durable events.
+Normal completion waits for `agent_settled` (aborting active work first when shutdown requested),
+collects state/messages, refreshes bounded workflow artifacts, writes redacted summary/events
+artifacts, emits `run_finalized`, waits for durable ack, then exits. Provider errors/unexpected Pi
+exits/timeouts/cancellation produce failed/cancelled outcomes with available redacted artifacts. An
+RPC `abort` stops agent work but leaves the session usable; OS/signal job cancellation produces
+`cancelled` and is distinct. Push/branch/PR creation is never automatic; finish publishing is opt-in
+and unavailable in the trusted read-only workflow. Checkpoints are uploaded to the control plane's
+encrypted artifact store over a runner-session-authenticated HTTPS endpoint; restore downloads the
+same way.
 
 ## GitHub Actions workflow
 
-`.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only (no `pull_request_target`).
-Inputs are validated: same-repository `target_ref`, bounded non-empty `objective`, allowlisted
-`model` (`kimi-k3.1-pro`), and optional `execution_mode` (`inline` or `subagent`). Raw bridge
-commands, shell inputs, install scripts, and arbitrary workflow selection are not accepted.
+`.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only on a trusted same-repository
+ref. Inputs are validated: same-repository `target_ref` (branch/tag/commit SHA), bounded non-empty
+`objective`, allowlisted `model` (`kimi-k3.1-pro`), optional `execution_mode` (`inline` or
+`subagent`), and optional UUID-or-empty `control_plane_run_id`/`resume_from_run_id` correlation.
+Raw bridge commands, shell inputs, install scripts, arbitrary workflows, and fork refs are not
+accepted.
 
 Repository configuration:
 
-- Secret `CONTROL_PLANE_RUNNER_TOKEN`: runner registration bearer token (private test environment
-  only; never commit it).
-- Secret `PI_AUTH_JSON`: Pi provider auth JSON content, written mode `0600` into an ephemeral agent
-  directory (`PI_CODING_AGENT_DIR`) without printing values. Configure provider credentials for the
-  allowlisted model in this JSON.
+- Secret `PI_AUTH_JSON`: Pi provider auth JSON written mode `0600` into an ephemeral agent dir
+  (`PI_CODING_AGENT_DIR`) without printing values.
 - Variable `CONTROL_PLANE_URL`: private TLS control-plane base URL (`https://...`).
-- Optional variable `INACTIVITY_TIMEOUT_MS`: shorter inactivity timeout in milliseconds (default
-  `1800000`; validated as digits; runner also enforces max bounds).
-- Permissions: workflow/job grants only `contents: read`; the workflow never creates branches or
-  pull requests and never auto-merges. It passes `--extension "${SUPERPOWERS_DIR}"` plus the pinned
-  repository companion `--extension "${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"` to
-  Pi. Finish publish controls stay disabled because `RUN_FINISH_PUBLISH_ENABLED` is unset; detached CI
-  exposes only honest keep-branch behavior and disabled Push/PR unless a trusted deployment
-  explicitly opts in with least-privilege permissions (never automatic; Phase 4 owns production auth).
+- Variable `CONTROL_PLANE_OIDC_AUDIENCE`: must match control-plane `GITHUB_OIDC_AUDIENCE`; the
+  workflow requests GitHub OIDC with `id-token: write`; there is no `CONTROL_PLANE_RUNNER_TOKEN`
+  secret.
+- Optional variables `INACTIVITY_TIMEOUT_MS` (default 1800000), `RUN_AWAITING_HUMAN_TIMEOUT_MS`,
+  `RUN_DEADLINE_MS`.
+- Permissions: workflow/job grants `contents: read` and `id-token: write` only; never write
+  repository contents/PRs or auto-merge. It passes pinned Superpowers and companion extension paths
+  to Pi. Finish publish controls stay disabled (`RUN_FINISH_PUBLISH_ENABLED` unset) in the trusted
+  read-only workflow; detached CI never offers local merge.
 - Pinned actions: `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2),
   `pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda` (v4.1.0),
   `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0), and
@@ -287,12 +402,82 @@ Repository configuration:
 - `scripts/ci/install-agent-resources.sh` installs Pi `1.10.0` into a local prefix and checks out
   Superpowers `7.1.0` at commit `522986dabe61efd8bee711a6ffe30df679cf6195`, verifying both
   versions/commits and failing fast. No global install or unpinned branch is used.
-- Job timeout is 330 minutes (below GitHub's 6-hour limit). The runner starts with an inactivity
-  timeout defaulting to 30 minutes, resets on activity, and finalizes as failed when exceeded.
+- Job timeout is 330 minutes (below GitHub's 6-hour limit); runner deadline defaults to 325
+  minutes, inactivity to 30 minutes, awaiting-human to 30 minutes.
 - Artifacts: only bounded, redacted `runner-artifacts/` (`run-summary.json`, `events.jsonl`) are
-  uploaded, with `retention-days: 7`, `if-no-files-found: ignore`, and a unique run/attempt name.
-  Raw Pi session files are not uploaded. Artifacts remain private to the repository; inspect Actions
-  logs only to audit for leaked secrets/unexpected behavior.
+  uploaded with `retention-days: 7`, `if-no-files-found: ignore`, and a unique run/attempt name.
+  Raw Pi session files are not uploaded as Actions artifacts; checkpoint session JSONL goes only
+  into the control-plane encrypted private artifact store.
+
+## Safe-boundary checkpoint and resume runbook
+
+- **What is checkpointed:** only at an idle `agent_settled` boundary (Pi ready, no pending dialog,
+  no active tool/subagent, no queued work, no in-flight Pi RPC request). Capture records repository
+  identity, base/head SHA, branch, session id/leaf/file name, model/execution mode, protocol/bridge/
+  Pi/Superpowers/companion versions, source run/lineage, artifacts manifest, message count, bounded
+  last settled assistant question/message, committed bundle, tracked working patch, bounded
+  untracked archive (including binary files), and session JSONL. These private artifacts are
+  encrypted with AES-256-GCM in the control-plane local artifact store; browser history contains
+  only bounded metadata (`checkpoint_created` summary / run detail), never session content.
+- **Requesting/automatic checkpoints:** admin-only browser `Checkpoint run` sends the `checkpoint`
+  command; deadline (`RUN_DEADLINE_MS`) automatically requests a checkpoint before GitHub job
+  termination. Active agent work is aborted and given `checkpointSettleTimeoutMs` to settle; if a
+  blocking dialog persists or a tool/agent refuses to settle, checkpoint fails closed with
+  `CHECKPOINT_UNSAFE_BOUNDARY` (deadline failure finalizes `failed/checkpoint_unsafe_boundary`) and
+  never captures/restores in-flight state. A successful checkpoint emits `checkpoint_created`, ends
+  the old run `run_finalized` with status `checkpointed`/reason (not `completed`), preserves
+  untracked files in the workspace, and writes no finish/PR metadata for the checkpoint itself.
+- **Resuming:** admin-only `Resume from checkpoint` in `CheckpointCard` (or `POST /api/runs` with
+  `resumeFromRunId` and optional `pendingAnswer`) validates the source repository/allowlist/
+  checkpoint availability/active-resume guard, creates a new pending run with lineage/resume
+  reference, and dispatches the fixed workflow with `control_plane_run_id`/`resume_from_run_id`
+  and `target_ref` equal to checkpoint base SHA. The fresh runner registers the pending run,
+  downloads/verifies/decrypts artifacts with its bound runner session, then on `start`:
+  restores Git first (fails closed on base mismatch, dirty/existing workspace, branch conflict,
+  wrong remote identity, corrupt bundle/patch/untracked path), verifies versions/model/mode/session
+  JSONL; starts Pi with `--session <restored file>` and verifies session id, leaf, file path, and
+  message count via supported state/entries/messages RPC APIs; emits `checkpoint_restored`; then
+  delivers an optional settled plain-text answer once (duplicate start/reconnect does not resend).
+  The old run remains immutable/read-only and its checkpoint metadata becomes `restored`;
+  `resume_failed` finalizes a failed new run without auto-approval.
+- **Never automatic:** restore never resumes in-flight tools/subagents/commands/dialogs, never
+  auto-approves/rejects silently, never auto-merges/pushes/creates PRs, never discards uncommitted
+  files (no clean/reset/stash/delete/overwrite), and never repeats a prior push/PR side effect.
+  Operators must make fresh explicit decisions/actions after resume. A live runner process cannot
+  be resumed.
+- **Troubleshooting:** `INVALID_REGISTRATION`/`RUN_ALREADY_FINISHED` on resume registration means
+  checkpoint expired/restored/mismatch or run finalized; `CHECKPOINT_UNSAFE_BOUNDARY` means active
+  tool/dialog/unsettled work; `CHECKPOINT_CORRUPT`/`CHECKPOINT_INCOMPATIBLE`/
+  `CHECKPOINT_CONFLICT`/`CHECKPOINT_REPOSITORY_MISMATCH` indicate failed verification/workspace
+  conflict/identity mismatch; `CHECKPOINT_TOO_LARGE`/`CHECKPOINT_LIMIT` indicate capture beyond
+  bounds (the run should be resumed in smaller scoped work or from a clean commit). Check
+  `GET /api/runs/:id` (`checkpoint`/`checkpointStatus`/`resumeFromRunId`), run events, and admin
+  `GET /api/audit?runId=...`.
+
+## Limits, redaction, audit, metrics, retention
+
+- **Limits:** protocol command <= 256 KiB (`OVERSIZED_MESSAGE`), event persisted <= `MAX_EVENT_BYTES`,
+  frame/message/objective/summary/error/artifact/path/checkpoint bounds, per-connection operator/
+  runner message rate windows (`RATE_LIMITED`/`OVERLOADED`), bounded pending message/event queues,
+  operator buffer/event bounds (close 1013), runner outbox bounds, dispatch timeout/concurrency/
+  rate limits, checkpoint upload/download total/per-artifact limits (32/16 MiB defaults), and
+  `MAX_EVENTS_PER_RUN`. Flooding/oversize/rate violations return typed errors or scoped closes
+  without stalling other runs.
+- **Redaction:** configured secret values from environment/secrets plus common patterns (GitHub/
+  OpenAI-style tokens, JWTs, bearer/Authorization/cookie headers, runner/operator session tokens,
+  key=value secret fields, private-key blocks) are applied runner-side and centrally at the control
+  plane before persistence/broadcast/ack (deterministic so retry hashes match), to audit/error
+  details, and to bounded previews/artifacts. This is best-effort and **does not guarantee complete
+  secret detection**; treat run outputs/session/checkpoint data as private sensitive data. Never
+  stream environments, log credentials, or commit secrets.
+- **Metrics:** content-free admin-only metrics (`/api/metrics` JSON or `?format=prometheus`) cover
+  connection counts, reconnects, events persisted/rejected, bytes, lag/duration, rate limits, queue
+  depth, dispatch/checkpoint/retention counts, storage usage; no event content, prompts, tokens, or
+  user identity.
+- **Retention:** default 30 days for ended runs/events/commands/checkpoints/artifacts and 365 days
+  for append-only audit metadata; schedule `--retention-cleanup`. Audit rows keep actor/action/
+  target/result/correlation and redacted bounded details without secrets; updates/deletes are
+  rejected by trigger except the maintenance purge path. All times/durations are UTC.
 
 ## Protocol limits and structured errors
 
@@ -300,135 +485,117 @@ Repository configuration:
   schema failures -> `VALIDATION_ERROR`; unknown types -> `UNKNOWN_COMMAND`; version mismatch ->
   `UNSUPPORTED_PROTOCOL_VERSION`; reuse of a `commandId` for another payload ->
   `DUPLICATE_COMMAND_ID`; wrong stream mode -> `STREAMING_MODE_REQUIRED`.
+- Authorization/rate/checkpoint errors include `FORBIDDEN`, `RATE_LIMITED`,
+  `CHECKPOINT_UNSAFE_BOUNDARY`, `CHECKPOINT_FAILED`, `RESUME_FAILED`. HTTP auth errors include
+  `UNAUTHORIZED`, `ORIGIN_NOT_ALLOWED`, `TOKEN_IN_QUERY_NOT_ALLOWED`, `TOKEN_AUTH_DISABLED`,
+  `OAUTH_STATE_INVALID`, `OAUTH_DENIED`, `OAUTH_FAILED`, `NOT_AUTHORIZED`; dispatch errors include
+  `REPOSITORY_NOT_ALLOWED`, `REPOSITORY_FORK_NOT_ALLOWED`, `MODEL_NOT_ALLOWED`,
+  `IDEMPOTENCY_CONFLICT`, `DISPATCH_RATE_LIMITED`, `TOO_MANY_ACTIVE_RUNS`, `DISPATCH_FAILED`,
+  `DISPATCH_NOT_CONFIGURED`, `GITHUB_API_ERROR`, `CANCEL_FAILED`, `CHECKPOINT_UNAVAILABLE`,
+  `CHECKPOINT_ALREADY_RESUMING`.
 - Dialog errors: `DIALOG_NOT_FOUND`, `DIALOG_ALREADY_RESOLVED`, `INVALID_DIALOG_RESPONSE`.
 - Run/Pi errors: `RUN_NOT_STARTED`, `RUN_NOT_STARTABLE`, `RUN_STOPPING`, `PI_UNAVAILABLE`,
-  `PI_COMMAND_FAILED`, `PI_TIMEOUT`, `INTERNAL_ERROR`. Control-plane transient errors include
-  `RUNNER_DISCONNECTED`, `RUN_NOT_FOUND`, `RUN_ALREADY_FINISHED`; relay frames report typed
-  `runner_error` codes (`INVALID_FRAME`, `INVALID_REGISTRATION`, `RUN_ALREADY_CONNECTED`,
-  `RUN_ALREADY_FINISHED`, `SEQUENCE_CONFLICT`, `SEQUENCE_GAP`, `FRAME_TOO_LARGE`, etc.).
-- Errors are emitted as `command_error` events; the WebSocket stays open. Bad raw commands without a
-  parseable `commandId` still produce a structured error. Control-plane sequence-0 transient
-  acks/errors are never persisted.
+  `PI_COMMAND_FAILED`, `PI_TIMEOUT`, `INTERNAL_ERROR`. Relay frames report typed `runner_error`
+  codes (`INVALID_FRAME`, `INVALID_REGISTRATION`, `RUN_ALREADY_CONNECTED`,
+  `RUN_ALREADY_FINISHED`, `SEQUENCE_CONFLICT`, `SEQUENCE_GAP`, `FRAME_TOO_LARGE`, `OVERLOADED`,
+  etc.). Connection-scoped events/transient control acks/errors use `sequence: 0` and are never
+  persisted.
 - Replay: cursor before retained history emits `replay_gap` (`cursor_before_oldest`); wrong runId
-  (`run_changed`); cursor ahead (`cursor_ahead`). The client resets to the server-provided baseline.
-  Durable control-plane history is retained in PostgreSQL, so normal restarts do not truncate it.
+  (`run_changed`); cursor ahead (`cursor_ahead`). Control-plane durable history lives in PostgreSQL
+  until retention cleanup.
 
 ## Recovery and shutdown behavior
 
-- **Browser loss:** Pi keeps running and logging; reconnect/resume replays missed events. A slow
-  client is closed with WS code 1013 and can reconnect/resume. Closing an operator does not abort Pi.
-- **Runner network loss:** Pi continues; unacknowledged events queue in the bounded outbox and are
-  redelivered/resynced on reconnect. Repeated reconnect failures back off with jitter. If the runner
-  cannot report for `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane marks the run failed
-  (`runner_unreachable`) and rejects later runner connections for that finished run.
-- **Pi crash during a run:** pending Pi requests reject with `PI_UNAVAILABLE`/`PI_PROCESS_EXIT`,
-  `process_exit(expected:false)` is logged, state becomes `failed`; the remote lifecycle finalizes
-  `failed/pi_exit` with redacted artifacts and no orphan child. The Phase 1 bridge cannot restart a
-  failed run; start a new bridge process/run.
-- **Abort vs cancellation:** `abort` (optionally `clearQueue: true`) stops active Pi work without
-  killing Pi and leaves the session ready. OS/signal job cancellation (`SIGTERM`/`SIGINT`), timeout,
-  or explicit finish drives lifecycle finalization (`cancelled`/`failed`/`completed`). The workflow's
-  explicit finish path is the browser `shutdown` command; a missing browser does not prevent
-  timeout/cancellation finalization.
-- **Shutdown:** browser `shutdown`/CLI SIGINT/SIGTERM rejects new prompts, closes Pi stdin, waits the
-  grace window, escalates SIGTERM/SIGKILL only if needed, closes sockets/server, and resolves. Tests
-  verify no Pi child remains. Remote finalization waits for durable terminal-event acknowledgement
-  (bounded) before exiting; an unacknowledged final event exits nonzero and is later covered by the
-  control-plane offline timeout.
-- **Control-plane restart:** PostgreSQL retains runs/events/commands/results; operator replays and
-  run list/detail work after restart. Runner reconnects register with the same `runId` and resume
-  from the persisted high-water sequence.
+- **Browser loss:** Pi keeps running and logging; reconnect/resume replays missed durable events.
+  Access removal is denied within the permission-cache bound even on open WebSockets. Slow client
+  connects close with 1013; reconnecting resumes.
+- **Control plane/network loss:** Pi continues; bounded runner outbox retries/resyncs on reconnect
+  using session/OIDC auth. Repeated failures back off with jitter. If the runner cannot report for
+  `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane marks `failed/runner_unreachable`, revokes runner
+  sessions, and rejects late runner connections. A control-plane restart preserves PostgreSQL state,
+  encrypted artifact store, sessions (hashes), audit, and checkpoints; operator replay works.
+- **Pi crash:** pending Pi requests reject (`PI_UNAVAILABLE`/`PI_PROCESS_EXIT`),
+  `process_exit(expected:false)` is logged, state becomes `failed`, remote lifecycle finalizes
+  `failed/pi_exit` with redacted artifacts and no orphan child. A failed Phase 1 bridge cannot
+  restart; start a new bridge/run (or resume from a checkpoint if one exists).
+- **Abort vs cancellation vs checkpoint vs finish:** `abort` (optional `clearQueue`) stops active
+  Pi work and leaves the session ready; `Cancel run` (admin, GitHub API or local pending cancel) is
+  authorized/audited workflow cancellation distinct from abort; `Checkpoint run`/deadline stops new
+  work, waits for safe boundary, stores encrypted checkpoint, and marks the run `checkpointed`;
+  `Finish run` sends shutdown lifecycle completion. None auto-approves or auto-pushes/merges.
+- **Deadlines/timeouts:** deadline triggers safe-boundary checkpoint/finalization before GitHub
+  termination; inactivity timeout finalizes `failed/inactivity_timeout`; pending dialogs use
+  `failed/awaiting_human_timeout` without auto-approval; deadline with unresolved blocking dialog/
+  tool finalizes `failed/checkpoint_unsafe_boundary`. Startup failure cleans up the child.
+- **Shutdown:** browser shutdown/CLI signals reject new prompts, close Pi stdin, wait grace/escalate
+  SIGTERM/SIGKILL if needed, close sockets/server, and leave no Pi child. Remote finalization waits
+  for durable terminal-event ack (bounded) before exit; unacknowledged final event exits nonzero
+  and is covered by offline timeout. Artifact/key backups and retention maintenance require no
+  running browser.
 
-## Phase 3 dashboard, companion extension, and artifacts
+## Phase 3 dashboard, companion extension, and artifacts (preserved)
 
-- Load `packages/pi-extension/src/index.ts` via `--extension` alongside the pinned Superpowers
-  checkout for local/remote runs. Tools exposed inside Pi: `report_superpowers_phase` (ack-only),
-  `request_superpowers_approval` (structured select/confirm/input/editor dialogs; never
-  auto-approves; cancellation/timeout is non-approval), `report_verification` (agent-reported label),
-  and `/superpowers-companion-status`. Context instructions are injected through Pi's `context` hook
-  and survive compaction; no global Pi config is modified.
-- The companion `tool_call` guard blocks `git clean/reset/checkout/restore/stash/merge/rebase`,
-  destructive branch/worktree operations, `gh pr merge`, and (until an explicit approved finish
-  request) `git push`/`gh pr create`. This is pattern-based defense-in-depth, not a shell sandbox;
-  trusted workflow permissions remain the hard boundary.
-- Workflow evidence sources are always explicit: `reported` (companion tool), `observed` (Pi event/
-  command result/known write/read-only Git diff), `inferred` (artifact/checkbox/ledger parsing),
-  `unknown` (no evidence). Phases (`brainstorming`, `design_review`, `planning`, `plan_review`,
-  `execution`, `review`, `finishing`, `complete`, `blocked`, `unknown`) are never conflated with
-  run/transport states (`ready`, `streaming`, `completed`, etc.). A plan/design document existing is
-  never approval; approval requires an explicit tool/dialog outcome.
-- Artifacts are read only from known locations (`docs/superpowers/specs`, `docs/superpowers/plans`,
-  `.superpowers/sdd`) plus a synthetic in-memory Git diff view. Repo-relative paths reject `..`,
-  absolute paths, backslashes, NUL, and symlink/symlink-parent escapes. Limits: 32 artifacts, 2 MiB
-  collectible file size, 24,000 display characters per artifact, 4 MiB/24,000 chars Git diff, bounded
-  Git status/diff commands (read-only, `shell:false`, timeout, output bounds). Oversized/binary/
-  content-truncated/count-omitted states are surfaced in the API/UI. Content is best-effort redacted
-  for known env secrets/token patterns and is stored only as bounded durable preview events.
-- Diffs are derived only when the target directory itself is the Git repository root (never a parent
-  repository), using explicit read-only `git status`/`git diff --no-ext-diff --no-textconv
-  --find-renames`/`rev-parse` arguments. Never runs checkout/reset/clean/stash/restore/merge; never
-  executes artifact content.
-- Dashboard (`apps/web`) shows `RunHeader`, `PhaseStepper`, `ApprovalCard`, `FinishCard`,
-  `ExecutionModeCard`, `ArtifactPanel`/`MarkdownArtifact`, `TaskBoard`, `ReviewTimeline`,
-  `VerificationPanel`, `DiffPanel` plus preserved conversation/dialogs/composer/tool/result. All
-  markdown/HTML artifacts render as text nodes only (no raw HTML, remote images disabled, links only
-  for explicit `https://` URLs with `noopener noreferrer`), with truncation notices and narrow-screen
-  stacking/keyboard-operable controls.
-- Execution/finish decisions: inline `executing-plans` is baseline; subagent/task capability
-  availability is observed only when such tools appear, otherwise reported honestly as unavailable.
-  Finish options match the environment: detached CI never offers local merge; Push/PR is disabled
-  unless explicitly enabled (`--allow-finish-publish` / `RUN_FINISH_PUBLISH_ENABLED=1` with
-  least-privilege permissions). Explicit operator selection sends exactly one dialog response/prompt;
-  cancel/timeout/disconnect sends nothing and never pushes/creates a PR/merge. Branch/commit/PR are
-  shown only after explicit finish selection; parked/deferred findings remain visible.
-- Projections and artifacts are persisted as normal durable `run_events` (validated by Relay limits);
-  no control-plane schema migration is required. Projections can be rebuilt deterministically from
-  durable events; conflicting reports retain conflicts and latest-wins status without rewriting
-  history.
+- Companion extension (`packages/pi-extension/src/index.ts`) loaded with pinned Superpowers:
+  `report_superpowers_phase` (ack-only), `request_superpowers_approval` (structured dialog choices,
+  never auto-approve; cancellation/timeout is non-approval), `report_verification` (agent-reported
+  label), `/superpowers-companion-status`; context injection survives compaction; command guard
+  blocks destructive Git/`gh pr merge` and push/PR until explicit approved finish choice
+  (defense-in-depth pattern guard, not a sandbox).
+- Evidence sources `reported`/`observed`/`inferred`/`unknown`, workflow phases distinct from
+  run/transport states, deterministic projection from durable events, conflicts retained,
+  approvals require explicit choice backed by answered dialog, finish options match environment
+  (detached CI disables local merge/publish), artifacts read only from known Superpowers locations
+  plus bounded read-only Git views, traversal/symlink escapes rejected, caps/truncation/binary/
+  oversized notices surfaced, text-only rendering (no raw HTML, no remote images, HTTPS-only links).
+- Dashboard components preserved: `RunHeader`, `PhaseStepper`, `ApprovalCard`, `FinishCard`,
+  `ExecutionModeCard`, `ArtifactPanel`, `MarkdownArtifact`, `TaskBoard`, `ReviewTimeline`,
+  `VerificationPanel`, `DiffPanel`, conversation/dialogs/composer/tool console; Phase 4 adds
+  `NewRun`, `CheckpointCard`, GitHub OAuth login option, admin cancel/checkpoint controls.
 
-## Known limitations (Phase 2 and Phase 3)
+## Known limitations and residual risks
 
-- Temporary static shared operator/runner tokens are proof-of-concept only; no GitHub OAuth/OIDC,
-  team authz, or per-run token issuance yet (Phase 4). Never expose publicly.
-- Browser workflow dispatch through a GitHub App is out of scope (Phase 4); dispatch via GitHub UI/CLI
-  `workflow_dispatch`.
-- No automatic branch push/PR creation or auto-merge. Phase 3 provides explicit finish selection and
-  a least-privilege opt-in publish switch; the trusted workflow remains `contents: read` and cannot
-  itself publish. Full production OIDC/App permissions are Phase 4.
-- Phase/status projections are model/event driven and best-effort: explicit reports can be absent or
-  conflicting (shown as `unknown`/conflicts); checkboxes and SDD ledger lines are evidence, not proof;
-  an unrelated successful command or existing plan document never proves approval or green tests.
-- The companion extension relies on Pi's extension UI protocol and heuristic shell-command guards;
-  it is not a shell sandbox or authorization boundary by itself. Trusted workflow permissions and
-  control-plane auth remain the hard security boundaries.
-- Baseline execution is inline `executing-plans`; no subagent or task-list companion is installed or
-  pinned, and nested subagent transcripts are not surfaced (only aggregate observed capability).
-- Artifact previews are bounded and redacted best-effort, stored inline as durable preview events
-  (not a complete artifact/archive store). Files are discovered only in known Superpowers locations;
-  arbitrary repository browsing is intentionally unavailable. Oversized/binary files are omitted
-  from display with notices. Remote Markdown images are never loaded; artifact links are limited to
-  explicit `https://` URLs.
-- Projections/artifacts increase durable event volume; event size/page limits still apply. Very large
-  runs remain bounded by RELAY/event limits and Phase 4 retention/archival work.
-- Single control-plane instance and in-memory connection registry; no multi-region/HA deployment.
-- Control plane stores bounded event payloads and artifact manifests; it does not store or serve
-  artifact file contents (download from private Actions artifacts).
-- No cross-run Pi session resume after the runner exits; the runner job/session is ephemeral.
-- Redaction covers known env secret values and common token patterns only (best-effort, not a
-  security boundary).
-- macOS arm64 with local PostgreSQL was used for automated/local acceptance; Linux was not executed
-  locally, and the private live GitHub Actions acceptance still requires a private TLS deployment and
-  secrets. Other OSes are unverified.
+- Redaction is deterministic best-effort for configured secret values/common patterns, not
+  complete secret detection; a malicious model/repository can encode or invent unknown secret
+  formats. Treat outputs/artifacts/session data as sensitive private data protected by access
+  control/encryption.
+- The system does not make arbitrary untrusted repository/PR code safe to run with model
+  credentials; trust the allowlisted repositories/refs. Checkpoint/restore does not execute
+  artifact content and fails closed on conflicts/corruption/version/repository mismatch, but Pi/
+  extensions run with the job's OS permissions inside the trusted repo.
+- Single control-plane instance/PostgreSQL/artifact volume, reference Compose deployment behind
+  Caddy TLS; no multi-instance HA or multi-region failover. Backups/restore and key rotation are
+  documented/drilled; operators must schedule backups + retention cleanup and protect secrets/
+  backup/artifact volumes.
+- Cross-run resume is implemented only at safe `agent_settled` boundaries; live processes/in-flight
+  tools/subagents/commands/blocking dialogs are never suspended/restored. Deadline/awaiting-human
+  timeouts may end a long wait at the configured deadline/checkpoint boundary. Prior push/PR side
+  effects are never replayed automatically.
+- Production GitHub OAuth/OIDC/App flows were verified with generated keys/local GitHub API fixtures
+  plus real-pinned-Pi live smoke/Phase 3 local loopback checks; a live production deployment with
+  real GitHub App/OAuth credentials was not executed in this environment (no Docker daemon; no
+  configured production App/OAuth repo). Follow `deploy/env.production.example` and the drills in
+  [verification/phase-4.md](verification/phase-4.md) for deployment acceptance.
+- Phases/tasks/verification remain best-effort model/event driven; evidence sources never imply
+  authority, and unrelated successful commands/documents never prove approval or green tests.
+  Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
+- Artifact previews are bounded and stored as durable preview events; the Phase 4 encrypted artifact
+  store holds private checkpoint/session artifacts (not arbitrary repository browsing/downloads).
+  GitHub Actions artifact upload remains bounded/redacted with 7-day retention.
+- macOS arm64/Node 22.23.1/PostgreSQL 18.7 was used for local automated/drill/live smoke acceptance;
+  Linux container image/Compose runtime was not built here because Docker was unavailable; other
+  OSes are unverified.
 
-## Live smoke (Phase 1, opt-in, paid model calls)
+## Opt-in live checks
 
 ```bash
 ./scripts/prepare-superpowers.sh
+LIVE_EVIDENCE_PATH=.local/phase4-live-smoke-evidence.json \
+LIVE_SCREENSHOT_PATH=.local/phase4-live-smoke-evidence.png \
 pnpm live:smoke
 ```
 
-This runs the real browser UI against real Pi + pinned Superpowers in a temporary copy of
-`tests/fixtures/target-repo/` using the local Phase 1 bridge and writes evidence to
-`.local/live-evidence.json` (+ screenshot `.local/live-evidence.png`). Override paths with
-`LIVE_EVIDENCE_PATH`, `LIVE_SCREENSHOT_PATH`, or Pi executable with `PI_BIN`. Phase 2 live Actions
-acceptance is documented in [verification/phase-2.md](verification/phase-2.md).
+The live smoke uses real Pi + pinned Superpowers through the browser UI against a temporary copy of
+`tests/fixtures/target-repo`, makes paid model calls, and writes git-ignored evidence. It is not
+part of the automated gate. Phase 3 live acceptance procedure/status is in
+[verification/phase-3.md](verification/phase-3.md); Phase 4 evidence/drills are in
+[verification/phase-4.md](verification/phase-4.md).

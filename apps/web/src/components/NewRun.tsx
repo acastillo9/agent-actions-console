@@ -1,0 +1,164 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  dispatchRun,
+  type SessionRepositoryRole,
+} from "../api/runs";
+
+export interface NewRunProps {
+  repositories: SessionRepositoryRole[];
+  onCreated?: (runId: string) => void;
+}
+
+function newIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `ui-${crypto.randomUUID()}`;
+  }
+  return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function NewRun({ repositories, onCreated }: NewRunProps) {
+  const adminRepos = repositories.filter((repo) => repo.role === "admin");
+  const [repository, setRepository] = useState(() => {
+    const first = adminRepos[0];
+    return first ? `${first.owner}/${first.name}` : "";
+  });
+  const [targetRef, setTargetRef] = useState("main");
+  const [objective, setObjective] = useState("");
+  const [model, setModel] = useState("kimi-k3.1-pro");
+  const [executionMode, setExecutionMode] = useState<"inline" | "subagent">("inline");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (adminRepos.length === 0) return;
+    const available = adminRepos.map((repo) => `${repo.owner}/${repo.name}`);
+    if (repository.length === 0 || !available.includes(repository)) {
+      setRepository(available[0] ?? "");
+    }
+  }, [adminRepos, repository]);
+
+  if (adminRepos.length === 0) return null;
+
+  const submit = async (event: FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (busy || repository.length === 0 || objective.trim().length === 0) return;
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const response = await dispatchRun(
+        {
+          repository,
+          targetRef: targetRef.trim(),
+          objective,
+          model,
+          executionMode,
+        },
+        newIdempotencyKey(),
+      );
+      setStatus(
+        `Dispatched run ${response.run.id} (${response.dispatch.state}${
+          response.dispatch.idempotentReplay ? ", idempotent replay" : ""
+        }). It is queued until the runner connects.`,
+      );
+      setObjective("");
+      onCreated?.(response.run.id);
+    } catch (caught) {
+      if (caught instanceof ApiError) {
+        setError(`${caught.code ?? "DISPATCH_FAILED"}: ${caught.message}`);
+      } else {
+        setError(caught instanceof Error ? caught.message : "Unable to dispatch run");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="panel new-run-panel" aria-label="Dispatch run" data-testid="new-run-panel">
+      <h2>Dispatch trusted workflow</h2>
+      <p className="muted">
+        Browser dispatch uses a least-privilege GitHub App to start the one reviewed workflow on an
+        allowlisted repository/ref. Inputs are validated; no shell, arbitrary workflow, or YAML is
+        accepted.
+      </p>
+      <form className="new-run-form" onSubmit={(event) => void submit(event)}>
+        <label htmlFor="new-run-repository">Repository</label>
+        <select
+          id="new-run-repository"
+          data-testid="new-run-repository"
+          value={repository}
+          onChange={(event) => setRepository(event.target.value)}
+          disabled={busy}
+        >
+          {adminRepos.map((repo) => {
+            const value = `${repo.owner}/${repo.name}`;
+            return (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            );
+          })}
+        </select>
+        <label htmlFor="new-run-ref">Target ref</label>
+        <input
+          id="new-run-ref"
+          data-testid="new-run-ref"
+          value={targetRef}
+          onChange={(event) => setTargetRef(event.target.value)}
+          disabled={busy}
+          maxLength={200}
+        />
+        <label htmlFor="new-run-objective">Objective</label>
+        <textarea
+          id="new-run-objective"
+          data-testid="new-run-objective"
+          value={objective}
+          onChange={(event) => setObjective(event.target.value)}
+          disabled={busy}
+          rows={3}
+          maxLength={16000}
+        />
+        <label htmlFor="new-run-model">Model</label>
+        <input
+          id="new-run-model"
+          data-testid="new-run-model"
+          value={model}
+          onChange={(event) => setModel(event.target.value)}
+          disabled={busy}
+          maxLength={128}
+        />
+        <label htmlFor="new-run-mode">Execution mode</label>
+        <select
+          id="new-run-mode"
+          data-testid="new-run-mode"
+          value={executionMode}
+          onChange={(event) => setExecutionMode(event.target.value === "subagent" ? "subagent" : "inline")}
+          disabled={busy}
+        >
+          <option value="inline">inline</option>
+          <option value="subagent">subagent</option>
+        </select>
+        {error ? (
+          <p className="error" role="alert" data-testid="new-run-error">
+            {error}
+          </p>
+        ) : null}
+        {status ? (
+          <p className="muted" data-testid="new-run-status">
+            {status}
+          </p>
+        ) : null}
+        <button
+          type="submit"
+          data-testid="new-run-submit"
+          disabled={busy || repository.length === 0 || objective.trim().length === 0}
+        >
+          {busy ? "Dispatching…" : "Dispatch run"}
+        </button>
+      </form>
+    </section>
+  );
+}

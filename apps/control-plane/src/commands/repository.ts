@@ -76,13 +76,21 @@ export class CommandsRepository {
     command: BrowserCommand,
     requestHash: string,
     queryable: Queryable = this.pool,
+    sender: string = "operator",
   ): Promise<{ inserted: boolean; record: CommandRecord }> {
     const inserted = await queryable.query<CommandRow>(
       `INSERT INTO commands (run_id, command_id, command_type, sender, request_hash, request, state)
-       VALUES ($1, $2, $3, 'operator', $4, $5, 'pending')
+       VALUES ($1, $2, $3, $4, $5, $6, 'pending')
        ON CONFLICT (run_id, command_id) DO NOTHING
        RETURNING *`,
-      [runId, command.commandId, command.type, requestHash, JSON.stringify(command)],
+      [
+        runId,
+        command.commandId,
+        command.type,
+        sender.slice(0, 128),
+        requestHash,
+        JSON.stringify(command),
+      ],
     );
     if (inserted.rows[0]) return { inserted: true, record: mapRow(inserted.rows[0]) };
     const existing = await this.find(runId, command.commandId, queryable);

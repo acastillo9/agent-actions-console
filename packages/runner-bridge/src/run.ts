@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import {
   COMMAND_TYPES,
   CONNECTION_SCOPED_EVENTS,
@@ -9,6 +10,9 @@ import {
   type BridgeEvent,
   type BridgeEventFor,
   type BrowserCommand,
+  type CheckpointResumeDescriptor,
+  type CheckpointSummary,
+  type CheckpointVersions,
   type CommandType,
   type DialogMethod,
   type DialogResponse,
@@ -26,6 +30,13 @@ import {
   type WorkflowProjectionSnapshot,
   type WorkflowReportPayload,
 } from "@agent-actions-console/protocol";
+import {
+  BRIDGE_VERSION,
+  CheckpointError,
+  captureCheckpoint,
+  restoreCheckpoint,
+  type CheckpointRepositoryIdentity,
+} from "./checkpoint.js";
 import {
   PiCommandError,
   PiClientUnavailableError,
@@ -79,6 +90,15 @@ const ARTIFACT_REFRESH_TOOLS = new Set([
   "create_file",
 ]);
 
+export interface CheckpointContext {
+  repository: CheckpointRepositoryIdentity | null;
+  baseSha: string;
+  lineage: string[];
+  versions: Partial<CheckpointVersions>;
+  model?: string | null;
+  now?: () => number;
+}
+
 export interface RunOptions {
   config: BridgeConfig;
   runId?: string;
@@ -90,6 +110,11 @@ export interface RunOptions {
    * wait for agent_settled and collect final state/messages.
    */
   beforeShutdown?: (run: LocalRun) => Promise<void>;
+  checkpointContext?: CheckpointContext;
+  checkpointUploader?: (summary: CheckpointSummary, artifacts: Array<{ name: string; data: Buffer }>) => Promise<void>;
+  checkpointDownloader?: (checkpoint: CheckpointSummary) => Promise<Record<string, Buffer>>;
+  resume?: CheckpointResumeDescriptor;
+  onCheckpointRequested?: (summary: CheckpointSummary) => void;
 }
 
 export interface FinalSnapshot {
@@ -152,6 +177,25 @@ export class LocalRun implements CommandHost {
   private readonly session: PiSession;
   private readonly onShutdownRequested?: () => void;
   private readonly beforeShutdown?: (run: LocalRun) => Promise<void>;
+  private readonly checkpointContext?: CheckpointContext;
+  private readonly checkpointUploader?: (
+    summary: CheckpointSummary,
+    artifacts: Array<{ name: string; data: Buffer }>,
+  ) => Promise<void>;
+  private readonly checkpointDownloader?: (
+    checkpoint: CheckpointSummary,
+  ) => Promise<Record<string, Buffer>>;
+  private readonly onCheckpointRequested?: (summary: CheckpointSummary) => void;
+  private readonly activeToolCalls = new Set<string>();
+  private readonly activeCommands = new Map<string, CommandType>();
+  private pendingResume: CheckpointResumeDescriptor | null;
+  private resumeCompleted = false;
+  private pendingAnswerDelivered = false;
+  private checkpointRequested = false;
+  private checkpointCreated = false;
+  private lastCheckpointSummary: CheckpointSummary | null = null;
+  private currentCommandId: string | null = null;
+  private failureReason: string | null = null;
 
   private state: RunStatePayload;
   private readonly subscribers = new Set<(event: BridgeEvent) => void>();
@@ -187,6 +231,19 @@ export class LocalRun implements CommandHost {
     if (options.beforeShutdown !== undefined) {
       this.beforeShutdown = options.beforeShutdown;
     }
+    if (options.checkpointContext !== undefined) {
+      this.checkpointContext = options.checkpointContext;
+    }
+    if (options.checkpointUploader !== undefined) {
+      this.checkpointUploader = options.checkpointUploader;
+    }
+    if (options.checkpointDownloader !== undefined) {
+      this.checkpointDownloader = options.checkpointDownloader;
+    }
+    if (options.onCheckpointRequested !== undefined) {
+      this.onCheckpointRequested = options.onCheckpointRequested;
+    }
+    this.pendingResume = options.resume ?? null;
     this.workflowCapabilities = defaultWorkflowCapabilities({
       detachedCi: options.workflow?.detachedCi ?? false,
       finishPublishEnabled:
@@ -427,6 +484,10 @@ export class LocalRun implements CommandHost {
   // CommandHost implementation
   // -------------------------------------------------------------------------
 
+  getFailureReason(): string | null {
+    return this.failureReason;
+  }
+
   async start(): Promise<unknown> {
     const status = this.state.status;
     if (status === "starting" || status === "ready" || status === "streaming") {
@@ -441,19 +502,133 @@ export class LocalRun implements CommandHost {
       throw new RunCommandError("RUN_NOT_STARTABLE", `Cannot start run in status ${status}`);
     }
 
+    const resume = this.pendingResume !== null && !this.resumeCompleted ? this.pendingResume : null;
     this.updateState({ status: "starting", lastError: null });
+    let restoreResult: Awaited<ReturnType<typeof restoreCheckpoint>> | null = null;
     try {
+      if (resume !== null) {
+        const context = this.checkpointContext;
+        if (
+          context === undefined ||
+          context.repository === null ||
+          this.checkpointDownloader === undefined
+        ) {
+          throw new CheckpointError(
+            "Checkpoint restore requires repository identity and encrypted storage access",
+            "CHECKPOINT_FAILED",
+          );
+        }
+        const artifacts = await this.checkpointDownloader(resume.checkpoint);
+        restoreResult = await restoreCheckpoint({
+          cwd: this.config.cwd,
+          sessionDir: this.config.sessionDir,
+          repository: context.repository,
+          baseSha: context.baseSha,
+          model: context.model ?? this.state.model ?? this.config.model ?? null,
+          executionMode: this.workflowCapabilities.executionMode,
+          versions: {
+            bridge: context.versions.bridge ?? BRIDGE_VERSION,
+            pi: context.versions.pi ?? null,
+            superpowers: context.versions.superpowers ?? null,
+            companion: context.versions.companion ?? null,
+          },
+          expected: resume.checkpoint,
+          artifacts,
+        });
+        this.session.setResumeSessionFile(restoreResult.sessionFile);
+      }
       const piState = await this.session.start();
       const model = extractModel(piState.model);
+      const sessionId = typeof piState.sessionId === "string" ? piState.sessionId : null;
+      const sessionFile = typeof piState.sessionFile === "string" ? piState.sessionFile : null;
       this.updateState({
         status: "ready",
         agentActive: false,
-        sessionId: typeof piState.sessionId === "string" ? piState.sessionId : null,
-        sessionFile: typeof piState.sessionFile === "string" ? piState.sessionFile : null,
+        sessionId,
+        sessionFile,
         model,
         queue: this.session.getQueue(),
         lastError: null,
       });
+      if (resume !== null && restoreResult !== null) {
+        const expected = resume.checkpoint;
+        if (expected.sessionId === null || sessionId !== expected.sessionId) {
+          throw new CheckpointError(
+            "Restored Pi session id does not match the checkpoint",
+            "CHECKPOINT_CORRUPT",
+          );
+        }
+        if (sessionFile === null) {
+          throw new CheckpointError(
+            "Restored Pi did not report a session file",
+            "CHECKPOINT_CORRUPT",
+          );
+        }
+        try {
+          const actualFile = resolve(sessionFile);
+          const expectedFile = resolve(restoreResult.sessionFile);
+          if (actualFile !== expectedFile) {
+            throw new CheckpointError(
+              "Restored Pi session file does not match the checkpoint session",
+              "CHECKPOINT_CORRUPT",
+            );
+          }
+        } catch (error) {
+          if (error instanceof CheckpointError) throw error;
+          throw new CheckpointError("Restored Pi session file verification failed", "CHECKPOINT_CORRUPT");
+        }
+        const entries = await this.session.getEntries();
+        const leafId = typeof entries.leafId === "string" ? entries.leafId : null;
+        if (expected.sessionLeafId !== null && leafId !== expected.sessionLeafId) {
+          throw new CheckpointError(
+            "Restored Pi session leaf does not match the checkpoint",
+            "CHECKPOINT_CORRUPT",
+          );
+        }
+        const restoredMessages = await this.session.getMessages();
+        const restoredCount = Array.isArray(restoredMessages.messages)
+          ? restoredMessages.messages.length
+          : 0;
+        if (restoredCount < expected.messageCount) {
+          throw new CheckpointError(
+            "Restored Pi session messages do not match the checkpoint",
+            "CHECKPOINT_CORRUPT",
+          );
+        }
+        let pendingAnswerDelivered = false;
+        if (
+          resume.pendingAnswer !== null &&
+          resume.pendingAnswer.trim().length > 0 &&
+          !this.pendingAnswerDelivered
+        ) {
+          // Mark before sending so a retry/duplicate registration can never send
+          // the pending answer twice; at-most-once delivery.
+          this.pendingAnswerDelivered = true;
+          pendingAnswerDelivered = true;
+          await this.prompt(resume.pendingAnswer);
+        }
+        this.appendEvent("checkpoint_restored", {
+          checkpointId: expected.checkpointId,
+          sourceRunId: expected.sourceRunId,
+          restoredSessionId: sessionId,
+          sessionLeafId: leafId,
+          messageCount: restoredCount,
+          artifactCount: expected.artifacts.length,
+          pendingAnswerDelivered,
+        });
+        this.resumeCompleted = true;
+        this.refreshWorkflowArtifacts();
+        return {
+          alreadyStarted: false,
+          status: "ready",
+          sessionId: this.state.sessionId,
+          sessionFile: this.state.sessionFile,
+          model,
+          restored: true,
+          checkpointId: expected.checkpointId,
+          pendingAnswerDelivered,
+        };
+      }
       this.refreshWorkflowArtifacts();
       return {
         alreadyStarted: false,
@@ -463,11 +638,34 @@ export class LocalRun implements CommandHost {
         model,
       };
     } catch (error) {
+      const resumePhase = resume !== null && !this.resumeCompleted;
+      if (resumePhase) {
+        this.failureReason = "resume_failed";
+        try {
+          if (this.session.getLifecycle() === "ready" || this.session.getLifecycle() === "starting") {
+            await this.session.shutdown().catch(() => undefined);
+          }
+        } catch {
+          // Best effort cleanup; run is marked failed below.
+        }
+      }
       this.updateState({
         status: "failed",
         agentActive: false,
         lastError: redactError(error, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
       });
+      if (resumePhase) {
+        const message =
+          error instanceof CheckpointError || error instanceof RunCommandError
+            ? error.message
+            : error instanceof Error
+              ? error.message
+              : String(error);
+        throw new RunCommandError(
+          "RESUME_FAILED",
+          redactError(message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+        );
+      }
       throw error;
     }
   }
@@ -682,6 +880,208 @@ export class LocalRun implements CommandHost {
     return { alreadyStopped: false, status: "stopped", exit };
   }
 
+  /**
+   * Stops active agent work during checkpoint/deadline handling without going
+   * through the public command guard (which intentionally rejects new work
+   * once a checkpoint is requested).
+   */
+  private async abortForCheckpoint(): Promise<void> {
+    if (this.session.getLifecycle() !== "ready") return;
+    try {
+      await this.session.clearQueue();
+      this.applyQueue({ steering: [], followUp: [] });
+    } catch {
+      // Best effort; abort still follows.
+    }
+    await this.session.abort();
+  }
+
+  async checkpoint(reason?: string): Promise<unknown> {
+    const summary = await this.performCheckpoint(
+      reason ?? "checkpoint_requested",
+      this.currentCommandId ?? undefined,
+    );
+    return {
+      checkpointId: summary.checkpointId,
+      sourceRunId: summary.sourceRunId,
+      artifactCount: summary.artifacts.length,
+    };
+  }
+
+  private getCheckpointUnsafeReasons(excludeCommandId?: string): string[] {
+    const reasons: string[] = [];
+    if (this.state.status !== "ready") reasons.push(`status_${this.state.status}`);
+    if (this.state.agentActive) reasons.push("agent_active");
+    if (this.session.isStreaming()) reasons.push("agent_streaming");
+    if (this.session.getLifecycle() !== "ready") reasons.push("session_not_ready");
+    if (this.pendingDialogIds().length > 0) reasons.push("pending_dialogs");
+    if (this.activeToolCalls.size > 0) reasons.push("active_tools");
+    if (this.state.queue.steering.length > 0 || this.state.queue.followUp.length > 0) {
+      reasons.push("queued_messages");
+    }
+    if (this.session.getPendingRequestCount() > 0) reasons.push("pending_rpc_requests");
+    const otherCommands = [...this.activeCommands.keys()].filter(
+      (commandId) => commandId !== excludeCommandId,
+    );
+    if (otherCommands.length > 0) reasons.push("in_flight_commands");
+    return reasons;
+  }
+
+  /**
+   * Captures a checkpoint only at an idle agent_settled safe boundary. On
+   * request/deadline an active agent is stopped and given the configured settle
+   * timeout; blocking dialogs or unsettled work fail closed and are never
+   * captured or restored.
+   */
+  async performCheckpoint(
+    reason: string,
+    currentCommandId?: string,
+  ): Promise<CheckpointSummary> {
+    if (
+      this.checkpointRequested ||
+      this.checkpointCreated ||
+      this.state.status === "stopping" ||
+      this.state.status === "stopped"
+    ) {
+      throw new RunCommandError(
+        "CHECKPOINT_FAILED",
+        "Checkpoint is already in progress or the run is stopping",
+      );
+    }
+    if (this.state.status === "not_started") {
+      throw new RunCommandError("CHECKPOINT_FAILED", "Run has not been started");
+    }
+    if (this.state.status === "failed") {
+      throw new RunCommandError("CHECKPOINT_FAILED", "Run is failed and cannot be checkpointed");
+    }
+    if (this.checkpointContext === undefined || this.checkpointUploader === undefined) {
+      throw new RunCommandError(
+        "CHECKPOINT_FAILED",
+        "Checkpoint storage is not configured for this run",
+      );
+    }
+    this.checkpointRequested = true;
+    try {
+      if (
+        this.state.agentActive ||
+        this.state.status === "streaming" ||
+        this.session.isStreaming()
+      ) {
+        try {
+          await this.abortForCheckpoint();
+        } catch {
+          // The safe-boundary wait below classifies an unresponsive agent.
+        }
+        const settled = await this.waitForSettled(this.config.checkpointSettleTimeoutMs);
+        if (!settled) {
+          throw new RunCommandError(
+            "CHECKPOINT_UNSAFE_BOUNDARY",
+            "Agent did not reach agent_settled before the checkpoint timeout",
+            { reasons: ["settle_timeout"] },
+          );
+        }
+      }
+      const unsafe = this.getCheckpointUnsafeReasons(currentCommandId);
+      if (unsafe.length > 0) {
+        throw new RunCommandError(
+          "CHECKPOINT_UNSAFE_BOUNDARY",
+          "Checkpoint requires an idle agent_settled boundary with no pending dialogs, tools, or RPC commands",
+          { reasons: unsafe },
+        );
+      }
+      const snapshot = await this.collectFinalSnapshot().catch(() => null);
+      if (snapshot === null) {
+        throw new RunCommandError("CHECKPOINT_FAILED", "Failed to collect Pi session snapshot");
+      }
+      let leafId: string | null = null;
+      try {
+        const entries = await this.session.getEntries();
+        leafId = typeof entries.leafId === "string" ? entries.leafId : null;
+      } catch {
+        leafId = null;
+      }
+      if (this.session.getPendingRequestCount() > 0) {
+        throw new RunCommandError(
+          "CHECKPOINT_UNSAFE_BOUNDARY",
+          "Pi RPC request is still in flight during checkpoint",
+          { reasons: ["pending_rpc_requests"] },
+        );
+      }
+      let pendingQuestion: string | null = null;
+      for (const event of [...this.eventsSnapshot()].reverse()) {
+        if (
+          event.type === "message_completed" &&
+          event.payload.role === "assistant" &&
+          event.payload.text.trim().length > 0
+        ) {
+          pendingQuestion = event.payload.text;
+          break;
+        }
+      }
+      const context = this.checkpointContext;
+      let captured: Awaited<ReturnType<typeof captureCheckpoint>>;
+      try {
+        captured = await captureCheckpoint({
+          cwd: this.config.cwd,
+          sourceRunId: this.runId,
+          repository: context.repository,
+          baseSha: context.baseSha,
+          model:
+            context.model ??
+            snapshot.state.model ??
+            this.state.model ??
+            this.config.model ??
+            null,
+          executionMode: this.workflowCapabilities.executionMode,
+          sessionId: snapshot.state.sessionId ?? this.state.sessionId,
+          sessionFile: snapshot.state.sessionFile ?? this.state.sessionFile,
+          sessionDir: this.config.sessionDir,
+          messageCount: snapshot.messageCount,
+          sessionLeafId: leafId,
+          pendingQuestion,
+          reason: reason.slice(0, 128),
+          lineage: context.lineage,
+          versions: context.versions,
+          ...(context.now !== undefined ? { now: context.now } : {}),
+        });
+      } catch (error) {
+        if (error instanceof CheckpointError) {
+          throw new RunCommandError(
+            error.code === "CHECKPOINT_UNSAFE_BOUNDARY"
+              ? "CHECKPOINT_UNSAFE_BOUNDARY"
+              : "CHECKPOINT_FAILED",
+            redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+            { reason: error.code },
+          );
+        }
+        throw error;
+      }
+      try {
+        await this.checkpointUploader(
+          captured.summary,
+          captured.artifacts.map((artifact) => ({ name: artifact.name, data: artifact.data })),
+        );
+      } catch (error) {
+        throw new RunCommandError(
+          "CHECKPOINT_FAILED",
+          redactError(
+            error instanceof Error ? error.message : String(error),
+            EVENT_LIMITS.maxDiagnosticChars,
+            this.redactEnv,
+          ),
+        );
+      }
+      this.lastCheckpointSummary = captured.summary;
+      this.checkpointCreated = true;
+      this.appendEvent("checkpoint_created", captured.summary);
+      this.updateState({ status: "stopping", agentActive: false, pendingDialogIds: [] });
+      return captured.summary;
+    } catch (error) {
+      if (!this.checkpointCreated) this.checkpointRequested = false;
+      throw error;
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Command queue, validation errors and acknowledgements
   // -------------------------------------------------------------------------
@@ -759,6 +1159,11 @@ export class LocalRun implements CommandHost {
       return;
     }
 
+    const mutatingLane =
+      command.type !== "resume" &&
+      command.type !== "ping";
+    this.currentCommandId = command.commandId;
+    if (mutatingLane) this.activeCommands.set(command.commandId, command.type);
     try {
       const data = await executeCommand(this, command, client);
       this.rememberOutcome(command.commandId, {
@@ -775,6 +1180,9 @@ export class LocalRun implements CommandHost {
       if (command.type === "shutdown") {
         this.onShutdownRequested?.();
       }
+      if (command.type === "checkpoint" && this.lastCheckpointSummary !== null) {
+        this.onCheckpointRequested?.(this.lastCheckpointSummary);
+      }
     } catch (error) {
       const mapped = this.mapCommandError(error);
       this.rememberOutcome(command.commandId, {
@@ -790,6 +1198,9 @@ export class LocalRun implements CommandHost {
         ...(mapped.details !== undefined ? { details: mapped.details } : {}),
       });
       if (command.type === "resume") client?.completeResume?.();
+    } finally {
+      if (mutatingLane) this.activeCommands.delete(command.commandId);
+      if (this.currentCommandId === command.commandId) this.currentCommandId = null;
     }
   }
 
@@ -813,6 +1224,16 @@ export class LocalRun implements CommandHost {
         code: error.code,
         message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
         ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    if (error instanceof CheckpointError) {
+      return {
+        code:
+          error.code === "CHECKPOINT_UNSAFE_BOUNDARY"
+            ? "CHECKPOINT_UNSAFE_BOUNDARY"
+            : "CHECKPOINT_FAILED",
+        message: redactError(error.message, EVENT_LIMITS.maxDiagnosticChars, this.redactEnv),
+        details: { reason: error.code },
       };
     }
     if (error instanceof PiCommandError) {
@@ -862,6 +1283,9 @@ export class LocalRun implements CommandHost {
   }
 
   private requireReadyOrStreaming(): void {
+    if (this.checkpointRequested) {
+      throw new RunCommandError("RUN_STOPPING", "Checkpoint is in progress");
+    }
     const status = this.state.status;
     if (status === "not_started") {
       throw new RunCommandError("RUN_NOT_STARTED", "Run has not been started");
@@ -1439,6 +1863,7 @@ export class LocalRun implements CommandHost {
     const toolCallId = this.toolCallId(event.toolCallId);
     const toolName = this.toolName(event.toolName);
     const args = redactValue(event.args ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
+    this.activeToolCalls.add(toolCallId);
     this.appendEvent("tool_start", { toolCallId, toolName, args });
     this.handleWorkflowToolStart(toolCallId, toolName, event.args ?? null);
   }
@@ -1457,6 +1882,7 @@ export class LocalRun implements CommandHost {
   private handleToolEnd(event: PiSessionEvent): void {
     const toolCallId = this.toolCallId(event.toolCallId);
     const toolName = this.toolName(event.toolName);
+    this.activeToolCalls.delete(toolCallId);
     const result = redactValue(event.result ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
     const durationMs = numberOrUndefined(event.durationMs);
     this.appendEvent("tool_end", {

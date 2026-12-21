@@ -6,12 +6,15 @@ import {
   RELAY_LIMITS,
   parseRunnerToControlFrame,
   type BridgeEvent,
+  type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
   type RelayErrorCode,
   type RunnerRegistration,
   type RunnerToControlFrame,
 } from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
+import type { AuditRepository } from "../audit.js";
+import type { CheckpointsRepository } from "../checkpoints/repository.js";
 import type { CommandsRepository } from "../commands/repository.js";
 import { withTransaction } from "../db/migrations.js";
 import {
@@ -21,11 +24,22 @@ import {
   SequenceGapError,
   type EventsRepository,
 } from "../events/repository.js";
+import type { MetricsRegistry } from "../metrics.js";
+import type { Redactor } from "../redaction.js";
 import {
   applyRunEventInTransaction,
   finalizeOfflineRun,
 } from "../runs/finalize.js";
 import type { RunRecord, RunsRepository } from "../runs/repository.js";
+import {
+  GitHubOidcError,
+  validateOidcRegistration,
+  type GitHubOidcVerifier,
+  type OidcReplayRepository,
+} from "../auth/github-oidc.js";
+import type { RunnerAuthContext, RunnerSessionStore } from "../auth/run-session.js";
+import { sha256Hex } from "../auth/crypto.js";
+import { findAllowedRepository } from "../auth/policy.js";
 import type { RunnerConnection, RunRegistry } from "./run-registry.js";
 
 export interface RunnerSocketDeps {
@@ -35,6 +49,14 @@ export interface RunnerSocketDeps {
   runs: RunsRepository;
   events: EventsRepository;
   commands: CommandsRepository;
+  runnerSessions: RunnerSessionStore;
+  oidcReplays: OidcReplayRepository;
+  oidcVerifier?: GitHubOidcVerifier;
+  checkpoints: CheckpointsRepository;
+  redactor: Redactor;
+  audit: AuditRepository;
+  metrics: MetricsRegistry;
+  now?: () => number;
 }
 
 function rawDataToString(data: RawData): string {
@@ -53,6 +75,13 @@ class RegistrationRejection extends Error {
   }
 }
 
+class RunEventLimitError extends Error {
+  constructor(runId: string, limit: number) {
+    super(`Run ${runId} exceeded the maximum persisted event limit (${limit})`);
+    this.name = "RunEventLimitError";
+  }
+}
+
 function identityMatches(run: RunRecord, registration: RunnerRegistration): boolean {
   return (
     run.repositoryOwner === registration.repository.owner &&
@@ -68,6 +97,7 @@ function identityMatches(run: RunRecord, registration: RunnerRegistration): bool
 class RunnerRecord implements RunnerConnection {
   readonly connectionId: string;
   readonly socket: WebSocket;
+  readonly auth: RunnerAuthContext;
   private _runId = "";
   registered = false;
   registering = false;
@@ -77,10 +107,15 @@ class RunnerRecord implements RunnerConnection {
   lastSeenAt = Date.now();
   isAlive = true;
   eventChain: Promise<void> = Promise.resolve();
+  pendingEvents = 0;
+  rateWindowStart = Date.now();
+  rateCount = 0;
+  rateViolations = 0;
 
-  constructor(connectionId: string, socket: WebSocket) {
+  constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext) {
     this.connectionId = connectionId;
     this.socket = socket;
+    this.auth = auth;
   }
 
   get runId(): string {
@@ -126,20 +161,38 @@ export class RunnerSocketManager {
   private readonly records = new Set<RunnerRecord>();
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>();
   private closed = false;
+  private readonly now: () => number;
 
-  constructor(private readonly deps: RunnerSocketDeps) {}
+  constructor(private readonly deps: RunnerSocketDeps) {
+    this.now = deps.now ?? Date.now;
+  }
 
-  handleConnection(socket: WebSocket): void {
-    const record = new RunnerRecord(randomUUID(), socket);
+  handleConnection(socket: WebSocket, auth: RunnerAuthContext = { kind: "dev-token" }): void {
+    const record = new RunnerRecord(randomUUID(), socket, auth);
     this.records.add(record);
+    this.deps.metrics.inc("runner_connections_total");
+    this.deps.metrics.set("runner_connections_active", this.records.size);
 
     socket.on("pong", () => {
-      record.lastSeenAt = Date.now();
+      record.lastSeenAt = this.now();
     });
 
     socket.on("message", (data: RawData) => {
-      record.lastSeenAt = Date.now();
+      const nowMs = this.now();
+      record.lastSeenAt = nowMs;
       if (record.closed) return;
+      if (nowMs - record.rateWindowStart >= this.deps.config.rateLimitWindowMs) {
+        record.rateWindowStart = nowMs;
+        record.rateCount = 0;
+      }
+      record.rateCount += 1;
+      if (record.rateCount > this.deps.config.maxRunnerFramesPerWindow) {
+        record.rateViolations += 1;
+        this.deps.metrics.inc("runner_frames_rate_limited_total");
+        this.sendRunnerError(record, "OVERLOADED", "Runner frame rate limit exceeded", true);
+        this.closeRecord(record);
+        return;
+      }
       const raw = rawDataToString(data);
       let parsed: unknown;
       try {
@@ -163,7 +216,7 @@ export class RunnerSocketManager {
     socket.on("error", cleanup);
   }
 
-  sweepHeartbeats(now: number = Date.now()): void {
+  sweepHeartbeats(now: number = this.now()): void {
     const threshold = this.deps.config.heartbeatIntervalMs * 2.5;
     for (const record of [...this.records]) {
       if (record.closed) continue;
@@ -187,6 +240,7 @@ export class RunnerSocketManager {
         void this.handleClose(record);
       }
     }
+    this.deps.metrics.set("runner_connections_active", this.records.size);
   }
 
   closeAll(): void {
@@ -209,6 +263,7 @@ export class RunnerSocketManager {
 
   private rejectFrame(record: RunnerRecord, code: RelayErrorCode, message: string): void {
     record.invalidFrames += 1;
+    this.deps.metrics.inc("runner_invalid_frames_total");
     const fatal = record.invalidFrames > 5;
     this.sendRunnerError(record, code, message, fatal);
     if (fatal) this.closeRecord(record);
@@ -226,7 +281,7 @@ export class RunnerSocketManager {
         protocolVersion: PROTOCOL_VERSION,
         type: "runner_error",
         code,
-        message: message.slice(0, RELAY_LIMITS.maxErrorChars),
+        message: this.deps.redactor.redactText(message).slice(0, RELAY_LIMITS.maxErrorChars),
         fatal,
       } satisfies ControlToRunnerFrame,
       this.deps.config.maxOperatorBufferBytes,
@@ -255,8 +310,18 @@ export class RunnerSocketManager {
         record.registering = true;
         void this.handleRegister(record, frame.registration).catch((error: unknown) => {
           if (error instanceof RegistrationRejection) {
+            this.deps.metrics.inc("runner_registration_rejected_total");
+            void this.deps.audit.recordBestEffort({
+              actor: { type: "runner", login: "runner" },
+              runId: record.runId || null,
+              action: "runner_register",
+              target: record.runId || null,
+              result: "denied",
+              details: { code: error.code, reason: error.message.slice(0, 200) },
+            });
             this.sendRunnerError(record, error.code, error.message, true);
           } else {
+            this.deps.metrics.inc("runner_registration_error_total");
             this.sendRunnerError(record, "INTERNAL_ERROR", "Registration failed", true);
           }
           this.closeRecord(record);
@@ -284,24 +349,216 @@ export class RunnerSocketManager {
           this.closeRecord(record);
           return;
         }
+        if (record.pendingEvents >= 1_000) {
+          this.sendRunnerError(record, "OVERLOADED", "Runner event queue is full", true);
+          this.closeRecord(record);
+          return;
+        }
         const runId = record.runId;
-        const event = frame.event;
+        const event = this.deps.redactor.redactEvent(frame.event);
+        record.pendingEvents += 1;
+        this.updatePendingEventsGauge();
         record.eventChain = record.eventChain
           .then(() => this.handleEvent(record, runId, event))
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => {
+            record.pendingEvents = Math.max(0, record.pendingEvents - 1);
+            this.updatePendingEventsGauge();
+          });
         return;
       }
     }
   }
 
-  private async handleRegister(record: RunnerRecord, registration: RunnerRegistration): Promise<void> {
-    let run: RunRecord | null = null;
+  private updatePendingEventsGauge(): void {
+    let total = 0;
+    for (const candidate of this.records) total += candidate.pendingEvents;
+    this.deps.metrics.set("runner_pending_events", total);
+  }
 
-    if (registration.runId !== undefined) {
+  private async consumeOidcReplay(record: RunnerRecord): Promise<void> {
+    if (record.auth.kind !== "oidc") return;
+    const consumed = await withTransaction(this.deps.pool, (client) =>
+      this.deps.oidcReplays.consume(client, record.auth.kind === "oidc" ? record.auth.claims : ({} as never), record.auth.kind === "oidc" ? record.auth.token : "", this.now()),
+    );
+    if (!consumed) {
+      throw new RegistrationRejection("INVALID_REGISTRATION", "OIDC token replay detected");
+    }
+  }
+
+  private async handleRegister(record: RunnerRecord, registration: RunnerRegistration): Promise<void> {
+    const config = this.deps.config;
+    if (record.auth.kind === "dev-token") {
+      if (config.production) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Static runner tokens are disabled in production; use GitHub OIDC",
+        );
+      }
+    } else if (record.auth.kind === "oidc") {
+      try {
+        validateOidcRegistration(config, record.auth.claims, registration);
+      } catch (error) {
+        if (error instanceof GitHubOidcError) {
+          throw new RegistrationRejection("INVALID_REGISTRATION", error.message);
+        }
+        throw error;
+      }
+      await this.consumeOidcReplay(record);
+    } else {
+      const session = record.auth.session;
+      if (registration.runId === undefined || registration.runId !== session.runId) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Runner session is bound to a different run",
+        );
+      }
+      if (
+        registration.controlPlaneRunId !== undefined &&
+        registration.controlPlaneRunId !== session.runId
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Registration controlPlaneRunId does not match runner session",
+        );
+      }
+      if (registration.repository.id !== session.repositoryId) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Registration repository does not match runner session",
+        );
+      }
+      if (
+        session.githubRunId !== null &&
+        registration.githubRunId !== session.githubRunId
+      ) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Registration run id does not match session");
+      }
+      if (
+        session.githubRunAttempt !== null &&
+        registration.githubRunAttempt !== session.githubRunAttempt
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Registration run attempt does not match session",
+        );
+      }
+    }
+
+    if (config.production) {
+      const allowed = findAllowedRepository(
+        config,
+        registration.repository.owner,
+        registration.repository.name,
+      );
+      if (!allowed || (allowed.id !== undefined && allowed.id !== registration.repository.id)) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Repository is not allowlisted");
+      }
+    }
+
+    let run: RunRecord | null = null;
+    let wasExisting = false;
+    const controlPlaneRunId = registration.controlPlaneRunId;
+    if (controlPlaneRunId !== undefined) {
+      if (registration.runId !== undefined && registration.runId !== controlPlaneRunId) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "runId does not match controlPlaneRunId",
+        );
+      }
+      run = await this.deps.runs.findById(controlPlaneRunId);
+      if (!run) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Unknown controlPlaneRunId");
+      }
+      wasExisting = true;
+      if (
+        run.repositoryOwner !== registration.repository.owner ||
+        run.repositoryName !== registration.repository.name ||
+        run.repositoryId !== registration.repository.id
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Registration repository does not match pending run",
+        );
+      }
+      if (
+        run.dispatchState === "failed" ||
+        run.dispatchState === "cancelled" ||
+        run.dispatchState === "pending"
+      ) {
+        // A pending dispatch record may still be correlating; only failed/cancelled
+        // records are rejected here.
+        if (run.dispatchState !== "pending") {
+          throw new RegistrationRejection("RUN_ALREADY_FINISHED", "Run dispatch did not succeed");
+        }
+      }
+      if (
+        record.auth.kind === "oidc" &&
+        run.workflowRef !== null &&
+        record.auth.claims.ref !== run.workflowRef
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "OIDC workflow ref does not match pending dispatch ref",
+        );
+      }
+      if (
+        run.workflowRef !== null &&
+        registration.workflowRef !== undefined &&
+        registration.workflowRef !== run.workflowRef
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Registration workflowRef does not match pending run",
+        );
+      }
+      if (run.githubRunId !== null) {
+        if (
+          run.githubRunId !== registration.githubRunId ||
+          run.githubRunAttempt !== registration.githubRunAttempt ||
+          run.ref !== registration.ref ||
+          run.sha !== registration.sha
+        ) {
+          throw new RegistrationRejection(
+            "INVALID_REGISTRATION",
+            "Registration does not match the existing run identity",
+          );
+        }
+      } else {
+        try {
+          const bound = await this.deps.runs.bindDispatchedIdentity(run.id, {
+            githubRunId: registration.githubRunId,
+            githubRunAttempt: registration.githubRunAttempt,
+            ref: registration.ref,
+            sha: registration.sha,
+            ...(registration.workflowRef !== undefined
+              ? { workflowRef: registration.workflowRef }
+              : {}),
+            ...(registration.workflowSha !== undefined
+              ? { workflowSha: registration.workflowSha }
+              : {}),
+          });
+          if (!bound) throw new RegistrationRejection("RUN_NOT_FOUND", "Run disappeared");
+          run = bound;
+        } catch (error) {
+          if (isUniqueViolation(error)) {
+            throw new RegistrationRejection(
+              "INVALID_REGISTRATION",
+              "Registration conflicts with another run for this GitHub run attempt",
+            );
+          }
+          throw error;
+        }
+      }
+    } else if (registration.runId !== undefined) {
+      if (record.auth.kind === "session") {
+        // Already checked runId matches session; bind to that run only.
+      }
       run = await this.deps.runs.findById(registration.runId);
       if (!run) {
         throw new RegistrationRejection("INVALID_REGISTRATION", "Unknown runId");
       }
+      wasExisting = true;
       if (!identityMatches(run, registration)) {
         throw new RegistrationRejection(
           "INVALID_REGISTRATION",
@@ -309,12 +566,19 @@ export class RunnerSocketManager {
         );
       }
     } else {
+      if (record.auth.kind === "session") {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Session-authenticated runner must supply its bound runId",
+        );
+      }
       run = await this.deps.runs.findByRunKey(
         registration.repository.id,
         registration.githubRunId,
         registration.githubRunAttempt,
       );
       if (run) {
+        wasExisting = true;
         if (!identityMatches(run, registration)) {
           throw new RegistrationRejection(
             "INVALID_REGISTRATION",
@@ -335,6 +599,12 @@ export class RunnerSocketManager {
             ...(registration.model !== undefined ? { model: registration.model } : {}),
             ...(registration.executionMode !== undefined
               ? { executionMode: registration.executionMode }
+              : {}),
+            ...(registration.workflowRef !== undefined
+              ? { workflowRef: registration.workflowRef }
+              : {}),
+            ...(registration.workflowSha !== undefined
+              ? { workflowSha: registration.workflowSha }
               : {}),
             status: "runner_connecting",
           });
@@ -358,8 +628,15 @@ export class RunnerSocketManager {
       }
     }
 
+    if (!run) throw new RegistrationRejection("RUN_NOT_FOUND", "Run disappeared during registration");
+    if (record.auth.kind === "session" && run.id !== record.auth.session.runId) {
+      throw new RegistrationRejection("INVALID_REGISTRATION", "Runner session run mismatch");
+    }
     if (run.endedAt !== null || run.result !== null) {
       throw new RegistrationRejection("RUN_ALREADY_FINISHED", "Run is already finished");
+    }
+    if (record.auth.kind === "oidc" && run.resumeFromCheckpointId === null) {
+      // Normal dispatched/manual runs still accept OIDC with no resume source.
     }
     if (this.deps.registry.getRunner(run.id)) {
       throw new RegistrationRejection(
@@ -368,6 +645,48 @@ export class RunnerSocketManager {
       );
     }
     if (record.closed) return;
+
+    let resume: CheckpointResumeDescriptor | undefined;
+    if (run.resumeFromCheckpointId !== null) {
+      const checkpoint = await this.deps.checkpoints.findById(run.resumeFromCheckpointId);
+      if (!checkpoint) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Resume checkpoint is unavailable");
+      }
+      if (checkpoint.status === "expired" || checkpoint.status === "revoked") {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Resume checkpoint is unavailable");
+      }
+      if (
+        checkpoint.status === "restored" &&
+        checkpoint.restoredByRunId !== null &&
+        checkpoint.restoredByRunId !== run.id
+      ) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Checkpoint was already restored");
+      }
+      if (
+        checkpoint.summary.repository === null ||
+        checkpoint.summary.repository.owner !== run.repositoryOwner ||
+        checkpoint.summary.repository.name !== run.repositoryName ||
+        checkpoint.summary.repository.id !== run.repositoryId
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Checkpoint repository does not match run repository",
+        );
+      }
+      if (checkpoint.summary.baseSha !== registration.sha) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Resume workspace SHA does not match checkpoint base SHA",
+        );
+      }
+      if (Date.parse(checkpoint.expiresAt) <= this.now()) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Resume checkpoint has expired");
+      }
+      resume = {
+        checkpoint: checkpoint.summary,
+        pendingAnswer: run.resumeAnswer,
+      };
+    }
 
     record.setRunId(run.id);
     record.registered = true;
@@ -408,17 +727,56 @@ export class RunnerSocketManager {
       return;
     }
 
-    sendFrame(
+    const session = await this.deps.runnerSessions.create({
+      runId: run.id,
+      repositoryId: run.repositoryId,
+      githubRunId: connected.githubRunId,
+      githubRunAttempt: connected.githubRunAttempt,
+      ttlMs: config.runnerSessionTtlMs,
+      oidcJtiHash:
+        record.auth.kind === "oidc" ? sha256Hex(`jti:${record.auth.claims.jti}`) : null,
+    });
+
+    const sent = sendFrame(
       record.socket,
       {
         protocolVersion: PROTOCOL_VERSION,
         type: "runner_registered",
         runId: run.id,
         lastPersistedSequence: connected.latestSequence,
-        heartbeatIntervalMs: this.deps.config.heartbeatIntervalMs,
+        heartbeatIntervalMs: config.heartbeatIntervalMs,
+        sessionToken: session.token,
+        ...(resume !== undefined ? { resume } : {}),
       } satisfies ControlToRunnerFrame,
-      this.deps.config.maxOperatorBufferBytes,
+      config.maxOperatorBufferBytes,
     );
+    if (!sent) {
+      await this.deps.runnerSessions.revokeSession(session.id, 0).catch(() => undefined);
+    } else if (record.auth.kind === "session" && record.auth.session.id !== session.id) {
+      await this.deps.runnerSessions
+        .revokeSession(record.auth.session.id, 0)
+        .catch(() => undefined);
+    }
+    this.deps.metrics.inc("runner_registered_total");
+    if (wasExisting) this.deps.metrics.inc("runner_reconnects_total");
+    await this.deps.audit.recordBestEffort({
+      actor: {
+        type: "runner",
+        id: String(connected.repositoryId),
+        login: `${connected.repositoryOwner}/${connected.repositoryName}`,
+      },
+      runId: run.id,
+      action: "runner_register",
+      target: run.id,
+      result: "success",
+      details: {
+        auth: record.auth.kind,
+        repositoryId: connected.repositoryId,
+        githubRunId: connected.githubRunId,
+        githubRunAttempt: connected.githubRunAttempt,
+        resume: resume !== undefined,
+      },
+    });
 
     // Redeliver commands that were accepted before the disconnect. Runner-side
     // commandId deduplication makes this idempotent.
@@ -427,21 +785,22 @@ export class RunnerSocketManager {
       RELAY_LIMITS.maxCommandsPerReconnect,
     );
     for (const command of unfinished) {
-      const sent = sendFrame(
+      const delivered = sendFrame(
         record.socket,
         {
           protocolVersion: PROTOCOL_VERSION,
           type: "runner_command",
           command: command.request,
         } satisfies ControlToRunnerFrame,
-        this.deps.config.maxOperatorBufferBytes,
+        config.maxOperatorBufferBytes,
       );
-      if (!sent) break;
+      if (!delivered) break;
       await this.deps.commands.markDelivered(run.id, command.commandId).catch(() => undefined);
     }
   }
 
   private async handleEvent(record: RunnerRecord, runId: string, event: BridgeEvent): Promise<void> {
+    if (record.closed) return;
     if (event.runId !== runId) {
       this.sendRunnerError(
         record,
@@ -458,14 +817,21 @@ export class RunnerSocketManager {
       return;
     }
 
+    const startedAt = this.now();
     try {
       const result = await withTransaction(this.deps.pool, async (client) => {
-        const runResult = await client.query<{ id: string }>(
-          "SELECT id FROM runs WHERE id = $1 FOR UPDATE",
+        const runResult = await client.query<{ id: string; latest_sequence: number }>(
+          "SELECT id, latest_sequence FROM runs WHERE id = $1 FOR UPDATE",
           [runId],
         );
         if (!runResult.rows[0]) {
           throw new InvalidEventError("Run does not exist");
+        }
+        if (
+          event.sequence > runResult.rows[0].latest_sequence &&
+          runResult.rows[0].latest_sequence >= this.deps.config.maxEventsPerRun
+        ) {
+          throw new RunEventLimitError(runId, this.deps.config.maxEventsPerRun);
         }
         const append = await this.deps.events.appendInTransaction(
           client,
@@ -498,10 +864,20 @@ export class RunnerSocketManager {
               },
             );
           }
+          if (event.type === "run_finalized") {
+            await this.deps.runnerSessions.revokeForRun(
+              runId,
+              this.deps.config.runnerSessionReconnectGraceMs,
+              client,
+            );
+          }
         }
         return append;
       });
 
+      this.deps.metrics.inc("runner_events_persisted_total", result.duplicate ? 0 : 1);
+      this.deps.metrics.inc("runner_event_bytes_total", result.duplicate ? 0 : result.sizeBytes);
+      this.deps.metrics.observeDuration("runner_event_persist_ms", this.now() - startedAt);
       sendFrame(
         record.socket,
         {
@@ -514,11 +890,22 @@ export class RunnerSocketManager {
       if (!result.duplicate) {
         if (event.type === "run_finalized") {
           this.cancelOfflineTimer(runId);
+          await this.deps.audit.recordBestEffort({
+            actor: { type: "runner" },
+            runId,
+            action: "run_finalized",
+            target: runId,
+            result: "success",
+            details: { status: event.payload.status, reason: event.payload.reason },
+          });
         }
         this.deps.registry.broadcast(runId, event);
       }
     } catch (error) {
-      if (error instanceof EventTooLargeError) {
+      this.deps.metrics.inc("runner_events_rejected_total");
+      if (error instanceof RunEventLimitError) {
+        this.sendRunnerError(record, "OVERLOADED", error.message, true);
+      } else if (error instanceof EventTooLargeError) {
         this.sendRunnerError(record, "FRAME_TOO_LARGE", error.message, true);
       } else if (error instanceof SequenceConflictError) {
         this.sendRunnerError(record, "SEQUENCE_CONFLICT", error.message, true);
@@ -538,9 +925,12 @@ export class RunnerSocketManager {
     record.cleaned = true;
     record.closed = true;
     this.records.delete(record);
+    this.deps.metrics.set("runner_connections_active", this.records.size);
+    this.updatePendingEventsGauge();
     if (!record.registered || !record.runId) return;
     const wasActive = this.deps.registry.unregisterRunner(record);
     if (!wasActive) return;
+    this.deps.metrics.inc("runner_disconnects_total");
     const runId = record.runId;
     try {
       const updated = await this.deps.runs.markRunnerDisconnected(runId, record.connectionId);
@@ -589,6 +979,20 @@ export class RunnerSocketManager {
         message,
       );
       if (finalized.event) {
+        await this.deps.runnerSessions
+          .revokeForRun(runId, this.deps.config.runnerSessionReconnectGraceMs)
+          .catch(() => undefined);
+        this.deps.metrics.inc("run_offline_timeouts_total");
+        if (finalized.event.type === "run_finalized") {
+          await this.deps.audit.recordBestEffort({
+            actor: { type: "system", login: "offline_timeout" },
+            runId,
+            action: "run_finalized",
+            target: runId,
+            result: "success",
+            details: { status: finalized.event.payload.status, reason: finalized.event.payload.reason },
+          });
+        }
         this.deps.registry.broadcast(runId, finalized.event);
       }
     } catch {

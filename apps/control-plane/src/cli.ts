@@ -1,8 +1,29 @@
 #!/usr/bin/env node
-import { describeConfig, loadControlPlaneConfigFromEnv, ControlPlaneConfigError } from "./config.js";
+import {
+  ControlPlaneConfigError,
+  describeConfig,
+  loadControlPlaneConfigFromEnv,
+} from "./config.js";
+import { runRetentionCleanupFromConfig } from "./retention.js";
 import { ControlPlaneServer } from "./server.js";
 
 async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    process.stdout.write(
+      [
+        "Usage: agent-actions-console-control-plane [options]",
+        "",
+        "Options:",
+        "  --retention-cleanup   Run run/artifact/audit retention deletion and exit",
+        "  --help                Show this help",
+        "",
+        "Configuration is read strictly from environment variables; shared tokens are",
+        "rejected when NODE_ENV=production or CONTROL_PLANE_ENV=production.",
+      ].join("\n") + "\n",
+    );
+    return;
+  }
   let config;
   try {
     config = loadControlPlaneConfigFromEnv(process.env);
@@ -12,6 +33,18 @@ async function main(): Promise<void> {
     process.stderr.write(`Configuration error: ${message}\n`);
     process.exitCode = 1;
     return;
+  }
+
+  if (argv.includes("--retention-cleanup")) {
+    try {
+      const result = await runRetentionCleanupFromConfig(config, process.env);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    } catch {
+      process.stderr.write("Retention cleanup failed\n");
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const server = new ControlPlaneServer({ config });

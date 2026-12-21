@@ -19,6 +19,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:e2e": "pnpm --filter @agent-actions-console/web test:e2e",
     "test:control-plane": "pnpm --filter control-plane test",
+    "test:security": "pnpm --filter control-plane test:security && pnpm --filter runner-bridge test:security",
     "test:remote": "pnpm --filter runner-bridge test:remote",
     "test:superpowers": "pnpm --filter runner-bridge test:superpowers",
     "test:pi-extension": "pnpm --filter pi-extension test",

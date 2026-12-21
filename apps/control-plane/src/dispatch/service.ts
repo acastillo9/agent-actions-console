@@ -1,0 +1,672 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { Pool } from "pg";
+import { CHECKPOINT_LIMITS, type ControlRunStatus } from "@agent-actions-console/protocol";
+import type { ControlPlaneConfig } from "../config.js";
+import type { AuditActor, AuditRepository } from "../audit.js";
+import type { CheckpointsRepository } from "../checkpoints/repository.js";
+import { withTransaction } from "../db/migrations.js";
+import { stableJson, type EventsRepository } from "../events/repository.js";
+import type { MetricsRegistry } from "../metrics.js";
+import { finalizePendingRun } from "../runs/finalize.js";
+import type { RunRecord, RunsRepository } from "../runs/repository.js";
+import type { GitHubClient } from "../auth/github-api.js";
+import { sha256Hex } from "../auth/crypto.js";
+import { findAllowedRepository } from "../auth/policy.js";
+import { toRunDetail, type RunDetail } from "../runs/repository.js";
+import type { DispatchRepository } from "./repository.js";
+
+export class DispatchError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "DispatchError";
+  }
+}
+
+const TARGET_REF_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
+
+const DispatchInputSchema = z
+  .object({
+    repository: z
+      .string()
+      .min(3)
+      .max(201)
+      .regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/, "repository must be owner/name"),
+    targetRef: z.string().max(200).optional(),
+    objective: z.string().max(16_000).optional(),
+    model: z.string().max(128).optional(),
+    executionMode: z.enum(["inline", "subagent"]).optional(),
+    inactivityTimeoutMs: z.number().int().min(60_000).max(21_600_000).optional(),
+    resumeFromRunId: z.string().uuid().optional(),
+    pendingAnswer: z
+      .string()
+      .max(CHECKPOINT_LIMITS.maxPendingAnswerChars)
+      .optional(),
+  })
+  .strict();
+
+export type DispatchInput = z.infer<typeof DispatchInputSchema>;
+
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function validateTargetRef(ref: string): string {
+  if (
+    !TARGET_REF_PATTERN.test(ref) ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.includes("..") ||
+    ref.includes("//") ||
+    ref.includes("\0")
+  ) {
+    throw new DispatchError(400, "INVALID_REQUEST", "targetRef is invalid");
+  }
+  return ref;
+}
+
+function validateObjective(objective: string): string {
+  if (objective.trim().length === 0 || objective.length > 16_000 || objective.includes("\0")) {
+    throw new DispatchError(400, "INVALID_REQUEST", "objective must be a non-empty bounded string");
+  }
+  return objective;
+}
+
+function validateAnswer(answer: string | undefined): string | null {
+  if (answer === undefined) return null;
+  if (answer.includes("\0") || answer.length > CHECKPOINT_LIMITS.maxPendingAnswerChars) {
+    throw new DispatchError(400, "INVALID_REQUEST", "pendingAnswer is invalid or too long");
+  }
+  if (answer.trim().length === 0) return null;
+  return answer;
+}
+
+function actorFromAudit(actor: AuditActor): AuditActor {
+  return actor;
+}
+
+export interface DispatchResult {
+  statusCode: number;
+  body: {
+    run: RunDetail;
+    dispatch: { id: string; state: string; idempotentReplay: boolean };
+  };
+}
+
+export class DispatchService {
+  constructor(
+    private readonly deps: {
+      config: ControlPlaneConfig;
+      pool: Pool;
+      runs: RunsRepository;
+      events: EventsRepository;
+      dispatch: DispatchRepository;
+      checkpoints: CheckpointsRepository;
+      audit: AuditRepository;
+      metrics: MetricsRegistry;
+      github: GitHubClient;
+      now?: () => number;
+    },
+  ) {}
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  parseAndValidate(
+    body: unknown,
+    actor: { id: string; login: string },
+  ):
+    | { ok: true; input: DispatchInput }
+    | { ok: false; error: DispatchError } {
+    const parsed = DispatchInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: new DispatchError(400, "INVALID_REQUEST", "Dispatch request failed validation"),
+      };
+    }
+    const input = parsed.data;
+    const [owner, name] = input.repository.split("/");
+    if (owner === undefined || name === undefined) {
+      return { ok: false, error: new DispatchError(400, "INVALID_REQUEST", "repository is invalid") };
+    }
+    const allowed = findAllowedRepository(this.deps.config, owner, name);
+    if (allowed === null) {
+      return {
+        ok: false,
+        error: new DispatchError(403, "REPOSITORY_NOT_ALLOWED", "Repository is not allowlisted"),
+      };
+    }
+    if (input.pendingAnswer !== undefined && input.resumeFromRunId === undefined) {
+      return {
+        ok: false,
+        error: new DispatchError(400, "INVALID_REQUEST", "pendingAnswer requires resumeFromRunId"),
+      };
+    }
+    void actor;
+    return { ok: true, input };
+  }
+
+  private async loadRunOrThrow(runId: string | null): Promise<RunRecord | null> {
+    if (runId === null) return null;
+    return this.deps.runs.findById(runId);
+  }
+
+  async dispatch(
+    rawBody: unknown,
+    actor: { id: string; login: string; type: "operator" | "dev-token" },
+    idempotencyKey: string | undefined,
+  ): Promise<DispatchResult> {
+    const validated = this.parseAndValidate(rawBody, actor);
+    if (!validated.ok) {
+      await this.deps.audit.recordBestEffort({
+        actor: actorFromAudit({ type: actor.type, id: actor.id, login: actor.login }),
+        action: "run_dispatch",
+        target: "dispatch",
+        result: "denied",
+        details: { code: validated.error.code },
+      });
+      throw validated.error;
+    }
+    if (
+      idempotencyKey === undefined ||
+      !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)
+    ) {
+      throw new DispatchError(400, "INVALID_REQUEST", "Idempotency-Key header is required");
+    }
+    const input = validated.input;
+    const [ownerRaw, nameRaw] = input.repository.split("/");
+    const allowed = findAllowedRepository(this.deps.config, ownerRaw ?? "", nameRaw ?? "");
+    if (allowed === null) {
+      throw new DispatchError(403, "REPOSITORY_NOT_ALLOWED", "Repository is not allowlisted");
+    }
+    const owner = allowed.owner;
+    const name = allowed.name;
+    const workflowRef = this.deps.config.githubOidc?.allowedWorkflowRefs[0] ?? this.deps.config.allowedWorkflowRefs[0];
+    if (workflowRef === undefined) {
+      throw new DispatchError(503, "DISPATCH_NOT_CONFIGURED", "No allowed workflow ref is configured");
+    }
+    if (this.deps.config.githubApp === undefined) {
+      throw new DispatchError(503, "DISPATCH_NOT_CONFIGURED", "GitHub App is not configured");
+    }
+
+    // Resolve resume source/metadata before idempotency hashing so identical
+    // requests hash identically and invalid resume sources never create runs.
+    let targetRef: string;
+    let objective: string;
+    let model: string;
+    let executionMode: "inline" | "subagent";
+    let resumeFromRunId: string | null = null;
+    let checkpointId: string | null = null;
+    let pendingAnswer: string | null = null;
+    if (input.resumeFromRunId !== undefined) {
+      resumeFromRunId = input.resumeFromRunId;
+      const sourceRun = await this.deps.runs.findById(resumeFromRunId);
+      if (!sourceRun) {
+        throw new DispatchError(404, "RUN_NOT_FOUND", "Resume source run was not found");
+      }
+      if (
+        sourceRun.repositoryOwner.toLowerCase() !== owner.toLowerCase() ||
+        sourceRun.repositoryName.toLowerCase() !== name.toLowerCase() ||
+        (allowed.id !== undefined && sourceRun.repositoryId !== allowed.id)
+      ) {
+        throw new DispatchError(403, "REPOSITORY_NOT_ALLOWED", "Resume source repository is not authorized");
+      }
+      const checkpoint = await this.deps.checkpoints.findLatestBySourceRun(resumeFromRunId);
+      if (!checkpoint) {
+        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Resume source has no checkpoint");
+      }
+      if (checkpoint.status !== "available" || Date.parse(checkpoint.expiresAt) <= this.now()) {
+        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint is not available");
+      }
+      if (
+        checkpoint.summary.repository === null ||
+        checkpoint.summary.repository.owner.toLowerCase() !== owner.toLowerCase() ||
+        checkpoint.summary.repository.name.toLowerCase() !== name.toLowerCase() ||
+        (allowed.id !== undefined && checkpoint.summary.repository.id !== allowed.id)
+      ) {
+        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint repository mismatch");
+      }
+      const activeResume = await this.deps.pool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM runs
+         WHERE resume_from_checkpoint_id = $1 AND ended_at IS NULL
+           AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
+        [checkpoint.id],
+      );
+      if (Number(activeResume.rows[0]?.count ?? 0) > 0) {
+        throw new DispatchError(409, "CHECKPOINT_ALREADY_RESUMING", "Checkpoint already has an active resume run");
+      }
+      targetRef = input.targetRef ?? checkpoint.summary.baseSha;
+      if (targetRef !== checkpoint.summary.baseSha) {
+        throw new DispatchError(
+          400,
+          "INVALID_REQUEST",
+          "Resume targetRef must match the checkpoint base SHA",
+        );
+      }
+      validateTargetRef(targetRef);
+      objective = validateObjective(
+        input.objective ?? sourceRun.objective ?? "Resume checkpointed run",
+      );
+      model = input.model ?? sourceRun.model ?? checkpoint.summary.model ?? "";
+      executionMode =
+        input.executionMode ??
+        (checkpoint.summary.executionMode === "subagent" ? "subagent" : "inline");
+      checkpointId = checkpoint.id;
+      pendingAnswer = validateAnswer(input.pendingAnswer);
+    } else {
+      if (input.targetRef === undefined) {
+        throw new DispatchError(400, "INVALID_REQUEST", "targetRef is required");
+      }
+      targetRef = validateTargetRef(input.targetRef);
+      if (input.objective === undefined) {
+        throw new DispatchError(400, "INVALID_REQUEST", "objective is required");
+      }
+      objective = validateObjective(input.objective);
+      model = input.model ?? (this.deps.config.allowedModels[0] ?? "");
+      executionMode = input.executionMode ?? "inline";
+      if (input.pendingAnswer !== undefined) {
+        throw new DispatchError(400, "INVALID_REQUEST", "pendingAnswer requires resumeFromRunId");
+      }
+    }
+    if (!this.deps.config.allowedModels.includes(model)) {
+      throw new DispatchError(400, "MODEL_NOT_ALLOWED", "Model is not allowlisted");
+    }
+    if (executionMode !== "inline" && executionMode !== "subagent") {
+      throw new DispatchError(400, "INVALID_REQUEST", "executionMode is invalid");
+    }
+
+    const requestSummary = {
+      repository: `${owner}/${name}`,
+      targetRef,
+      objective,
+      model,
+      executionMode,
+      inactivityTimeoutMs: input.inactivityTimeoutMs ?? null,
+      resumeFromRunId,
+      checkpointId,
+      hasPendingAnswer: pendingAnswer !== null,
+    };
+    const requestHash = sha256Hex(
+      stableJson({ ...requestSummary, pendingAnswerHash: pendingAnswer === null ? null : sha256Hex(pendingAnswer) }),
+    );
+
+    const existingBefore = await this.deps.dispatch.findByKey(actor.id, idempotencyKey);
+    if (existingBefore) {
+      if (existingBefore.requestHash !== requestHash) {
+        await this.deps.audit.recordBestEffort({
+          actor: { type: actor.type, id: actor.id, login: actor.login },
+          action: "run_dispatch",
+          target: `${owner}/${name}`,
+          result: "denied",
+          details: { reason: "idempotency_conflict" },
+        });
+        throw new DispatchError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused for a different request");
+      }
+      if (existingBefore.state === "failed") {
+        throw new DispatchError(
+          502,
+          "DISPATCH_FAILED",
+          existingBefore.error ?? "Dispatch previously failed",
+          { runId: existingBefore.runId, idempotentReplay: true },
+        );
+      }
+      const run = await this.loadRunOrThrow(existingBefore.runId);
+      if (run) {
+        return {
+          statusCode: 202,
+          body: {
+            run: toRunDetail(run),
+            dispatch: {
+              id: existingBefore.id,
+              state: existingBefore.state,
+              idempotentReplay: true,
+            },
+          },
+        };
+      }
+    }
+
+    // Validate immutable repository identity and reject forks before creating a
+    // pending record or dispatching anything.
+    let repositoryId = allowed.id;
+    try {
+      const info = await this.deps.github.getRepositoryInfo(owner, name);
+      if (
+        info.owner.toLowerCase() !== owner.toLowerCase() ||
+        info.name.toLowerCase() !== name.toLowerCase() ||
+        info.fullName.toLowerCase() !== `${owner}/${name}`.toLowerCase()
+      ) {
+        throw new DispatchError(400, "REPOSITORY_NOT_ALLOWED", "GitHub repository identity mismatch");
+      }
+      if (info.fork) {
+        throw new DispatchError(400, "REPOSITORY_FORK_NOT_ALLOWED", "Fork repositories are not allowed");
+      }
+      if (repositoryId !== undefined && info.id !== repositoryId) {
+        throw new DispatchError(400, "REPOSITORY_NOT_ALLOWED", "GitHub repository id does not match allowlist");
+      }
+      repositoryId = repositoryId ?? info.id;
+    } catch (error) {
+      if (error instanceof DispatchError) throw error;
+      await this.deps.audit.recordBestEffort({
+        actor: { type: actor.type, id: actor.id, login: actor.login },
+        action: "run_dispatch",
+        target: `${owner}/${name}`,
+        result: "failure",
+        details: { reason: "github_repository_lookup_failed" },
+      });
+      throw new DispatchError(502, "GITHUB_API_ERROR", "GitHub repository validation failed");
+    }
+
+    const newRunId = randomUUID();
+    const dispatchId = randomUUID();
+    const nowIso = new Date(this.now()).toISOString();
+    const inserted = await withTransaction(this.deps.pool, async (client) => {
+      // Serialize per-repository active count and actor rate-limit checks.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-repo:${repositoryId}`]);
+      const activeRuns = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM runs
+         WHERE repository_id = $1 AND ended_at IS NULL
+           AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
+        [repositoryId],
+      );
+      if (Number(activeRuns.rows[0]?.count ?? 0) >= this.deps.config.maxRunsPerRepository) {
+        throw new DispatchError(429, "TOO_MANY_ACTIVE_RUNS", "Repository has too many active runs");
+      }
+      const hourAgo = new Date(this.now() - 60 * 60 * 1000).toISOString();
+      const recent = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM dispatch_requests
+         WHERE actor_id = $1 AND created_at >= $2`,
+        [actor.id, hourAgo],
+      );
+      if (Number(recent.rows[0]?.count ?? 0) >= this.deps.config.maxDispatchesPerUserPerHour) {
+        throw new DispatchError(429, "DISPATCH_RATE_LIMITED", "Dispatch rate limit exceeded");
+      }
+      const dispatchInserted = await this.deps.dispatch.insertPending(
+        {
+          id: dispatchId,
+          idempotencyKey,
+          actorId: actor.id,
+          requestHash,
+          repository: { owner, name, id: repositoryId },
+          workflowRef,
+          request: requestSummary,
+          runId: newRunId,
+        },
+        client,
+      );
+      if (!dispatchInserted.inserted) {
+        return { inserted: false as const, existing: dispatchInserted.record };
+      }
+      const run = await this.deps.runs.create(
+        {
+          id: newRunId,
+          repository: { owner, name, id: repositoryId },
+          githubRunId: null,
+          githubRunAttempt: null,
+          ref: targetRef,
+          sha: checkpointId !== null ? targetRef : "0".repeat(40),
+          target: undefined,
+          objective,
+          model,
+          executionMode,
+          status: "queued",
+          dispatchRequestId: dispatchId,
+          dispatchState: "pending",
+          dispatchedAt: nowIso,
+          createdBy: actor.login,
+          workflowRef,
+          ...(resumeFromRunId !== null ? { resumeFromRunId } : {}),
+          ...(checkpointId !== null ? { resumeFromCheckpointId: checkpointId } : {}),
+          ...(pendingAnswer !== null ? { resumeAnswer: pendingAnswer } : {}),
+        },
+        client,
+      );
+      return { inserted: true as const, run };
+    });
+
+    if (!inserted.inserted) {
+      if (inserted.existing.requestHash !== requestHash) {
+        throw new DispatchError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused for a different request");
+      }
+      if (inserted.existing.state === "failed") {
+        throw new DispatchError(502, "DISPATCH_FAILED", inserted.existing.error ?? "Dispatch failed", {
+          runId: inserted.existing.runId,
+          idempotentReplay: true,
+        });
+      }
+      const run = await this.loadRunOrThrow(inserted.existing.runId);
+      if (!run) throw new DispatchError(404, "RUN_NOT_FOUND", "Dispatched run was not found");
+      return {
+        statusCode: 202,
+        body: {
+          run: toRunDetail(run),
+          dispatch: {
+            id: inserted.existing.id,
+            state: inserted.existing.state,
+            idempotentReplay: true,
+          },
+        },
+      };
+    }
+
+    const run = inserted.run;
+    const inputs: Record<string, string> = {
+      target_ref: targetRef,
+      objective,
+      model,
+      execution_mode: executionMode,
+      control_plane_run_id: run.id,
+      resume_from_run_id: resumeFromRunId ?? "",
+      inactivity_timeout_ms:
+        input.inactivityTimeoutMs !== undefined ? String(input.inactivityTimeoutMs) : "",
+    };
+    try {
+      await this.deps.github.dispatchWorkflow(owner, name, workflowRef, inputs);
+    } catch {
+      const errorMessage = "GitHub workflow dispatch failed";
+      await this.deps.runs.updateDispatchState(run.id, "failed", errorMessage).catch(() => undefined);
+      await this.deps.dispatch.markState(dispatchId, "failed", errorMessage).catch(() => undefined);
+      const finalized = await finalizePendingRun(
+        this.deps.pool,
+        this.deps.events,
+        run.id,
+        this.deps.config.maxEventBytes,
+        {
+          status: "failed",
+          reason: "dispatch_failed",
+          summary: null,
+          branch: null,
+          pullRequest: null,
+          artifacts: [],
+          error: errorMessage,
+        },
+      ).catch(() => ({ event: null }));
+      if (finalized.event) this.deps.metrics.inc("run_dispatch_failed_total");
+      await this.deps.audit.recordBestEffort({
+        actor: { type: actor.type, id: actor.id, login: actor.login },
+        runId: run.id,
+        action: "run_dispatch",
+        target: `${owner}/${name}`,
+        result: "failure",
+        details: { reason: "dispatch_api_failed" },
+      });
+      throw new DispatchError(502, "DISPATCH_FAILED", errorMessage, { runId: run.id });
+    }
+
+    await this.deps.dispatch.markDispatched(dispatchId, run.id);
+    const updated = await this.deps.runs.updateDispatchState(run.id, "dispatched", null);
+    this.deps.metrics.inc("run_dispatched_total");
+    await this.deps.audit.recordBestEffort({
+      actor: { type: actor.type, id: actor.id, login: actor.login },
+      runId: run.id,
+      action: "run_dispatch",
+      target: `${owner}/${name}`,
+      result: "success",
+      correlationId: idempotencyKey,
+      details: {
+        repository: `${owner}/${name}`,
+        workflowRef,
+        model,
+        executionMode,
+        resumeFromRunId,
+        checkpointId,
+        idempotencyKey,
+      },
+    });
+    return {
+      statusCode: 202,
+      body: {
+        run: toRunDetail(updated ?? run),
+        dispatch: { id: dispatchId, state: "dispatched", idempotentReplay: false },
+      },
+    };
+  }
+
+  async cancelRun(
+    runId: string,
+    actor: { id: string; login: string; type: "operator" | "dev-token" },
+    correlationId?: string,
+  ): Promise<{ statusCode: number; body: { run: RunDetail } }> {
+    const run = await this.deps.runs.findById(runId);
+    if (!run) throw new DispatchError(404, "RUN_NOT_FOUND", "Run not found");
+    const terminalStatuses: ReadonlySet<ControlRunStatus> = new Set([
+      "completed",
+      "failed",
+      "cancelled",
+      "checkpointed",
+    ]);
+    if (run.endedAt !== null || terminalStatuses.has(run.status)) {
+      throw new DispatchError(409, "RUN_ALREADY_FINISHED", `Run is already ${run.status}`);
+    }
+    if (run.cancelRequestedAt !== null) {
+      return { statusCode: 202, body: { run: toRunDetail(run) } };
+    }
+    if (run.githubRunId === null) {
+      const finalized = await finalizePendingRun(
+        this.deps.pool,
+        this.deps.events,
+        run.id,
+        this.deps.config.maxEventBytes,
+        {
+          status: "cancelled",
+          reason: "cancelled_before_dispatch",
+          summary: null,
+          branch: null,
+          pullRequest: null,
+          artifacts: [],
+          error: null,
+        },
+        { allowDisconnected: true },
+      );
+      if (!finalized.event) {
+        throw new DispatchError(409, "CANCEL_NOT_AVAILABLE", "Run cancellation is not available");
+      }
+      await this.deps.runs.updateDispatchState(run.id, "cancelled", null).catch(() => undefined);
+      if (run.dispatchRequestId !== null) {
+        await this.deps.dispatch.markState(run.dispatchRequestId, "cancelled", null).catch(() => undefined);
+      }
+      await this.deps.audit.recordBestEffort({
+        actor: { type: actor.type, id: actor.id, login: actor.login },
+        runId: run.id,
+        action: "run_cancel",
+        target: run.id,
+        result: "success",
+        correlationId: correlationId ?? null,
+        details: { mechanism: "local_pending_cancel" },
+      });
+      this.deps.metrics.inc("run_cancelled_total");
+      const updated = await this.deps.runs.findById(run.id);
+      return {
+        statusCode: 202,
+        body: { run: toRunDetail(updated ?? run) },
+      };
+    }
+    if (this.deps.config.githubApp === undefined) {
+      throw new DispatchError(503, "CANCEL_NOT_CONFIGURED", "GitHub App is not configured");
+    }
+    try {
+      await this.deps.github.cancelWorkflowRun(
+        run.repositoryOwner,
+        run.repositoryName,
+        run.githubRunId,
+      );
+    } catch {
+      await this.deps.audit.recordBestEffort({
+        actor: { type: actor.type, id: actor.id, login: actor.login },
+        runId: run.id,
+        action: "run_cancel",
+        target: run.id,
+        result: "failure",
+        correlationId: correlationId ?? null,
+        details: { mechanism: "github_actions_cancel_api" },
+      });
+      throw new DispatchError(502, "CANCEL_FAILED", "GitHub Actions cancellation failed");
+    }
+    const updated = await this.deps.runs.markCancelRequested(run.id);
+    await this.deps.audit.recordBestEffort({
+      actor: { type: actor.type, id: actor.id, login: actor.login },
+      runId: run.id,
+      action: "run_cancel",
+      target: run.id,
+      result: "success",
+      correlationId: correlationId ?? null,
+      details: {
+        mechanism: "github_actions_cancel_api",
+        githubRunId: run.githubRunId,
+      },
+    });
+    this.deps.metrics.inc("run_cancelled_total");
+    return {
+      statusCode: 202,
+      body: { run: toRunDetail(updated ?? run) },
+    };
+  }
+
+  async sweepPendingDispatches(): Promise<number> {
+    const cutoff = new Date(this.now() - this.deps.config.dispatchTimeoutMs).toISOString();
+    const pending = await this.deps.runs.listPendingDispatchesOlderThan(cutoff, 100);
+    let finalizedCount = 0;
+    for (const run of pending) {
+      const finalized = await finalizePendingRun(
+        this.deps.pool,
+        this.deps.events,
+        run.id,
+        this.deps.config.maxEventBytes,
+        {
+          status: "failed",
+          reason: "dispatch_timeout",
+          summary: null,
+          branch: null,
+          pullRequest: null,
+          artifacts: [],
+          error: "Runner did not connect before the dispatch timeout",
+        },
+      ).catch(() => ({ event: null }));
+      if (!finalized.event) continue;
+      finalizedCount += 1;
+      await this.deps.runs
+        .updateDispatchState(run.id, "failed", "Runner did not connect before the dispatch timeout")
+        .catch(() => undefined);
+      if (run.dispatchRequestId !== null) {
+        await this.deps.dispatch
+          .markState(run.dispatchRequestId, "failed", "dispatch_timeout")
+          .catch(() => undefined);
+      }
+      await this.deps.audit.recordBestEffort({
+        actor: { type: "system", login: "dispatch_timeout" },
+        runId: run.id,
+        action: "run_dispatch_timeout",
+        target: run.id,
+        result: "failure",
+        details: { reason: "dispatch_timeout" },
+      });
+      this.deps.metrics.inc("run_dispatch_timeouts_total");
+    }
+    return finalizedCount;
+  }
+}
