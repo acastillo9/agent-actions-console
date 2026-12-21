@@ -102,6 +102,15 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/RUN_ARTIFACT_DIR:\s*\$\{\{\s*runner\.temp\s*\}\}\/runner-artifacts/);
     // Phase 2 never pushes or opens PRs automatically.
     expect(workflow).not.toMatch(/git\s+push|gh\s+pr\s+create|pulls/);
+    expect(workflow).toContain(
+      '--extension "${COMPANION_EXTENSION}"',
+    );
+    expect(workflow).toContain(
+      'COMPANION_EXTENSION="${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"',
+    );
+    // Finish publishing stays disabled by default in the trusted read-only workflow.
+    expect(workflow).not.toContain("--allow-finish-publish");
+    expect(workflow).not.toContain("RUN_FINISH_PUBLISH_ENABLED");
   });
 });
 

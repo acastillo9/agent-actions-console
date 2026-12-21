@@ -119,6 +119,8 @@ importers:
         specifier: 8.4.4
         version: 8.4.4(@types/node@24.19.5)(esbuild@0.28.2)(tsx@4.23.16)
 
+  packages/pi-extension: {}
+
   packages/protocol:
     dependencies:
       zod:

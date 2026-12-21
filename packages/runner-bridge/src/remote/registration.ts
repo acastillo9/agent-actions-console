@@ -37,6 +37,7 @@ export interface RemoteConfigInput {
   outboxMaxEvents?: number;
   outboxMaxBytes?: number;
   settleTimeoutMs?: number;
+  finishPublishEnabled?: boolean;
 }
 
 export interface RemoteRunnerConfig {
@@ -53,6 +54,7 @@ export interface RemoteRunnerConfig {
   artifactDir: string;
   finalAckTimeoutMs: number;
   settleTimeoutMs: number;
+  finishPublishEnabled: boolean;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -65,6 +67,7 @@ const DEFAULTS = {
   inactivityTimeoutMs: 30 * 60 * 1_000,
   finalAckTimeoutMs: 15_000,
   settleTimeoutMs: 15_000,
+  finishPublishEnabled: false,
 } as const;
 
 function requireString(name: string, value: string | undefined): string {
@@ -94,6 +97,13 @@ function parsePositiveIntEnv(name: string, value: string | undefined): number | 
   if (parsed === undefined) return undefined;
   if (parsed < 1) throw new RemoteConfigError(`${name} must be a positive integer`);
   return parsed;
+}
+
+function parseBooleanEnv(name: string, value: string | undefined): boolean | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (value === "1" || value === "true") return true;
+  if (value === "0" || value === "false") return false;
+  throw new RemoteConfigError(`${name} must be true or false`);
 }
 
 export function normalizeControlPlaneUrl(
@@ -317,6 +327,11 @@ export function createRemoteConfig(
       ? resolve(baseDir, artifactDirInput)
       : resolve(baseDir, ".agent-actions-console", "artifacts");
 
+  const finishPublishEnabled =
+    input.finishPublishEnabled ??
+    parseBooleanEnv("RUN_FINISH_PUBLISH_ENABLED", env.RUN_FINISH_PUBLISH_ENABLED) ??
+    DEFAULTS.finishPublishEnabled;
+
   return {
     controlPlaneUrl,
     runnerSocketUrl,
@@ -331,6 +346,7 @@ export function createRemoteConfig(
     artifactDir,
     finalAckTimeoutMs,
     settleTimeoutMs,
+    finishPublishEnabled,
   };
 }
 
@@ -383,6 +399,10 @@ export function splitRemoteArgv(argv: string[]): {
     const arg = argv[i];
     if (arg === undefined) continue;
     if (arg === "--remote") continue;
+    if (arg === "--allow-finish-publish") {
+      input.finishPublishEnabled = true;
+      continue;
+    }
     let flag = arg;
     let inlineValue: string | undefined;
     const equals = arg.indexOf("=");

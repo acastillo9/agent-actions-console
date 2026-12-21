@@ -6,6 +6,7 @@ import {
   ConfigError,
   buildPiArgs,
   createBridgeConfig,
+  getUsage,
   loadConfigFromArgv,
 } from "../src/config.js";
 
@@ -131,5 +132,39 @@ describe("bridge config", () => {
     const config = createBridgeConfig({ cwd: base, piBin: "./fake-pi" }, base);
     expect(config.piBin).toBe(bin);
     expect(createBridgeConfig({ cwd: base, piBin: "pi" }, base).piBin).toBe("pi");
+  });
+
+  it("configures execution mode, explicit finish publishing, and companion detection", () => {
+    const base = makeTempDir();
+    const companionDir = join(base, "pi-extension");
+    mkdirSync(companionDir);
+    const companion = join(companionDir, "index.ts");
+    writeFileSync(companion, "export default function () {}\n");
+
+    const defaults = createBridgeConfig({ cwd: base }, base);
+    expect(defaults.executionMode).toBe("inline");
+    expect(defaults.finishPublishEnabled).toBe(false);
+    expect(defaults.companionExtensionConfigured).toBe(false);
+    expect(getUsage()).toContain("--allow-finish-publish");
+    expect(getUsage()).toContain("--execution-mode");
+
+    const companionConfig = createBridgeConfig(
+      { cwd: base, executionMode: "subagent", finishPublishEnabled: true, extensions: [companion] },
+      base,
+    );
+    expect(companionConfig.executionMode).toBe("subagent");
+    expect(companionConfig.finishPublishEnabled).toBe(true);
+    expect(companionConfig.companionExtensionConfigured).toBe(true);
+    expect(() => createBridgeConfig({ cwd: base, executionMode: "detached" }, base)).toThrow(
+      ConfigError,
+    );
+
+    const argvConfig = loadConfigFromArgv(
+      ["--cwd", base, "--execution-mode", "subagent", "--allow-finish-publish", "--extension", companion],
+      base,
+    );
+    expect(argvConfig.executionMode).toBe("subagent");
+    expect(argvConfig.finishPublishEnabled).toBe(true);
+    expect(argvConfig.companionExtensionConfigured).toBe(true);
   });
 });

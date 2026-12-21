@@ -111,6 +111,12 @@ export class RemoteRunner {
       config: this.bridgeConfig,
       runId,
       env: this.env,
+      workflow: {
+        detachedCi: true,
+        executionMode: this.remoteConfig.registration.executionMode ?? "inline",
+        finishPublishEnabled: this.remoteConfig.finishPublishEnabled,
+        companionConfigured: this.bridgeConfig.companionExtensionConfigured,
+      },
       onShutdownRequested: () => {
         void this.handleShutdownRequested();
       },

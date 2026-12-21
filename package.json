@@ -14,13 +14,16 @@
     "start:bridge": "node packages/runner-bridge/dist/cli.js",
     "start:control-plane": "node apps/control-plane/dist/cli.js",
     "lint": "eslint .",
-    "typecheck": "tsc -b packages/protocol packages/runner-bridge apps/control-plane && tsc -p apps/web/tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "typecheck": "tsc -b packages/protocol packages/runner-bridge apps/control-plane && tsc -p packages/pi-extension/tsconfig.json --noEmit && tsc -p apps/web/tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:e2e": "pnpm --filter @agent-actions-console/web test:e2e",
     "test:control-plane": "pnpm --filter control-plane test",
     "test:remote": "pnpm --filter runner-bridge test:remote",
-    "live:smoke": "pnpm build && tsx scripts/live-smoke.ts"
+    "test:superpowers": "pnpm --filter runner-bridge test:superpowers",
+    "test:pi-extension": "pnpm --filter pi-extension test",
+    "live:smoke": "pnpm build && tsx scripts/live-smoke.ts",
+    "live:phase3": "pnpm build && tsx scripts/live-phase3.ts"
   },
   "devDependencies": {
     "@agent-actions-console/protocol": "workspace:*",

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -399,9 +400,410 @@ function runDefaultScenario(message: string): void {
   }, 15);
 }
 
+function emitToolStartEnd(
+  toolCallId: string,
+  toolName: string,
+  args: JsonRecord,
+  details: unknown,
+  isError = false,
+): void {
+  emit({ type: "tool_execution_start", toolCallId, toolName, args });
+  emit({
+    type: "tool_execution_end",
+    toolCallId,
+    toolName,
+    result: {
+      content: [{ type: "text", text: isError ? "error" : "ok" }],
+      details,
+    },
+    isError,
+    durationMs: 3,
+  });
+}
+
+function reportPhaseTool(
+  toolCallId: string,
+  report: {
+    phase: string;
+    status: string;
+    summary?: string | null;
+    artifactPath?: string;
+    pullRequestUrl?: string;
+    branch?: string;
+    commit?: string;
+  },
+): void {
+  emitToolStartEnd(toolCallId, "report_superpowers_phase", report, {
+    kind: "phase_report",
+    acknowledged: true,
+    report: {
+      phase: report.phase,
+      status: report.status,
+      summary: report.summary ?? null,
+      ...(report.artifactPath !== undefined ? { artifactPath: report.artifactPath } : {}),
+      ...(report.pullRequestUrl !== undefined ? { pullRequestUrl: report.pullRequestUrl } : {}),
+      ...(report.branch !== undefined ? { branch: report.branch } : {}),
+      ...(report.commit !== undefined ? { commit: report.commit } : {}),
+    },
+  });
+}
+
+function reportVerificationTool(
+  toolCallId: string,
+  report: { command: string; suite?: string; outcome: string; evidence: string },
+): void {
+  emitToolStartEnd(toolCallId, "report_verification", report, {
+    kind: "verification_report",
+    independentlyVerified: false,
+    report: {
+      command: report.command,
+      suite: report.suite ?? null,
+      outcome: report.outcome,
+      evidence: report.evidence,
+    },
+  });
+}
+
+function writeWorkspaceFile(relativePath: string, content: string): void {
+  const fullPath = join(process.cwd(), ...relativePath.split("/"));
+  mkdirSync(join(fullPath, ".."), { recursive: true });
+  writeFileSync(fullPath, content);
+}
+
+function dialogValueOf(response: JsonRecord): string | null {
+  if (response.cancelled === true) return null;
+  if (typeof response.value === "string") return response.value;
+  if (typeof response.confirmed === "boolean") return String(response.confirmed);
+  return null;
+}
+
+function runPhase3Scenario(message: string): void {
+  emitUserMessage(message);
+  emit({ type: "agent_start" });
+  streaming = true;
+  const timestamp = nextTimestamp();
+  beginAssistant(timestamp);
+  emitDelta("Starting supervised Superpowers workflow. ");
+  const run: ActiveRun = {
+    token: ++runToken,
+    interval: null,
+    timers: [],
+    assistantTimestamp: timestamp,
+    assistantText: "Starting supervised Superpowers workflow. ",
+  };
+  activeRun = run;
+  const fail = (text: string): void => {
+    emitDelta(text);
+    run.assistantText += text;
+    endAssistant(timestamp, run.assistantText);
+    activeRun = null;
+    settle(false);
+  };
+  void (async () => {
+    const designPath = "docs/superpowers/specs/2026-12-20-demo-design.md";
+    const planPath = "docs/superpowers/plans/2026-12-20-demo-plan.md";
+    const ledgerPath = ".superpowers/sdd/demo-plan/progress.md";
+    writeWorkspaceFile(
+      designPath,
+      [
+        "# Demo design",
+        "",
+        "Add a greeting flag without changing defaults.",
+        "",
+        '<img src=x onerror="window.__xss=1">',
+        "![remote](https://example.com/remote.png)",
+        "[danger](javascript:alert(1))",
+        "",
+      ].join("\n"),
+    );
+    emitToolStartEnd("tc-phase-write-1", "write", { path: designPath }, {});
+    reportPhaseTool("tc-phase-report-1", {
+      phase: "brainstorming",
+      status: "active",
+      summary: "Clarified greeting behavior",
+    });
+    reportPhaseTool("tc-phase-report-2", {
+      phase: "design_review",
+      status: "active",
+      summary: "Design ready for operator approval",
+      artifactPath: designPath,
+    });
+
+    // Design approval through a structured select dialog.
+    const designChoices = [
+      { label: "Approve design", approved: true },
+      { label: "Request changes", approved: false },
+    ];
+    const designToolArgs = {
+      kind: "design",
+      summary: "Approve the demo design",
+      artifactPath: designPath,
+      choices: designChoices,
+    };
+    emit({ type: "tool_execution_start", toolCallId: "tc-approval-design", toolName: "request_superpowers_approval", args: designToolArgs });
+    const designResponse = await requestDialog({
+      method: "select",
+      title: "Design approval: Approve the demo design",
+      options: designChoices.map((choice) => choice.label),
+    });
+    const designValue = dialogValueOf(designResponse);
+    const designApproved = designValue === "Approve design" && designResponse.cancelled !== true;
+    emit({
+      type: "tool_execution_end",
+      toolCallId: "tc-approval-design",
+      toolName: "request_superpowers_approval",
+      result: {
+        content: [{ type: "text", text: designApproved ? "Approved" : "Not approved" }],
+        details: {
+          kind: "approval",
+          approval: {
+            approvalKind: "design",
+            summary: "Approve the demo design",
+            artifactPath: designPath,
+            choices: designChoices.map((choice) => ({ ...choice, approved: choice.approved === true })),
+            dialog: "select",
+            outcome: designApproved ? "approved" : designResponse.cancelled ? "cancelled" : "answered",
+            selectedChoice: designValue,
+            approved: designApproved,
+            cancelled: designResponse.cancelled === true,
+            timedOut: false,
+          },
+        },
+      },
+      isError: false,
+    });
+    if (!designApproved) {
+      fail("Design was not approved; stopping.");
+      return;
+    }
+    reportPhaseTool("tc-phase-report-3", {
+      phase: "design_review",
+      status: "completed",
+      summary: "Operator approved the design",
+      artifactPath: designPath,
+    });
+
+    writeWorkspaceFile(
+      planPath,
+      [
+        "# Demo implementation plan",
+        "",
+        "### Task 1",
+        "- [ ] Add greeting flag",
+        "### Task 2",
+        "- [x] Document greeting flag",
+        "- [q] malformed checkbox line",
+        "- [ ] Duplicate task title",
+        "- [ ] Duplicate task title",
+        "",
+      ].join("\n"),
+    );
+    emitToolStartEnd("tc-phase-write-2", "write", { path: planPath }, {});
+    reportPhaseTool("tc-phase-report-4", {
+      phase: "plan_review",
+      status: "active",
+      summary: "Plan ready for approval",
+      artifactPath: planPath,
+    });
+
+    const planChoices = [
+      { label: "Approve plan", approved: true },
+      { label: "Request changes", approved: false },
+    ];
+    emit({ type: "tool_execution_start", toolCallId: "tc-approval-plan", toolName: "request_superpowers_approval", args: { kind: "plan", summary: "Approve demo plan", artifactPath: planPath, choices: planChoices } });
+    const planResponse = await requestDialog({
+      method: "select",
+      title: "Plan approval: Approve demo plan",
+      options: planChoices.map((choice) => choice.label),
+    });
+    const planValue = dialogValueOf(planResponse);
+    const planApproved = planValue === "Approve plan" && planResponse.cancelled !== true;
+    emit({
+      type: "tool_execution_end",
+      toolCallId: "tc-approval-plan",
+      toolName: "request_superpowers_approval",
+      result: {
+        content: [{ type: "text", text: planApproved ? "Approved" : "Not approved" }],
+        details: {
+          kind: "approval",
+          approval: {
+            approvalKind: "plan",
+            summary: "Approve demo plan",
+            artifactPath: planPath,
+            choices: planChoices.map((choice) => ({ ...choice, approved: choice.approved === true })),
+            dialog: "select",
+            outcome: planApproved ? "approved" : planResponse.cancelled ? "cancelled" : "answered",
+            selectedChoice: planValue,
+            approved: planApproved,
+            cancelled: planResponse.cancelled === true,
+            timedOut: false,
+          },
+        },
+      },
+      isError: false,
+    });
+    if (!planApproved) {
+      fail("Plan was not approved; stopping.");
+      return;
+    }
+
+    // Execution mode choice (chat/dialog fallback; inline baseline).
+    const execResponse = await requestDialog({
+      method: "select",
+      title: "Choose execution mode",
+      options: ["Execute inline", "Request subagent execution"],
+    });
+    const execValue = dialogValueOf(execResponse);
+    if (execValue === "Request subagent execution") {
+      reportPhaseTool("tc-phase-report-exec-note", {
+        phase: "execution",
+        status: "blocked",
+        summary: "Subagent execution requested but no subagent tool is available",
+      });
+    }
+    reportPhaseTool("tc-phase-report-5", {
+      phase: "execution",
+      status: "active",
+      summary: "Executing plan inline",
+      artifactPath: planPath,
+    });
+
+    writeWorkspaceFile(
+      ledgerPath,
+      [
+        `# SDD ledger — plan: ${planPath}`,
+        "Task 1: complete (commits abc1234..def5678, tests: node --test greeting.test.mjs → exit 0 — 1 passed (log: task-1-tests.log))",
+        "Task 1: parked — Minor naming nit — Ruling: keep public name",
+        "Final: minor (deferred): Add more examples",
+        "Task 2: malformed ledger line without keyword",
+        "",
+      ].join("\n"),
+    );
+    emitToolStartEnd("tc-phase-write-3", "write", { path: ledgerPath }, {});
+    reportPhaseTool("tc-phase-report-6", {
+      phase: "review",
+      status: "active",
+      summary: "Reviewing the inline implementation",
+      artifactPath: ledgerPath,
+    });
+
+    // Agent-reported verification and an observed test command result.
+    reportVerificationTool("tc-verify-reported", {
+      command: "node --test greeting.test.mjs",
+      outcome: "passed",
+      evidence: "1 test passed (agent-reported summary)",
+    });
+    emit({ type: "tool_execution_start", toolCallId: "tc-bash-test", toolName: "bash", args: { command: "node --test greeting.test.mjs" } });
+    emit({
+      type: "tool_execution_end",
+      toolCallId: "tc-bash-test",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "# pass 1\n" }], details: {} },
+      isError: false,
+      durationMs: 12,
+    });
+
+    reportPhaseTool("tc-phase-report-7", {
+      phase: "finishing",
+      status: "waiting_for_approval",
+      summary: "Waiting for explicit finish decision",
+    });
+
+    const finishChoices = [
+      { label: "Push branch and create pull request", approved: true },
+      { label: "Keep branch (no push)", approved: false },
+    ];
+    emit({ type: "tool_execution_start", toolCallId: "tc-approval-finish", toolName: "request_superpowers_approval", args: { kind: "finish", summary: "Approve finish action", choices: finishChoices } });
+    const finishTimeout = message.includes("phase3-timeout") ? 100 : undefined;
+    const finishResponse = await requestDialog(
+      {
+        method: "select",
+        title: "Finish approval: Approve finish action",
+        options: finishChoices.map((choice) => choice.label),
+        ...(finishTimeout !== undefined ? { timeout: finishTimeout } : {}),
+      },
+      finishTimeout,
+    );
+    const finishValue = dialogValueOf(finishResponse);
+    const finishCancelled = finishResponse.cancelled === true;
+    const finishPush = finishValue === "Push branch and create pull request" && !finishCancelled;
+    const finishKeep = finishValue === "Keep branch (no push)" && !finishCancelled;
+    const finishOutcome = finishCancelled
+      ? finishTimeout !== undefined
+        ? "expired"
+        : "cancelled"
+      : finishPush
+        ? "approved"
+        : finishKeep
+          ? "answered"
+          : "unknown";
+    emit({
+      type: "tool_execution_end",
+      toolCallId: "tc-approval-finish",
+      toolName: "request_superpowers_approval",
+      result: {
+        content: [{ type: "text", text: `Finish: ${finishOutcome}` }],
+        details: {
+          kind: "approval",
+          approval: {
+            approvalKind: "finish",
+            summary: "Approve finish action",
+            choices: finishChoices.map((choice) => ({ ...choice, approved: choice.approved === true })),
+            dialog: "select",
+            outcome: finishOutcome,
+            selectedChoice: finishValue,
+            approved: finishPush,
+            cancelled: finishCancelled && finishOutcome === "cancelled",
+            timedOut: finishOutcome === "expired",
+          },
+        },
+      },
+      isError: false,
+    });
+    if (finishPush) {
+      reportPhaseTool("tc-phase-report-8", {
+        phase: "complete",
+        status: "completed",
+        summary: "Finish approved; branch pushed and PR opened",
+        pullRequestUrl: "https://github.com/acme/target/pull/7",
+      });
+      emitDelta("Finish approved: pushed branch and created pull request. ");
+      run.assistantText += "Finish approved: pushed branch and created pull request. ";
+    } else if (finishKeep) {
+      reportPhaseTool("tc-phase-report-8", {
+        phase: "complete",
+        status: "completed",
+        summary: "Finish: kept branch without push",
+      });
+      emitDelta("Finish: keeping branch without pushing. ");
+      run.assistantText += "Finish: keeping branch without pushing. ";
+    } else {
+      reportPhaseTool("tc-phase-report-8", {
+        phase: "finishing",
+        status: "blocked",
+        summary: `Finish not approved (${finishOutcome}); nothing pushed`,
+      });
+      emitDelta("Finish was not approved; nothing was pushed. ");
+      run.assistantText += "Finish was not approved; nothing was pushed. ";
+    }
+    emit({
+      type: "message_update",
+      usage: { cost: { total: 0.0123 } },
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "" },
+    });
+    endAssistant(timestamp, run.assistantText);
+    activeRun = null;
+    settle(false);
+  })();
+}
+
 function startScenario(message: string, rawEmitMalformed: boolean): void {
   if (rawEmitMalformed) {
     emitRaw("this line is not json\n");
+  }
+  if (message.includes("phase3")) {
+    runPhase3Scenario(message);
+    return;
   }
   if (message.includes("long")) {
     runLongScenario(message);

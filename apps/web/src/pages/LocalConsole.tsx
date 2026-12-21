@@ -39,6 +39,12 @@ export function LocalConsole() {
       state={state}
       sendCommand={sendCommand}
       socketReady={socketReady}
+      headerInfo={{
+        runId: state.runId,
+        model: state.run.model,
+        status: state.run.status,
+        costUsd: state.run.costUsd ?? null,
+      }}
       connectionLabel="Bridge"
       shutdownLabel="Shutdown bridge"
     />

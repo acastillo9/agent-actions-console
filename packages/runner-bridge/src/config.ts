@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { EVENT_LIMITS, LIMITS } from "@agent-actions-console/protocol";
+import { EVENT_LIMITS, EXECUTION_MODES, LIMITS, type ExecutionMode } from "@agent-actions-console/protocol";
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -30,6 +30,9 @@ export interface BridgeConfig {
   startupTimeoutMs: number;
   replayBufferEvents: number;
   replayBufferBytes: number;
+  executionMode: ExecutionMode;
+  finishPublishEnabled: boolean;
+  companionExtensionConfigured: boolean;
 }
 
 export interface BridgeConfigInput {
@@ -51,6 +54,9 @@ export interface BridgeConfigInput {
   startupTimeoutMs?: number;
   replayBufferEvents?: number;
   replayBufferBytes?: number;
+  executionMode?: string;
+  finishPublishEnabled?: boolean;
+  companionExtensionConfigured?: boolean;
 }
 
 const DEFAULTS = {
@@ -62,7 +68,16 @@ const DEFAULTS = {
   startupTimeoutMs: 10_000,
   replayBufferEvents: EVENT_LIMITS.maxReplayEvents,
   replayBufferBytes: EVENT_LIMITS.maxReplayBytes,
+  executionMode: "inline" as ExecutionMode,
+  finishPublishEnabled: false,
 } as const;
+
+/** Detects whether the configured extensions include our companion package. */
+export function detectCompanionExtension(extensions: string[]): boolean {
+  return extensions.some((extension) =>
+    /(?:^|[\\/])pi-extension(?:[\\/]|$)|packages[\\/]pi-extension/i.test(extension),
+  );
+}
 
 function requireInteger(name: string, value: number, min: number, max: number): number {
   if (!Number.isInteger(value) || value < min || value > max) {
@@ -156,6 +171,12 @@ export function createBridgeConfig(
   const extensions = (input.extensions ?? []).map((spec) => resolveExtension(baseDir, spec));
   const skills = (input.skills ?? []).map((spec) => resolveSkill(baseDir, spec));
 
+  const executionModeInput = input.executionMode ?? DEFAULTS.executionMode;
+  if (!(EXECUTION_MODES as readonly string[]).includes(executionModeInput)) {
+    throw new ConfigError(`executionMode must be one of: ${EXECUTION_MODES.join(", ")}`);
+  }
+  const executionMode = executionModeInput as ExecutionMode;
+
   const webDir =
     input.webDir === undefined
       ? undefined
@@ -211,6 +232,10 @@ export function createBridgeConfig(
       256,
       64 * 1024 * 1024,
     ),
+    executionMode,
+    finishPublishEnabled: input.finishPublishEnabled === true,
+    companionExtensionConfigured:
+      input.companionExtensionConfigured ?? detectCompanionExtension(extensions),
   };
 
   const provider = optionalToken("provider", input.provider);
@@ -264,6 +289,7 @@ const VALUE_FLAGS = new Map<string, keyof BridgeConfigInput>([
   ["--startup-timeout-ms", "startupTimeoutMs"],
   ["--replay-buffer-events", "replayBufferEvents"],
   ["--replay-buffer-bytes", "replayBufferBytes"],
+  ["--execution-mode", "executionMode"],
 ]);
 
 const NUMERIC_FLAGS = new Set<keyof BridgeConfigInput>([
@@ -301,6 +327,8 @@ Options:
   --startup-timeout-ms <ms>     Pi startup state timeout (default: ${DEFAULTS.startupTimeoutMs})
   --replay-buffer-events <n>    Replay buffer max events (default: ${DEFAULTS.replayBufferEvents})
   --replay-buffer-bytes <n>     Replay buffer max bytes (default: ${DEFAULTS.replayBufferBytes})
+  --execution-mode <mode>       Workflow execution mode metadata: inline|subagent (default: inline)
+  --allow-finish-publish        Explicitly allow finish Push/create PR options (default: disabled)
   --help                        Show this help
 
 Limits: command <= ${LIMITS.maxCommandBytes} bytes, message <= ${LIMITS.maxMessageChars} chars.
@@ -318,6 +346,10 @@ export function loadConfigFromArgv(
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === undefined) continue;
+    if (arg === "--allow-finish-publish") {
+      input.finishPublishEnabled = true;
+      continue;
+    }
     if (!arg.startsWith("--")) {
       throw new ConfigError(`Unexpected positional argument: ${arg}`);
     }

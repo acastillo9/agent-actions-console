@@ -25,6 +25,7 @@ export interface OutcomeWithoutArtifacts {
   reason: string;
   summary: string | null;
   branch: string | null;
+  commit?: string | null;
   pullRequest: RunFinalizedPayload["pullRequest"];
   error: string | null;
 }
@@ -35,6 +36,13 @@ function boundedSummary(snapshot: FinalSnapshot | null): string | null {
   return text.length > RELAY_LIMITS.maxSummaryChars
     ? `${text.slice(0, RELAY_LIMITS.maxSummaryChars - 12)}…[truncated]`
     : text;
+}
+
+function boundedBranch(branch: string | null): string | null {
+  if (branch === null) return null;
+  const trimmed = branch.trim();
+  if (trimmed.length === 0) return null;
+  return trimmed.slice(0, RELAY_LIMITS.maxBranchChars);
 }
 
 export function classifyNormalOutcome(
@@ -282,13 +290,29 @@ export class LifecycleController {
   ): BridgeEventFor<"run_finalized"> | null {
     if (this.finalized) return null;
     this.dispose();
+    let finishMetadata: {
+      branch: string | null;
+      commit: string | null;
+      pullRequest: RunFinalizedPayload["pullRequest"];
+    } | null = null;
+    try {
+      finishMetadata = this.run.getFinishMetadata();
+    } catch {
+      finishMetadata = null;
+    }
+    const effectiveOutcome: OutcomeWithoutArtifacts = {
+      ...outcome,
+      branch: outcome.branch ?? boundedBranch(finishMetadata?.branch ?? null),
+      commit: outcome.commit ?? finishMetadata?.commit ?? null,
+      pullRequest: outcome.pullRequest ?? finishMetadata?.pullRequest ?? null,
+    };
     let artifacts: RunFinalizedPayload["artifacts"] = [];
     try {
       const written = writeRunArtifacts({
         artifactDir: this.artifactDir,
         runId: this.run.runId,
         outcome: {
-          ...outcome,
+          ...effectiveOutcome,
           artifacts: [],
           messageCount: this.snapshot?.messageCount,
           sessionId: this.snapshot?.sessionId ?? null,
@@ -304,13 +328,14 @@ export class LifecycleController {
       );
     }
     const payload: RunFinalizedPayload = {
-      status: outcome.status,
-      reason: outcome.reason,
-      summary: outcome.summary,
-      branch: outcome.branch,
-      pullRequest: outcome.pullRequest,
+      status: effectiveOutcome.status,
+      reason: effectiveOutcome.reason,
+      summary: effectiveOutcome.summary,
+      branch: effectiveOutcome.branch,
+      commit: effectiveOutcome.commit ?? null,
+      pullRequest: effectiveOutcome.pullRequest,
       artifacts,
-      error: outcome.error,
+      error: effectiveOutcome.error,
       ...(this.snapshot !== null
         ? {
             messageCount: this.snapshot.messageCount,

@@ -10,6 +10,8 @@ import type {
   RunFinalizedPayload,
   RunStatePayload,
   RunStatus,
+  WorkflowArtifactSnapshot,
+  WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
@@ -122,6 +124,8 @@ export interface RunUiState {
   runFinalized: (RunFinalizedPayload & { timestamp: string }) | null;
   lastReplayGap: ReplayGapPayload | null;
   lastEventAt: string | null;
+  workflowProjection: WorkflowProjectionSnapshot | null;
+  workflowArtifacts: Record<string, WorkflowArtifactSnapshot>;
 }
 
 export function emptyRunState(cwd = ""): RunStatePayload {
@@ -162,6 +166,8 @@ function initialState(): RunUiState {
     runFinalized: null,
     lastReplayGap: null,
     lastEventAt: null,
+    workflowProjection: null,
+    workflowArtifacts: {},
   };
 }
 
@@ -665,6 +671,32 @@ export class RunStore {
             ...(event.payload.error !== null ? { lastError: event.payload.error } : {}),
           },
         });
+        return;
+      }
+      case "workflow_report": {
+        this.commit(base);
+        return;
+      }
+      case "workflow_projection": {
+        this.commit({ ...base, workflowProjection: event.payload });
+        return;
+      }
+      case "workflow_artifact": {
+        const artifacts = {
+          ...this.state.workflowArtifacts,
+          [event.payload.path]: event.payload,
+        };
+        const keys = Object.keys(artifacts);
+        if (keys.length > 64) {
+          const oldest = keys
+            .sort(
+              (a, b) =>
+                (artifacts[a]?.observedAt ?? "").localeCompare(artifacts[b]?.observedAt ?? ""),
+            )
+            .slice(0, keys.length - 64);
+          for (const key of oldest) delete artifacts[key];
+        }
+        this.commit({ ...base, workflowArtifacts: artifacts });
         return;
       }
       case "connection_state":

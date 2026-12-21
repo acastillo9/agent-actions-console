@@ -18,8 +18,13 @@ import {
   type ExtensionUiRequestPayload,
   type QueueSnapshot,
   type RunFinalizedPayload,
+  type RunPullRequestRef,
   type RunStatePayload,
   type StreamingMode,
+  type WorkflowArtifactSnapshot,
+  type WorkflowCapabilities,
+  type WorkflowProjectionSnapshot,
+  type WorkflowReportPayload,
 } from "@agent-actions-console/protocol";
 import {
   PiCommandError,
@@ -45,11 +50,40 @@ import {
   type CommandClientContext,
   type CommandHost,
 } from "./commands.js";
+import {
+  collectGitDiffSnapshot,
+  collectKnownArtifactSnapshots,
+  snapshotsEquivalent,
+} from "./superpowers/artifact-collector.js";
+import {
+  detectCapabilityTool,
+  detectObservedVerification,
+  makeObservedVerificationReport,
+  parseCompanionToolEnd,
+  parseCompanionToolStart,
+  type PendingCompanionCall,
+} from "./superpowers/companion.js";
+import {
+  buildWorkflowProjection,
+  defaultWorkflowCapabilities,
+  workflowProjectionSignature,
+} from "./superpowers/projector.js";
+
+const ARTIFACT_REFRESH_TOOLS = new Set([
+  "write",
+  "edit",
+  "bash",
+  "powershell",
+  "apply_patch",
+  "write_file",
+  "create_file",
+]);
 
 export interface RunOptions {
   config: BridgeConfig;
   runId?: string;
   env?: NodeJS.ProcessEnv;
+  workflow?: Partial<WorkflowCapabilities>;
   onShutdownRequested?: () => void;
   /**
    * Optional hook run before LocalRun closes Pi. Remote runners use it to
@@ -134,6 +168,13 @@ export class LocalRun implements CommandHost {
   private toolCounter = 0;
   private settledCount = 0;
   private shutdownCompleted = false;
+  private readonly workflowCapabilities: WorkflowCapabilities;
+  private readonly workflowSnapshots = new Map<string, WorkflowArtifactSnapshot>();
+  private readonly pendingCompanionCalls = new Map<string, PendingCompanionCall>();
+  private readonly pendingToolCalls = new Map<string, { toolName: string; args: unknown }>();
+  private lastWorkflowProjection: WorkflowProjectionSnapshot | null = null;
+  private lastWorkflowSignature: string | null = null;
+  private pendingCostUsd: number | null | undefined = undefined;
 
   constructor(options: RunOptions) {
     this.config = options.config;
@@ -146,6 +187,18 @@ export class LocalRun implements CommandHost {
     if (options.beforeShutdown !== undefined) {
       this.beforeShutdown = options.beforeShutdown;
     }
+    this.workflowCapabilities = defaultWorkflowCapabilities({
+      detachedCi: options.workflow?.detachedCi ?? false,
+      finishPublishEnabled:
+        options.workflow?.finishPublishEnabled ?? this.config.finishPublishEnabled ?? false,
+      executionMode: options.workflow?.executionMode ?? this.config.executionMode ?? "inline",
+      companionConfigured:
+        options.workflow?.companionConfigured ??
+        this.config.companionExtensionConfigured ??
+        false,
+      subagentAvailable: options.workflow?.subagentAvailable ?? false,
+      taskToolAvailable: options.workflow?.taskToolAvailable ?? false,
+    });
 
     this.eventLog = new EventLog({
       maxEvents: this.config.replayBufferEvents,
@@ -206,6 +259,39 @@ export class LocalRun implements CommandHost {
 
   eventsSnapshot(): BridgeEvent[] {
     return this.eventLog.allEvents();
+  }
+
+  /**
+   * Rebuilds the workflow projection from durable events without mutating
+   * history. Used by tests and final metadata collection.
+   */
+  getWorkflowProjection(): WorkflowProjectionSnapshot {
+    const snapshot = buildWorkflowProjection(this.eventsSnapshot(), this.workflowCapabilities);
+    this.lastWorkflowProjection = snapshot;
+    return snapshot;
+  }
+
+  /**
+   * Refreshes artifacts at the finalization boundary and returns observed
+   * finish metadata (branch/PR) for run_finalized.
+   */
+  getFinishMetadata(): {
+    branch: string | null;
+    commit: string | null;
+    pullRequest: RunPullRequestRef | null;
+  } {
+    this.refreshWorkflowArtifacts();
+    const projection = this.getWorkflowProjection();
+    // Only surface branch/PR metadata in run_finalized after an explicit finish
+    // decision; cancelled/unselected runs never imply a branch or PR was made.
+    if (projection.finish.selectedChoice === null) {
+      return { branch: null, commit: null, pullRequest: null };
+    }
+    return {
+      branch: projection.finish.branch,
+      commit: projection.finish.commit,
+      pullRequest: projection.finish.pullRequest,
+    };
   }
 
   async waitForSettled(timeoutMs: number): Promise<boolean> {
@@ -294,6 +380,9 @@ export class LocalRun implements CommandHost {
    * once, after final state has been collected.
    */
   emitRunFinalized(payload: RunFinalizedPayload): BridgeEventFor<"run_finalized"> {
+    // Capture the final artifact/diff revision before the terminal event so
+    // history stays append-only and run_finalized remains the last event.
+    this.refreshWorkflowArtifacts();
     return this.appendEvent("run_finalized", payload);
   }
 
@@ -365,6 +454,7 @@ export class LocalRun implements CommandHost {
         queue: this.session.getQueue(),
         lastError: null,
       });
+      this.refreshWorkflowArtifacts();
       return {
         alreadyStarted: false,
         status: "ready",
@@ -480,6 +570,7 @@ export class LocalRun implements CommandHost {
       delete dialog.timer;
     }
     this.appendEvent("dialog_resolved", { requestId, resolution });
+    this.syncWorkflowProjection();
     this.syncPendingDialogs();
     return { requestId, resolution };
   }
@@ -875,6 +966,139 @@ export class LocalRun implements CommandHost {
     this.appendEvent("diagnostic", { level, source, message: bounded });
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 3 workflow projections, companion reports, and bounded artifacts
+  // -------------------------------------------------------------------------
+
+  private syncWorkflowProjection(): void {
+    const snapshot = buildWorkflowProjection(this.eventsSnapshot(), this.workflowCapabilities);
+    const signature = workflowProjectionSignature(snapshot);
+    if (signature === this.lastWorkflowSignature) return;
+    this.lastWorkflowSignature = signature;
+    this.lastWorkflowProjection = snapshot;
+    this.appendEvent("workflow_projection", snapshot);
+  }
+
+  private emitWorkflowReport(report: WorkflowReportPayload): void {
+    this.appendEvent("workflow_report", report);
+    this.syncWorkflowProjection();
+  }
+
+  private emitWorkflowArtifact(snapshot: WorkflowArtifactSnapshot): void {
+    this.appendEvent("workflow_artifact", snapshot);
+    this.syncWorkflowProjection();
+  }
+
+  private refreshWorkflowArtifacts(): void {
+    const timestamp = new Date().toISOString();
+    try {
+      const discovered = collectKnownArtifactSnapshots(this.config.cwd, {
+        env: this.redactEnv,
+        observedAt: timestamp,
+      });
+      for (const snapshot of discovered.snapshots) {
+        const previous = this.workflowSnapshots.get(snapshot.path);
+        if (snapshotsEquivalent(previous, snapshot)) continue;
+        this.workflowSnapshots.set(snapshot.path, snapshot);
+        this.emitWorkflowArtifact(snapshot);
+      }
+      const diff = collectGitDiffSnapshot(this.config.cwd, {
+        env: this.redactEnv,
+        observedAt: timestamp,
+      });
+      if (diff !== null) {
+        const previous = this.workflowSnapshots.get(diff.path);
+        if (!snapshotsEquivalent(previous, diff)) {
+          this.workflowSnapshots.set(diff.path, diff);
+          this.emitWorkflowArtifact(diff);
+        }
+      }
+    } catch {
+      // Artifact discovery is bounded and best-effort; it never breaks Pi.
+    }
+  }
+
+  private handleWorkflowToolStart(
+    toolCallId: string,
+    toolName: string,
+    args: unknown,
+  ): void {
+    if (detectCapabilityTool(toolName) !== null) {
+      // tool_start has already been appended by the caller; refresh projection
+      // so observed subagent/task capabilities surface immediately.
+      this.syncWorkflowProjection();
+    }
+    this.pendingToolCalls.set(toolCallId, { toolName, args });
+    if (this.pendingToolCalls.size > 512) {
+      const oldest = this.pendingToolCalls.keys().next();
+      if (!oldest.done) this.pendingToolCalls.delete(oldest.value);
+    }
+    const companion = parseCompanionToolStart(toolName, toolCallId, args);
+    if (companion !== null) {
+      this.pendingCompanionCalls.set(toolCallId, companion);
+      if (companion.tool === "request_superpowers_approval") {
+        this.emitWorkflowReport(companion.pendingReport);
+      }
+    }
+  }
+
+  private handleWorkflowToolEnd(
+    toolCallId: string,
+    toolName: string,
+    result: unknown,
+    isError: boolean,
+  ): void {
+    const generic = this.pendingToolCalls.get(toolCallId) ?? null;
+    this.pendingToolCalls.delete(toolCallId);
+    const companion = this.pendingCompanionCalls.get(toolCallId) ?? null;
+    this.pendingCompanionCalls.delete(toolCallId);
+    if (companion !== null) {
+      const report = parseCompanionToolEnd(companion, result, isError);
+      if (report !== null) this.emitWorkflowReport(report);
+    } else if (generic !== null) {
+      const observed = detectObservedVerification(toolName, generic.args);
+      if (observed !== null) {
+        this.emitWorkflowReport(
+          makeObservedVerificationReport(toolName, toolCallId, observed.command, isError),
+        );
+      }
+    }
+    if (ARTIFACT_REFRESH_TOOLS.has(toolName.toLowerCase())) {
+      this.refreshWorkflowArtifacts();
+    }
+  }
+
+  private captureUsageCost(event: PiSessionEvent): void {
+    const eventRecord = event as Record<string, unknown>;
+    const candidates: unknown[] = [eventRecord.usage];
+    const message = eventRecord.message;
+    if (typeof message === "object" && message !== null) {
+      candidates.push((message as Record<string, unknown>).usage);
+    }
+    for (const candidate of candidates) {
+      if (typeof candidate !== "object" || candidate === null) continue;
+      const cost = (candidate as Record<string, unknown>).cost;
+      if (typeof cost === "object" && cost !== null) {
+        const total = (cost as Record<string, unknown>).total;
+        if (typeof total === "number" && Number.isFinite(total) && total >= 0) {
+          this.pendingCostUsd = Math.min(total, 10_000_000);
+          return;
+        }
+      }
+      const totalCost = (candidate as Record<string, unknown>).totalCost;
+      if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
+        this.pendingCostUsd = Math.min(totalCost, 10_000_000);
+        return;
+      }
+    }
+  }
+
+  private flushCostState(): void {
+    if (this.pendingCostUsd === undefined) return;
+    if (this.state.costUsd === this.pendingCostUsd) return;
+    this.updateState({ costUsd: this.pendingCostUsd });
+  }
+
   private applyQueue(queue: QueueSnapshot): void {
     const normalized: QueueSnapshot = {
       steering: boundedStringArray(queue.steering, EVENT_LIMITS.maxQueueItemChars, this.redactEnv),
@@ -951,6 +1175,7 @@ export class LocalRun implements CommandHost {
   }
 
   private onPiEvent(event: PiSessionEvent): void {
+    this.captureUsageCost(event);
     switch (event.type) {
       case "message_start":
         this.handleMessageStart(event);
@@ -992,6 +1217,8 @@ export class LocalRun implements CommandHost {
         if (this.state.queue.steering.length > 0 || this.state.queue.followUp.length > 0) {
           this.applyQueue({ steering: [], followUp: [] });
         }
+        this.flushCostState();
+        this.refreshWorkflowArtifacts();
         break;
       }
       case "auto_retry_start":
@@ -1205,6 +1432,7 @@ export class LocalRun implements CommandHost {
       ...(errorMessage !== undefined ? { errorMessage } : {}),
       ...(boundedText.truncated || boundedThinking.truncated ? { truncated: true } : {}),
     });
+    this.flushCostState();
   }
 
   private handleToolStart(event: PiSessionEvent): void {
@@ -1212,6 +1440,7 @@ export class LocalRun implements CommandHost {
     const toolName = this.toolName(event.toolName);
     const args = redactValue(event.args ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
     this.appendEvent("tool_start", { toolCallId, toolName, args });
+    this.handleWorkflowToolStart(toolCallId, toolName, event.args ?? null);
   }
 
   private handleToolUpdate(event: PiSessionEvent): void {
@@ -1237,6 +1466,7 @@ export class LocalRun implements CommandHost {
       isError: event.isError === true,
       ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
     });
+    this.handleWorkflowToolEnd(toolCallId, toolName, event.result ?? null, event.isError === true);
   }
 
   private handleQueueUpdate(event: PiSessionEvent): void {
@@ -1352,6 +1582,7 @@ export class LocalRun implements CommandHost {
       this.pruneResolvedDialogs();
 
       this.appendEvent("extension_ui_request", payload);
+      this.syncWorkflowProjection();
       this.syncPendingDialogs();
       return;
     }

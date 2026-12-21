@@ -216,6 +216,7 @@ export function writeRunArtifacts(input: WriteRunArtifactsInput): WriteRunArtifa
     reason: redactString(input.outcome.reason, 128, env),
     summary: redactNullable(input.outcome.summary, RELAY_LIMITS.maxSummaryChars),
     branch: redactNullable(input.outcome.branch, RELAY_LIMITS.maxBranchChars),
+    commit: input.outcome.commit ?? null,
     pullRequest: input.outcome.pullRequest,
     error: redactNullable(input.outcome.error, RELAY_LIMITS.maxErrorChars),
     messageCount: input.snapshot?.messageCount ?? input.outcome.messageCount ?? 0,

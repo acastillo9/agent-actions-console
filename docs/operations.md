@@ -1,9 +1,12 @@
-# Operations — Phase 1 and Phase 2
+# Operations — Phase 1, Phase 2, and Phase 3
 
 Phase 1 provides a loopback-only bridge for supervising Pi + Superpowers. Phase 2 adds a private
 control plane with PostgreSQL durable history and an outbound runner relay for `workflow_dispatch`
-GitHub Actions jobs. It is a private proof of concept; static shared tokens are acceptable only in a
-private, access-controlled test environment and must not be exposed publicly.
+GitHub Actions jobs. Phase 3 adds the Superpowers-aware dashboard, bounded safe artifact/diff/task/
+review/verification views, workflow projections, and the companion Pi reporting/approval extension
+(loaded alongside the pinned Superpowers checkout). It remains a private proof of concept; static
+shared tokens are acceptable only in a private, access-controlled test environment and must not be
+exposed publicly. Phase 4 auth/OIDC/App-dispatch/HA is out of scope.
 
 ## Requirements
 
@@ -33,14 +36,22 @@ pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 ```
 
-Phase 2 gate commands (PostgreSQL must be reachable):
+Phase 2/3 gate commands (PostgreSQL must be reachable):
 
 ```bash
 pnpm --filter control-plane test
 pnpm --filter runner-bridge test:remote
+pnpm --filter runner-bridge test:superpowers
+pnpm --filter pi-extension test
 pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 ```
+
+The pinned-Pi companion contract test in `pnpm --filter pi-extension test` runs when Pi 1.10.0 is
+available (`pi --version`); it makes no paid model call and skips cleanly when Pi is absent. The
+Superpowers skill-load half runs only when the pinned local checkout exists (`.local/checkouts/
+superpowers` from `./scripts/prepare-superpowers.sh`). Playwright e2e requires ports 4317, 4318,
+and 4319 free (the Phase 3 fixture starts its own control-plane/runner on 4319).
 
 The root `pnpm test` also includes the control-plane and remote-runner unit tests; `pnpm
 test:integration` includes both the Phase 1 bridge suite and the control-plane/runner suite with
@@ -63,6 +74,8 @@ Run `node packages/runner-bridge/dist/cli.js --help` for the authoritative list.
 | `--session-dir` | `./.agent-actions-console/sessions` | Explicit Pi session directory (never `--no-session`) |
 | `--extension` | none | Repeatable. Local path or pinned `npm:`/`git:`/`https:` spec |
 | `--skill` | none | Repeatable local skill file/dir |
+| `--execution-mode` | `inline` | `inline` or `subagent` metadata; inline executing-plans is baseline |
+| `--allow-finish-publish` | off | Explicitly enables finish Push/PR options; disabled by default |
 | `--provider`, `--model` | none | Passed through to Pi |
 | `--session-name` | none | Passed to Pi `--name` |
 | `--web-dir` | none | Serve built `apps/web/dist` from `/` |
@@ -96,9 +109,17 @@ node packages/runner-bridge/dist/cli.js \
   --host 127.0.0.1 --port 4310 \
   --cwd /path/to/disposable-repo \
   --extension .local/checkouts/superpowers \
+  --extension packages/pi-extension/src/index.ts \
   --extension tests/fixtures/extensions/rpc-dialogs.ts \
   --web-dir apps/web/dist
 ```
+
+Load `packages/pi-extension/src/index.ts` alongside the pinned Superpowers checkout (Pi uses its
+temporary extension mechanism; no global Pi config is modified). The local bridge does not allow
+push/PR finish options unless `--allow-finish-publish` is explicitly passed; even then nothing is
+merged/discarded automatically and the companion guard requires an explicit approved finish dialog
+before `git push`/`gh pr create`. In local mode the dashboard offers a local merge option as metadata
+only; detached CI never offers local merge.
 
 Relative `--cwd`, extension/skill paths, `--pi-bin` path-like values, and `--web-dir` resolve from
 the CLI process working directory. The Phase 1 console UI remains available when served directly by
@@ -212,6 +233,7 @@ Remote flags (env alternatives in parentheses; secrets are read from environment
 | `--objective` / `RUN_OBJECTIVE` | none | Bounded 16,000-char initial objective metadata |
 | `--model` / `RUN_MODEL` | none | Allowlisted model passed to Pi |
 | `--execution-mode` / `RUN_EXECUTION_MODE` | none | `inline` or `subagent` metadata |
+| `--allow-finish-publish` / `RUN_FINISH_PUBLISH_ENABLED` | off | Explicit opt-in for finish Push/PR options; strict `true/false/1/0`; detached CI never enables local merge |
 | `--target` / `RUN_TARGET` | none | Target path metadata |
 | `--inactivity-timeout-ms` / `RUN_INACTIVITY_TIMEOUT_MS` | `1800000` | `0` disables; resets on run events/commands |
 | `--artifact-dir` / `RUN_ARTIFACT_DIR` | `.agent-actions-console/artifacts` | Run `run-summary.json`/`events.jsonl`; use a temp dir outside the target repo |
@@ -221,12 +243,18 @@ Remote flags (env alternatives in parentheses; secrets are read from environment
 | `--settle-timeout-ms` | `15000` | Wait for `agent_settled` during normal shutdown |
 
 Normal shutdown waits for `agent_settled` (aborting active work first), collects final Pi state and
-messages, writes bounded redacted artifacts, emits `run_finalized`, waits for the control plane's
-durability acknowledgement, then exits. Provider errors/unexpected Pi exits/timeouts/cancellation
-produce failed/cancelled outcomes with available redacted artifacts. An RPC `abort` command stops
-agent work but leaves the session ready; it is distinct from job cancellation via signal. Untracked
-files in the target repository are never deleted or force-cleaned. Push/branch/PR creation is not
-automatic in Phase 2; explicit finish/PR behavior is Phase 3.
+messages, checks/refreshes bounded workflow artifacts, writes bounded redacted artifacts, emits
+`run_finalized`, waits for the control plane's durability acknowledgement, then exits. Provider
+errors/unexpected Pi exits/timeouts/cancellation produce failed/cancelled outcomes with available
+redacted artifacts. An RPC `abort` command stops agent work but leaves the session ready; it is
+distinct from job cancellation via signal. Untracked files in the target repository are never deleted
+or force-cleaned. Phase 3 finish metadata (`branch`/`commit`/`pullRequest`) is attached to
+`run_finalized` only after an explicit finish decision; cancellation/unselected finish leaves them
+null. Push/branch/PR creation is never automatic; `RUN_FINISH_PUBLISH_ENABLED` is disabled in the
+trusted read-only workflow, and the companion extension blocks push/PR/merge/cleanup commands until
+an explicit approved finish choice. Phase 3 adds bounded workflow events to durable history:
+`workflow_report`, `workflow_artifact` (redacted preview content, not a full artifact store), and
+`workflow_projection` snapshots rebuildable deterministically from durable events.
 
 ## GitHub Actions workflow
 
@@ -245,9 +273,12 @@ Repository configuration:
 - Variable `CONTROL_PLANE_URL`: private TLS control-plane base URL (`https://...`).
 - Optional variable `INACTIVITY_TIMEOUT_MS`: shorter inactivity timeout in milliseconds (default
   `1800000`; validated as digits; runner also enforces max bounds).
-- Permissions: workflow/job grants only `contents: read`. Phase 2 does not create branches or pull
-  requests and never auto-merges. A future approved-finish job can request contents/PR write only
-  when explicit operator instruction is implemented.
+- Permissions: workflow/job grants only `contents: read`; the workflow never creates branches or
+  pull requests and never auto-merges. It passes `--extension "${SUPERPOWERS_DIR}"` plus the pinned
+  repository companion `--extension "${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"` to
+  Pi. Finish publish controls stay disabled because `RUN_FINISH_PUBLISH_ENABLED` is unset; detached CI
+  exposes only honest keep-branch behavior and disabled Push/PR unless a trusted deployment
+  explicitly opts in with least-privilege permissions (never automatic; Phase 4 owns production auth).
 - Pinned actions: `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2),
   `pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda` (v4.1.0),
   `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0), and
@@ -308,14 +339,77 @@ Repository configuration:
   run list/detail work after restart. Runner reconnects register with the same `runId` and resume
   from the persisted high-water sequence.
 
-## Known Phase 2 limitations
+## Phase 3 dashboard, companion extension, and artifacts
+
+- Load `packages/pi-extension/src/index.ts` via `--extension` alongside the pinned Superpowers
+  checkout for local/remote runs. Tools exposed inside Pi: `report_superpowers_phase` (ack-only),
+  `request_superpowers_approval` (structured select/confirm/input/editor dialogs; never
+  auto-approves; cancellation/timeout is non-approval), `report_verification` (agent-reported label),
+  and `/superpowers-companion-status`. Context instructions are injected through Pi's `context` hook
+  and survive compaction; no global Pi config is modified.
+- The companion `tool_call` guard blocks `git clean/reset/checkout/restore/stash/merge/rebase`,
+  destructive branch/worktree operations, `gh pr merge`, and (until an explicit approved finish
+  request) `git push`/`gh pr create`. This is pattern-based defense-in-depth, not a shell sandbox;
+  trusted workflow permissions remain the hard boundary.
+- Workflow evidence sources are always explicit: `reported` (companion tool), `observed` (Pi event/
+  command result/known write/read-only Git diff), `inferred` (artifact/checkbox/ledger parsing),
+  `unknown` (no evidence). Phases (`brainstorming`, `design_review`, `planning`, `plan_review`,
+  `execution`, `review`, `finishing`, `complete`, `blocked`, `unknown`) are never conflated with
+  run/transport states (`ready`, `streaming`, `completed`, etc.). A plan/design document existing is
+  never approval; approval requires an explicit tool/dialog outcome.
+- Artifacts are read only from known locations (`docs/superpowers/specs`, `docs/superpowers/plans`,
+  `.superpowers/sdd`) plus a synthetic in-memory Git diff view. Repo-relative paths reject `..`,
+  absolute paths, backslashes, NUL, and symlink/symlink-parent escapes. Limits: 32 artifacts, 2 MiB
+  collectible file size, 24,000 display characters per artifact, 4 MiB/24,000 chars Git diff, bounded
+  Git status/diff commands (read-only, `shell:false`, timeout, output bounds). Oversized/binary/
+  content-truncated/count-omitted states are surfaced in the API/UI. Content is best-effort redacted
+  for known env secrets/token patterns and is stored only as bounded durable preview events.
+- Diffs are derived only when the target directory itself is the Git repository root (never a parent
+  repository), using explicit read-only `git status`/`git diff --no-ext-diff --no-textconv
+  --find-renames`/`rev-parse` arguments. Never runs checkout/reset/clean/stash/restore/merge; never
+  executes artifact content.
+- Dashboard (`apps/web`) shows `RunHeader`, `PhaseStepper`, `ApprovalCard`, `FinishCard`,
+  `ExecutionModeCard`, `ArtifactPanel`/`MarkdownArtifact`, `TaskBoard`, `ReviewTimeline`,
+  `VerificationPanel`, `DiffPanel` plus preserved conversation/dialogs/composer/tool/result. All
+  markdown/HTML artifacts render as text nodes only (no raw HTML, remote images disabled, links only
+  for explicit `https://` URLs with `noopener noreferrer`), with truncation notices and narrow-screen
+  stacking/keyboard-operable controls.
+- Execution/finish decisions: inline `executing-plans` is baseline; subagent/task capability
+  availability is observed only when such tools appear, otherwise reported honestly as unavailable.
+  Finish options match the environment: detached CI never offers local merge; Push/PR is disabled
+  unless explicitly enabled (`--allow-finish-publish` / `RUN_FINISH_PUBLISH_ENABLED=1` with
+  least-privilege permissions). Explicit operator selection sends exactly one dialog response/prompt;
+  cancel/timeout/disconnect sends nothing and never pushes/creates a PR/merge. Branch/commit/PR are
+  shown only after explicit finish selection; parked/deferred findings remain visible.
+- Projections and artifacts are persisted as normal durable `run_events` (validated by Relay limits);
+  no control-plane schema migration is required. Projections can be rebuilt deterministically from
+  durable events; conflicting reports retain conflicts and latest-wins status without rewriting
+  history.
+
+## Known limitations (Phase 2 and Phase 3)
 
 - Temporary static shared operator/runner tokens are proof-of-concept only; no GitHub OAuth/OIDC,
   team authz, or per-run token issuance yet (Phase 4). Never expose publicly.
 - Browser workflow dispatch through a GitHub App is out of scope (Phase 4); dispatch via GitHub UI/CLI
   `workflow_dispatch`.
-- No automatic branch push/PR creation or auto-merge; explicit finish/PR approval is Phase 3.
-- No structured Superpowers phase/artifact/approval detection (Phase 3).
+- No automatic branch push/PR creation or auto-merge. Phase 3 provides explicit finish selection and
+  a least-privilege opt-in publish switch; the trusted workflow remains `contents: read` and cannot
+  itself publish. Full production OIDC/App permissions are Phase 4.
+- Phase/status projections are model/event driven and best-effort: explicit reports can be absent or
+  conflicting (shown as `unknown`/conflicts); checkboxes and SDD ledger lines are evidence, not proof;
+  an unrelated successful command or existing plan document never proves approval or green tests.
+- The companion extension relies on Pi's extension UI protocol and heuristic shell-command guards;
+  it is not a shell sandbox or authorization boundary by itself. Trusted workflow permissions and
+  control-plane auth remain the hard security boundaries.
+- Baseline execution is inline `executing-plans`; no subagent or task-list companion is installed or
+  pinned, and nested subagent transcripts are not surfaced (only aggregate observed capability).
+- Artifact previews are bounded and redacted best-effort, stored inline as durable preview events
+  (not a complete artifact/archive store). Files are discovered only in known Superpowers locations;
+  arbitrary repository browsing is intentionally unavailable. Oversized/binary files are omitted
+  from display with notices. Remote Markdown images are never loaded; artifact links are limited to
+  explicit `https://` URLs.
+- Projections/artifacts increase durable event volume; event size/page limits still apply. Very large
+  runs remain bounded by RELAY/event limits and Phase 4 retention/archival work.
 - Single control-plane instance and in-memory connection registry; no multi-region/HA deployment.
 - Control plane stores bounded event payloads and artifact manifests; it does not store or serve
   artifact file contents (download from private Actions artifacts).

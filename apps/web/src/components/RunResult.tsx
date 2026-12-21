@@ -61,6 +61,11 @@ export function RunResult({ result, status, errorSummary }: RunResultProps) {
               No branch was published.
             </p>
           )}
+          {result.commit ? (
+            <p data-testid="result-commit">
+              Commit: <code>{result.commit}</code>
+            </p>
+          ) : null}
           {result.pullRequest ? (
             <p data-testid="result-pr">
               Pull request: <PullRequestLink pullRequest={result.pullRequest} />

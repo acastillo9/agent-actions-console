@@ -184,6 +184,20 @@ export function RunDetail({ runId, onBack, onUnauthorized }: RunDetailProps) {
       sendCommand={sendCommand}
       socketReady={socketReady && hydrated}
       topbarExtra={topbarExtra}
+      headerInfo={{
+        runId,
+        repository: runRecord?.repository ?? null,
+        refName: runRecord?.ref ?? null,
+        sha: runRecord?.sha ?? null,
+        createdAt: runRecord?.createdAt ?? null,
+        startedAt: runRecord?.startedAt ?? null,
+        endedAt: runRecord?.endedAt ?? null,
+        status: displayStatus,
+        model: state.run.model ?? runRecord?.model ?? null,
+        executionMode: runRecord?.executionMode ?? null,
+        costUsd: state.run.costUsd ?? null,
+        runnerConnected: runRecord?.runnerConnected ?? null,
+      }}
       connectionLabel="Control plane"
       shutdownLabel="Finish run"
       resultPanel={

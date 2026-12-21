@@ -174,11 +174,13 @@ jobs:
           esac
           PI_BIN_PATH="${AGENT_RESOURCES_DIR}/pi/node_modules/.bin/pi"
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
+          COMPANION_EXTENSION="${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"
           node packages/runner-bridge/dist/cli.js --remote \
             --cwd "$GITHUB_WORKSPACE" \
             --pi-bin "${PI_BIN_PATH}" \
             --session-dir "${RUNNER_TEMP}/pi-sessions" \
             --extension "${SUPERPOWERS_DIR}" \
+            --extension "${COMPANION_EXTENSION}" \
             --model "$RUN_MODEL" \
             --inactivity-timeout-ms "${INACTIVITY}" \
             --artifact-dir "$RUN_ARTIFACT_DIR" \

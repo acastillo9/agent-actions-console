@@ -1,12 +1,22 @@
-import { useCallback, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import type { DialogResponse } from "@agent-actions-console/protocol";
 import type { BrowserCommandInput } from "../api/socket";
 import type { ComposerMode } from "./Composer";
+import { ApprovalCard } from "./ApprovalCard";
+import { ArtifactPanel } from "./ArtifactPanel";
 import { Composer } from "./Composer";
 import { Conversation } from "./Conversation";
 import { DialogHost } from "./DialogHost";
+import { DiffPanel } from "./DiffPanel";
+import { ExecutionModeCard } from "./ExecutionModeCard";
+import { FinishCard } from "./FinishCard";
+import { PhaseStepper } from "./PhaseStepper";
+import { ReviewTimeline } from "./ReviewTimeline";
 import { RunControls } from "./RunControls";
+import { RunHeader, type RunHeaderInfo } from "./RunHeader";
+import { TaskBoard } from "./TaskBoard";
 import { ToolActivity } from "./ToolActivity";
+import { VerificationPanel } from "./VerificationPanel";
 import type { RunStore, RunUiState } from "../state/run";
 
 export interface RunWorkspaceProps {
@@ -16,9 +26,20 @@ export interface RunWorkspaceProps {
   socketReady: boolean;
   topbarExtra?: ReactNode;
   resultPanel?: ReactNode;
+  headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
   connectionLabel?: string;
   shutdownLabel?: string;
 }
+
+type WorkflowTab = "artifacts" | "tasks" | "reviews" | "verification" | "diff";
+
+const TABS: Array<{ id: WorkflowTab; label: string }> = [
+  { id: "artifacts", label: "Artifacts" },
+  { id: "tasks", label: "Tasks" },
+  { id: "reviews", label: "Reviews" },
+  { id: "verification", label: "Verification" },
+  { id: "diff", label: "Diff" },
+];
 
 export function RunWorkspace({
   store,
@@ -27,10 +48,12 @@ export function RunWorkspace({
   socketReady,
   topbarExtra,
   resultPanel,
+  headerInfo,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
 }: RunWorkspaceProps) {
   const connected = state.connection.status === "connected";
+  const [activeTab, setActiveTab] = useState<WorkflowTab>("artifacts");
 
   const handleSend = useCallback(
     (message: string, mode: ComposerMode): boolean => {
@@ -48,6 +71,11 @@ export function RunWorkspace({
     [sendCommand],
   );
 
+  const handlePrompt = useCallback(
+    (message: string): boolean => sendCommand({ type: "prompt", message }),
+    [sendCommand],
+  );
+
   const extensionStatusEntries = Object.entries(state.extensionStatus);
   const extensionWidgetEntries = Object.entries(state.extensionWidgets);
   const hasExtensionInfo =
@@ -56,13 +84,14 @@ export function RunWorkspace({
     state.extensionTitle !== null ||
     state.extensionEditorText !== null;
   const pendingDialogCount = state.dialogs.filter((dialog) => dialog.status === "pending").length;
+  const projection = state.workflowProjection;
 
   return (
     <div className="app" data-testid="app" data-socket-ready={socketReady ? "true" : "false"}>
       <header className="topbar">
         <div className="brand">
           <h1>Agent Actions Console</h1>
-          <p className="subtitle">Pi RPC operator console</p>
+          <p className="subtitle">Pi RPC operator console · Superpowers dashboard</p>
         </div>
         {topbarExtra ? <div className="topbar-extra">{topbarExtra}</div> : null}
         <RunControls
@@ -79,6 +108,25 @@ export function RunWorkspace({
           onShutdown={() => sendCommand({ type: "shutdown" })}
         />
       </header>
+
+      <RunHeader
+        runId={headerInfo?.runId ?? state.runId}
+        repository={headerInfo?.repository ?? null}
+        refName={headerInfo?.refName ?? null}
+        sha={headerInfo?.sha ?? null}
+        createdAt={headerInfo?.createdAt ?? null}
+        startedAt={headerInfo?.startedAt ?? null}
+        endedAt={headerInfo?.endedAt ?? null}
+        status={headerInfo?.status ?? state.run.status}
+        model={headerInfo?.model ?? state.run.model}
+        executionMode={headerInfo?.executionMode ?? null}
+        costUsd={headerInfo?.costUsd ?? state.run.costUsd ?? null}
+        connectionStatus={state.connection.status}
+        connectionLabel={connectionLabel}
+        runnerConnected={headerInfo?.runnerConnected ?? null}
+        projection={projection}
+        nowMs={headerInfo?.nowMs}
+      />
 
       <div className="banner-area">
         {state.lastReplayGap ? (
@@ -106,24 +154,86 @@ export function RunWorkspace({
         ) : null}
       </div>
 
-      <main className="layout">
+      <main className="layout layout-phase3">
+        <aside className="workflow-nav" aria-label="Workflow navigation">
+          <PhaseStepper projection={projection} />
+          <ExecutionModeCard projection={projection} />
+        </aside>
+
         <div className="main-column">
-          <Conversation messages={state.messages} />
-          <ToolActivity tools={state.tools} />
-        </div>
-        <aside className="side-column">
-          {resultPanel}
           <DialogHost
             dialogs={state.dialogs}
             connected={connected}
             onRespond={handleDialogResponse}
           />
-
           {pendingDialogCount > 0 ? (
             <p className="muted" data-testid="pending-dialog-count">
-              {pendingDialogCount} dialog{pendingDialogCount === 1 ? "" : "s"} waiting
+              {pendingDialogCount} dialog{pendingDialogCount === 1 ? "" : "s"} waiting for operator
+              input
             </p>
           ) : null}
+          <ApprovalCard
+            projection={projection}
+            dialogs={state.dialogs}
+            connected={connected}
+            onRespondDialog={handleDialogResponse}
+          />
+          <FinishCard
+            projection={projection}
+            dialogs={state.dialogs}
+            connected={connected}
+            onRespondDialog={handleDialogResponse}
+            onSendPrompt={handlePrompt}
+          />
+          <Conversation messages={state.messages} />
+          <ToolActivity tools={state.tools} />
+        </div>
+
+        <aside className="side-column">
+          {resultPanel}
+
+          <section className="panel workflow-tabs" aria-label="Artifacts and review views" data-testid="workflow-tabs">
+            <div className="tab-list" role="tablist" aria-label="Workflow views">
+              {TABS.map((tab) => {
+                const selected = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    id={`workflow-tab-${tab.id}`}
+                    aria-selected={selected}
+                    aria-controls={`workflow-panel-${tab.id}`}
+                    className={selected ? "tab tab-active" : "tab"}
+                    data-testid={`workflow-tab-${tab.id}`}
+                    onClick={() => setActiveTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              role="tabpanel"
+              id={`workflow-panel-${activeTab}`}
+              aria-labelledby={`workflow-tab-${activeTab}`}
+              data-testid={`workflow-panel-${activeTab}`}
+            >
+              {activeTab === "artifacts" ? (
+                <ArtifactPanel projection={projection} artifacts={state.workflowArtifacts} />
+              ) : null}
+              {activeTab === "tasks" ? <TaskBoard projection={projection} /> : null}
+              {activeTab === "reviews" ? (
+                <ReviewTimeline projection={projection} artifacts={state.workflowArtifacts} />
+              ) : null}
+              {activeTab === "verification" ? (
+                <VerificationPanel projection={projection} />
+              ) : null}
+              {activeTab === "diff" ? (
+                <DiffPanel projection={projection} artifacts={state.workflowArtifacts} />
+              ) : null}
+            </div>
+          </section>
 
           {state.notifications.length > 0 ? (
             <section className="panel" aria-label="Notifications" data-testid="notifications">

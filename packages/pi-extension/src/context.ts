@@ -1,0 +1,73 @@
+import type { PiExtensionApi, PiExtensionContext } from "./types.ts";
+
+export const COMPANION_INSTRUCTIONS_MARKER =
+  "superpowers-dashboard:companion-instructions:v1";
+
+export const COMPANION_INSTRUCTIONS = `<superpowers-dashboard-companion>
+${COMPANION_INSTRUCTIONS_MARKER}
+
+You are supervised through the Superpowers operator dashboard. Reporting is honest and optional; it is not a hard gate, and unreported phases remain unknown.
+
+- Call report_superpowers_phase when you move between Superpowers phases (brainstorming, design_review, planning, plan_review, execution, review, finishing, complete, blocked) or hit a blocker. Keep summaries short and truthful. A report is an acknowledgement only; never present it as approval or independent verification.
+- Ask ordinary brainstorming questions in normal chat messages. Do not force ordinary conversation into approval dialogs.
+- Before finalizing a design or plan, and before any finish action (pushing a branch, creating a pull request) or other security-sensitive action, call request_superpowers_approval with the matching kind (design, plan, finish, or security_sensitive), a concise summary, and explicit allowed choices. Only proceed when the tool result reports approved === true. Cancellation, dismissal, or timeout is never approval. For finish, offer "Push branch and create pull request" as an approved choice and "Keep branch (no push)" as non-approved; after approval, push/commit only as explicitly selected.
+- After running verification, call report_verification with the command/suite, outcome, and concise evidence. Results from this tool are labeled agent-reported unless independently observed. Never turn a failing or unrun test into a green result.
+- When a branch/commit/pull request is created, call report_superpowers_phase with phase complete (or finishing) and include the pullRequestUrl (https://...), branch, and commit in that report so the dashboard can show them honestly.
+- Prefer inline executing-plans unless a subagent tool is actually installed and available. If no subagent/task tool is available, say so plainly instead of fabricating one.
+- Finish options must match the actual environment (for example detached CI has no local merge target). Never auto-approve, auto-merge, or run git clean/checkout/reset/stash, and never discard uncommitted user files.
+- Reference only safe repo-relative artifact paths (for example docs/superpowers/specs/... or docs/superpowers/plans/...); never absolute paths or paths outside the repository.
+</superpowers-dashboard-companion>`;
+
+function contentContainsMarker(content: unknown): boolean {
+  if (typeof content === "string") return content.includes(COMPANION_INSTRUCTIONS_MARKER);
+  if (!Array.isArray(content)) return false;
+  return content.some((part) => {
+    if (typeof part !== "object" || part === null) return false;
+    const record = part as Record<string, unknown>;
+    return (
+      record.type === "text" &&
+      typeof record.text === "string" &&
+      record.text.includes(COMPANION_INSTRUCTIONS_MARKER)
+    );
+  });
+}
+
+function messageContainsMarker(message: Record<string, unknown>): boolean {
+  return contentContainsMarker(message.content);
+}
+
+function insertionIndex(messages: Array<Record<string, unknown>>): number {
+  let index = 0;
+  while (messages[index]?.role === "compactionSummary") index += 1;
+  return index;
+}
+
+export function applyCompanionContext<
+  T extends { messages: Array<Record<string, unknown>> },
+>(event: T): { messages: Array<Record<string, unknown>> } | undefined {
+  if (event.messages.some((message) => messageContainsMarker(message))) return undefined;
+  const instructionMessage: Record<string, unknown> = {
+    role: "user",
+    content: [{ type: "text", text: COMPANION_INSTRUCTIONS }],
+    timestamp: Date.now(),
+  };
+  const index = insertionIndex(event.messages);
+  return {
+    messages: [
+      ...event.messages.slice(0, index),
+      instructionMessage,
+      ...event.messages.slice(index),
+    ],
+  };
+}
+
+export function registerCompanionContext(pi: PiExtensionApi): void {
+  // Instructions are injected into every provider request (not session history)
+  // so they survive compaction; the marker check prevents duplicates while the
+  // message remains in the transcript.
+  pi.on("context", async (event) => applyCompanionContext(event));
+  pi.on("session_start", async () => undefined);
+  pi.on("session_compact", async () => undefined);
+}
+
+export type CompanionContext = PiExtensionContext;

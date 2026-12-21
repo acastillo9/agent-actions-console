@@ -1,5 +1,7 @@
 import type { CommandType, ProtocolVersion } from "./commands.js";
 import type { RunFinalizedPayload } from "./finalized.js";
+import type { WorkflowArtifactSnapshot } from "./artifacts.js";
+import type { WorkflowProjectionSnapshot, WorkflowReportPayload } from "./workflow.js";
 
 export type RunStatus =
   | "not_started"
@@ -25,6 +27,8 @@ export interface RunStatePayload {
   queue: QueueSnapshot;
   pendingDialogIds: string[];
   lastError: string | null;
+  /** Optional cumulative provider-reported cost in USD; absent when unavailable. */
+  costUsd?: number | null;
 }
 
 export interface ConnectionStatePayload {
@@ -221,6 +225,9 @@ export interface EventPayloads {
   process_exit: ProcessExitPayload;
   replay_gap: ReplayGapPayload;
   run_finalized: RunFinalizedPayload;
+  workflow_report: WorkflowReportPayload;
+  workflow_projection: WorkflowProjectionSnapshot;
+  workflow_artifact: WorkflowArtifactSnapshot;
 }
 
 export type EventType = keyof EventPayloads;

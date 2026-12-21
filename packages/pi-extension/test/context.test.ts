@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import {
+  COMPANION_INSTRUCTIONS,
+  COMPANION_INSTRUCTIONS_MARKER,
+  applyCompanionContext,
+} from "../src/context.js";
+
+function message(content: unknown, role = "user"): Record<string, unknown> {
+  return { role, content, timestamp: 1 };
+}
+
+describe("companion context injection", () => {
+  it("injects instructions once and preserves existing messages", () => {
+    const messages = [message("hello"), message("assistant reply", "assistant")];
+    const result = applyCompanionContext({ messages });
+    expect(result).toBeDefined();
+    expect(result!.messages).toHaveLength(3);
+    const inserted = result!.messages[0] as { content: Array<{ text: string }> };
+    expect(inserted.content[0]?.text).toContain(COMPANION_INSTRUCTIONS_MARKER);
+    expect(inserted.content[0]?.text).toContain("request_superpowers_approval");
+    expect(result!.messages.slice(1)).toEqual(messages);
+    expect(messages).toHaveLength(2); // no in-place mutation
+  });
+
+  it("does not inject duplicates when the marker is present", () => {
+    const messages = [message(COMPANION_INSTRUCTIONS)];
+    expect(applyCompanionContext({ messages })).toBeUndefined();
+    // Marker embedded alongside Superpowers bootstrap in a text block is detected.
+    const combined = [
+      message([
+        { type: "text", text: "<EXTREMELY_IMPORTANT>superpowers bootstrap</EXTREMELY_IMPORTANT>" },
+        { type: "text", text: `prefix ${COMPANION_INSTRUCTIONS_MARKER} suffix` },
+      ]),
+    ];
+    expect(applyCompanionContext({ messages: combined })).toBeUndefined();
+  });
+
+  it("survives compaction by inserting after leading compaction summaries", () => {
+    const compaction = message("summary of earlier turns", "compactionSummary");
+    const bootstrap = message([
+      { type: "text", text: "<EXTREMELY_IMPORTANT>superpowers:using-superpowers bootstrap for pi</EXTREMELY_IMPORTANT>" },
+    ]);
+    const messages = [compaction, bootstrap, message("new question")];
+    const result = applyCompanionContext({ messages });
+    expect(result).toBeDefined();
+    expect(result!.messages[0]).toEqual(compaction);
+    const injected = result!.messages[1] as { content: Array<{ text: string }> };
+    expect(injected.content[0]?.text).toContain(COMPANION_INSTRUCTIONS_MARKER);
+    expect(result!.messages[2]).toEqual(bootstrap);
+    expect(result!.messages[3]).toEqual(messages[2]);
+  });
+
+  it("instructs honesty, explicit approvals, non-auto-approval, and finish safety", () => {
+    expect(COMPANION_INSTRUCTIONS).toContain("report_superpowers_phase");
+    expect(COMPANION_INSTRUCTIONS).toContain("report_verification");
+    expect(COMPANION_INSTRUCTIONS).toContain("request_superpowers_approval");
+    expect(COMPANION_INSTRUCTIONS).toContain("Cancellation, dismissal, or timeout is never approval");
+    expect(COMPANION_INSTRUCTIONS).toContain("Never auto-approve");
+    expect(COMPANION_INSTRUCTIONS).toContain("git clean/checkout/reset/stash");
+    expect(COMPANION_INSTRUCTIONS).toContain("unreported phases remain unknown");
+  });
+});

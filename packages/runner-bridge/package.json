@@ -16,6 +16,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test:remote": "vitest run --config ../../vitest.config.ts test/remote",
+    "test:superpowers": "vitest run --config ../../vitest.config.ts test/superpowers",
     "dev": "tsx watch src/cli.ts --cwd ../../tests/fixtures/target-repo --port 4310 --extension ../../tests/fixtures/extensions/rpc-dialogs.ts"
   },
   "dependencies": {

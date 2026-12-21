@@ -179,4 +179,22 @@ describe("remote runner registration config", () => {
     expect(() => splitRemoteArgv(["--repository-owner"])).toThrow(RemoteConfigError);
     expect(() => splitRemoteArgv(["--github-run-id", "nope"])).toThrow(RemoteConfigError);
   });
+
+  it("keeps explicit finish publishing disabled by default and parses opt-in flag/env strictly", () => {
+    expect(createRemoteConfig(input(), env(), "/work").finishPublishEnabled).toBe(false);
+    expect(
+      createRemoteConfig(input(), env({ RUN_FINISH_PUBLISH_ENABLED: "true" }), "/work")
+        .finishPublishEnabled,
+    ).toBe(true);
+    expect(
+      createRemoteConfig(input(), env({ RUN_FINISH_PUBLISH_ENABLED: "0" }), "/work")
+        .finishPublishEnabled,
+    ).toBe(false);
+    expect(() =>
+      createRemoteConfig(input(), env({ RUN_FINISH_PUBLISH_ENABLED: "yes" }), "/work"),
+    ).toThrow(RemoteConfigError);
+    const split = splitRemoteArgv(["--remote", "--allow-finish-publish", "--cwd", "repo"]);
+    expect(split.remaining).toEqual(["--cwd", "repo"]);
+    expect(split.input.finishPublishEnabled).toBe(true);
+  });
 });

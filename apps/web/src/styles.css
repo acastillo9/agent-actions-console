@@ -463,3 +463,498 @@ ul {
   padding-left: 1rem;
   margin: 0.25rem 0;
 }
+
+/* Phase 3 Superpowers dashboard */
+.run-header {
+  padding: 0.6rem 0.75rem;
+}
+
+.run-header-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.5rem 1rem;
+  align-items: start;
+}
+
+.run-header-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.header-label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.layout-phase3 {
+  grid-template-columns: minmax(220px, 0.75fr) minmax(0, 1.6fr) minmax(280px, 1fr);
+}
+
+.workflow-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.evidence-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 0.05rem 0.45rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.evidence-reported {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.evidence-observed {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.evidence-inferred {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+.evidence-unknown {
+  background: var(--code-bg);
+  color: var(--muted);
+}
+
+@media (prefers-color-scheme: dark) {
+  .evidence-observed {
+    background: #14361f;
+    color: #bbf7d0;
+  }
+}
+
+.phase-list {
+  list-style: none;
+  padding-left: 0;
+  margin: 0.5rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.phase-step {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.45rem;
+  background: var(--bg);
+}
+
+.phase-step.phase-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.phase-step[data-status="completed"] {
+  border-left: 3px solid #16a34a;
+}
+
+.phase-step[data-status="blocked"] {
+  border-left: 3px solid var(--error-text);
+}
+
+.phase-step-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.4rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.phase-name {
+  font-weight: 600;
+  font-size: 0.82rem;
+}
+
+.phase-step-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  margin-top: 0.2rem;
+  font-size: 0.72rem;
+}
+
+.phase-summary,
+.phase-artifact,
+.phase-current-summary {
+  margin: 0.2rem 0 0;
+  font-size: 0.78rem;
+}
+
+.phase-current {
+  margin: 0 0 0.25rem;
+  font-size: 0.85rem;
+}
+
+.phase-note {
+  margin: 0 0 0.25rem;
+  font-size: 0.72rem;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.2rem;
+  margin: 0.3rem 0;
+  font-size: 0.8rem;
+}
+
+.facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  text-align: right;
+}
+
+.notes {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.approval-area {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.approval-card {
+  border: 2px solid var(--accent);
+  box-shadow: 0 2px 10px rgba(29, 78, 216, 0.16);
+  background: var(--panel);
+}
+
+.approval-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin-bottom: 0.25rem;
+}
+
+.approval-kind {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+
+.approval-summary {
+  font-weight: 600;
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+
+.approval-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.approval-dialog-title {
+  font-weight: 600;
+  margin: 0;
+}
+
+.approval-dialog-message {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.approval-choices,
+.finish-actions,
+.finish-fallback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.primary-button {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.approval-feedback-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.finish-card {
+  border-color: var(--accent);
+}
+
+.finish-options {
+  font-size: 0.8rem;
+  padding-left: 1rem;
+}
+
+.finish-option-unavailable {
+  color: var(--muted);
+}
+
+.finish-summary {
+  border-top: 1px solid var(--border);
+  margin-top: 0.5rem;
+  padding-top: 0.4rem;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.finish-summary p {
+  margin: 0.2rem 0;
+}
+
+.tab-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.5rem;
+}
+
+.tab {
+  font-size: 0.78rem;
+  padding: 0.3rem 0.55rem;
+}
+
+.tab-active {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+
+.workflow-tabs {
+  min-width: 0;
+}
+
+.artifact-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.artifact-list {
+  list-style: none;
+  padding-left: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.artifact-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  overflow-wrap: anywhere;
+  font-size: 0.78rem;
+}
+
+.artifact-item-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.artifact-meta {
+  flex-basis: 100%;
+  font-size: 0.7rem;
+}
+
+.artifact-detail {
+  border-top: 1px solid var(--border);
+  padding-top: 0.45rem;
+  min-width: 0;
+}
+
+.artifact-detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  font-size: 0.75rem;
+  margin-bottom: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.markdown-artifact-text {
+  max-height: 340px;
+  overflow: auto;
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 0.45rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+}
+
+.md-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-height: 1.1em;
+}
+
+.md-heading {
+  font-weight: 700;
+}
+
+.md-checkbox {
+  color: var(--muted);
+}
+
+.task-list,
+.verification-list,
+.finding-list {
+  list-style: none;
+  padding-left: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.task-item,
+.verification-item,
+.finding-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.5rem;
+  background: var(--bg);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.task-header,
+.verification-header,
+.finding-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.task-mark {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+}
+
+.task-title {
+  font-weight: 600;
+}
+
+.task-artifact,
+.task-evidence,
+.verification-evidence {
+  margin: 0.2rem 0 0;
+  font-size: 0.75rem;
+}
+
+.verification-failed .badge[data-testid="verification-outcome"] {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.verification-passed .badge[data-testid="verification-outcome"] {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.finding-parked,
+.finding-deferred {
+  border-left: 3px solid var(--warning-text);
+}
+
+.finding-ruled {
+  border-left: 3px solid var(--accent);
+}
+
+.diff-content {
+  max-height: 420px;
+  overflow: auto;
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 0.45rem;
+  font-size: 0.74rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.projection-notes {
+  margin-top: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+@media (max-width: 1000px) {
+  .layout-phase3 {
+    grid-template-columns: 1fr;
+  }
+
+  .workflow-nav {
+    order: 1;
+  }
+
+  .main-column {
+    order: 2;
+  }
+
+  .side-column {
+    order: 3;
+  }
+}
+
+@media (max-width: 600px) {
+  .app {
+    padding: 0.5rem;
+  }
+
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .run-header-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .approval-card,
+  .finish-card {
+    padding: 0.6rem;
+  }
+
+  .approval-choices button,
+  .finish-actions button,
+  .finish-fallback button {
+    min-height: 2.75rem;
+    flex: 1 1 auto;
+  }
+}

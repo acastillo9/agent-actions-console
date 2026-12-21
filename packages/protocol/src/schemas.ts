@@ -7,6 +7,8 @@ import {
 } from "./commands.js";
 import type { BridgeEvent, ErrorCode } from "./events.js";
 import { RunFinalizedPayloadSchema } from "./finalized.js";
+import { WorkflowArtifactSnapshotSchema } from "./artifacts.js";
+import { WorkflowProjectionSnapshotSchema, WorkflowReportPayloadSchema } from "./workflow.js";
 
 export const LIMITS = {
   maxCommandBytes: 256 * 1024,
@@ -375,6 +377,7 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
         queue: queueSchema,
         pendingDialogIds: z.array(z.string().max(LIMITS.maxRequestIdLength)).max(LIMITS.maxPendingDialogs),
         lastError: nullableString(EVENT_LIMITS.maxDiagnosticChars),
+        costUsd: z.number().min(0).max(10_000_000).nullable().optional(),
       })
       .strict(),
   ),
@@ -543,6 +546,9 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
       .strict(),
   ),
   eventSchema("run_finalized", RunFinalizedPayloadSchema),
+  eventSchema("workflow_report", WorkflowReportPayloadSchema),
+  eventSchema("workflow_projection", WorkflowProjectionSnapshotSchema),
+  eventSchema("workflow_artifact", WorkflowArtifactSnapshotSchema),
 ]);
 
 export function validateBridgeEvent(
