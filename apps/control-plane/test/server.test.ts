@@ -1055,6 +1055,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
 
   it("closes an active slow operator whose socket buffer exceeds the configured bound", async () => {
     const ctx = await startServer({
+      // Keep liveness sweeps out of this slow-consumer test; under host load a
+      // short heartbeat can terminate the socket with 1006 before the bounded
+      // socket-buffer guard emits the deterministic 1013 slow-consumer close.
+      heartbeatIntervalMs: 60_000,
       maxOperatorBufferBytes: 1_024,
       maxBufferedOperatorEvents: 100_000,
       runnerOfflineTimeoutMs: 10_000,
@@ -1125,10 +1129,18 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     const closePromise = runner.waitClose(2_000);
     const close = await closePromise;
     expect(close.code).not.toBe(1000);
-    const detail = await fetchJson<{ run: { status: string } }>(
+    const statusDeadline = Date.now() + 3_000;
+    let detail = await fetchJson<{ run: { status: string } }>(
       `${ctx.url}/api/runs/${runner.runId}`,
       { Authorization: `Bearer ${OPERATOR_TOKEN}` },
     );
+    while (detail.body.run.status !== "disconnected" && Date.now() < statusDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      detail = await fetchJson<{ run: { status: string } }>(
+        `${ctx.url}/api/runs/${runner.runId}`,
+        { Authorization: `Bearer ${OPERATOR_TOKEN}` },
+      );
+    }
     expect(detail.body.run.status).toBe("disconnected");
 
     // Reconnect and assert conflicting sequence content is rejected.

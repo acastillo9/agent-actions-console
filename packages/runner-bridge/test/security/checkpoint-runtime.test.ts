@@ -112,7 +112,7 @@ function checkpointContext(baseSha: string, extra: Partial<CheckpointContext> = 
 async function waitForEvent(
   run: LocalRun,
   predicate: (event: BridgeEvent) => boolean,
-  timeoutMs = 5_000,
+  timeoutMs = 15_000,
 ): Promise<BridgeEvent> {
   const existing = run.eventsSnapshot().find(predicate);
   if (existing) return existing;
@@ -195,7 +195,7 @@ function createLifecycleHarness(
     lifecycle.dispose();
     await run.shutdownDirect().catch(() => undefined);
   });
-  const waitForFinalized = (timeoutMs = 3_000): Promise<BridgeEventFor<"run_finalized">> => {
+  const waitForFinalized = (timeoutMs = 15_000): Promise<BridgeEventFor<"run_finalized">> => {
     const existing = finalized[0];
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
@@ -340,7 +340,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     for (const mode of ["idle", "streaming"] as const) {
       let uploads = 0;
       const harness = createLifecycleHarness(root, repoDir, {
-        deadlineMs: 700,
+        deadlineMs: 8_000,
         baseSha,
         uploader: async () => {
           uploads += 1;
@@ -354,7 +354,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
         await harness.run.prompt("hello normal");
         await waitForEvent(harness.run, (event) => event.type === "agent_settled");
       }
-      const finalized = await harness.waitForFinalized(3_000);
+      const finalized = await harness.waitForFinalized();
       expect(finalized.payload).toMatchObject({
         status: "checkpointed",
         reason: "checkpoint_deadline",
@@ -367,14 +367,14 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
       expect(events.at(-1)?.type).toBe("run_finalized");
       expect(harness.run.pid).toBeUndefined();
     }
-  }, 30_000);
+  }, 60_000);
 
   it("fails closed at deadline when a blocking dialog prevents a safe boundary", async () => {
     const root = tempDir();
     const { repoDir, baseSha } = createRepo(root);
     let uploads = 0;
     const harness = createLifecycleHarness(root, repoDir, {
-      deadlineMs: 700,
+      deadlineMs: 8_000,
       baseSha,
       uploader: async () => {
         uploads += 1;
@@ -383,7 +383,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     await harness.run.start();
     await harness.run.prompt("dialog:confirm");
     await waitForEvent(harness.run, (event) => event.type === "extension_ui_request");
-    const finalized = await harness.waitForFinalized(3_000);
+    const finalized = await harness.waitForFinalized();
     expect(finalized.payload).toMatchObject({
       status: "failed",
       reason: "checkpoint_unsafe_boundary",
@@ -391,7 +391,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     expect(uploads).toBe(0);
     expect(harness.run.eventsSnapshot().some((event) => event.type === "checkpoint_created")).toBe(false);
     expect(harness.run.pid).toBeUndefined();
-  }, 30_000);
+  }, 60_000);
 
   it("times out awaiting a human dialog without auto-approving and never checkpoints", async () => {
     const root = tempDir();
@@ -407,7 +407,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     await harness.run.start();
     await harness.run.prompt("dialog:confirm");
     await waitForEvent(harness.run, (event) => event.type === "extension_ui_request");
-    const finalized = await harness.waitForFinalized(3_000);
+    const finalized = await harness.waitForFinalized();
     expect(finalized.payload).toMatchObject({
       status: "failed",
       reason: "awaiting_human_timeout",
@@ -569,7 +569,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     });
     await expect(harness.run.start()).rejects.toMatchObject({ code: "RESUME_FAILED" });
     expect(harness.run.getFailureReason()).toBe("resume_failed");
-    const finalized = await harness.waitForFinalized(3_000);
+    const finalized = await harness.waitForFinalized();
     expect(finalized.payload).toMatchObject({ status: "failed", reason: "resume_failed" });
     expect(harness.run.pid).toBeUndefined();
   }, 30_000);

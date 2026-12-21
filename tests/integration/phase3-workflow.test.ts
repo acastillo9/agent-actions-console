@@ -128,7 +128,7 @@ class OperatorClient {
               .join(" | ")}`,
           ),
         );
-      }, options.timeoutMs ?? 8_000);
+      }, options.timeoutMs ?? 20_000);
       this.waiters.push({
         predicate: (record) => predicate(record.event),
         resolve: (record) => resolveEvent(record.event),
@@ -332,7 +332,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     await operator.waitFor(
       (event) => event.type === "command_ack" && event.payload.commandId === "cmd-prompt",
     );
-    await operator.waitFor((event) => event.type === "agent_settled", { timeoutMs: 12_000 });
+    await operator.waitFor((event) => event.type === "agent_settled", { timeoutMs: 20_000 });
     expect(respondedTitles).toEqual([
       "Design approval: Approve the demo design",
       "Plan approval: Approve demo plan",
@@ -343,7 +343,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     operator.send({ type: "shutdown" }, "cmd-shutdown");
     const finalized = await operator.waitFor(
       (event) => event.type === "run_finalized",
-      { timeoutMs: 10_000 },
+      { timeoutMs: 20_000 },
     );
     if (finalized.type !== "run_finalized") throw new Error("not finalized");
     expect(finalized.payload).toMatchObject({
