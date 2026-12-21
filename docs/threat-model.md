@@ -239,6 +239,8 @@ flowchart LR
   URLs; tests that use dev tokens explicitly run in non-production mode and are not a production
   deployment path.
 - **GitHub App/OAuth live credentials** are deployment secrets; automated verification uses
-  generated OIDC keys/JWKS and local GitHub API fixtures. Live acceptance requires a deployment with
-  GitHub App/OAuth configuration and a disposable private repository; unavailable live credentials
-  are recorded as not executed rather than simulated as production evidence.
+  generated OIDC keys/JWKS and local GitHub API fixtures. Live acceptance was executed on
+  2026-12-21 with a disposable private repository, temporary Cloudflare tunnel, and disposable
+  GitHub OAuth/App credentials; it exposed GitHub's immutable-ID OIDC `sub` claim format, fixed in
+  commit `6504002` and confirmed with a fresh live run. Those disposable resources were removed
+  afterward; real deployments still must configure and protect their own credentials.

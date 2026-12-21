@@ -572,20 +572,23 @@ Repository configuration:
   tools/subagents/commands/blocking dialogs are never suspended/restored. Deadline/awaiting-human
   timeouts may end a long wait at the configured deadline/checkpoint boundary. Prior push/PR side
   effects are never replayed automatically.
-- Production GitHub OAuth/OIDC/App flows were verified with generated keys/local GitHub API fixtures
-  plus real-pinned-Pi live smoke/Phase 3 local loopback checks; a live production deployment with
-  real GitHub App/OAuth credentials was not executed in this environment (no Docker daemon; no
-  configured production App/OAuth repo). Follow `deploy/env.production.example` and the drills in
-  [verification/phase-4.md](verification/phase-4.md) for deployment acceptance.
+- Production GitHub OAuth/OIDC/App flows were verified with generated keys/local GitHub API fixtures,
+  real-pinned-Pi live smoke/Phase 3 local loopback checks, and a disposable Docker/Compose/Caddy
+  production acceptance deployment on 2026-12-21 (temporary Cloudflare tunnel, real GitHub OAuth
+  login + least-privilege App dispatch + GitHub OIDC runner handshake). That acceptance exposed
+  GitHub's immutable-ID OIDC `sub` claim format; fixed in commit `6504002` and re-tested live.
+  The disposable stack, tunnel, target repo, and credentials were removed afterward; operators
+  must repeat deployment acceptance with their own persistent production credentials and follow
+  `deploy/env.production.example` and [verification/phase-4.md](verification/phase-4.md).
 - Phases/tasks/verification remain best-effort model/event driven; evidence sources never imply
   authority, and unrelated successful commands/documents never prove approval or green tests.
   Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
 - Artifact previews are bounded and stored as durable preview events; the Phase 4 encrypted artifact
   store holds private checkpoint/session artifacts (not arbitrary repository browsing/downloads).
   GitHub Actions artifact upload remains bounded/redacted with 7-day retention.
-- macOS arm64/Node 22.23.1/PostgreSQL 18.7 was used for local automated/drill/live smoke acceptance;
-  Linux container image/Compose runtime was not built here because Docker was unavailable; other
-  OSes are unverified.
+- macOS arm64/Node 22.23.1/PostgreSQL 18.7 was used for local automated/drill/live acceptance;
+  the Docker/Compose/Caddy production stack was validated on macOS arm64 via Colima/Linux
+  containers on 2026-12-21; other OSes and deployment topologies remain unverified.
 
 ## Opt-in live checks
 

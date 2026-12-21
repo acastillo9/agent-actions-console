@@ -38,7 +38,7 @@ Recorded in [../threat-model.md](../threat-model.md) before implementation:
 | Fastify / `@fastify/websocket` / `@fastify/static` | `5.12.10` / `11.3.8` / `11.0.0` |
 | `ws` / Zod / `pg` | `8.23.4` / `4.6.7` / `8.16.3` |
 | Vitest / Playwright / ESLint | `5.1.2` / `1.66.1` / `9.39.5` |
-| Production reference images | Node `22.23.1-bookworm-slim`, PostgreSQL `18.7`, Caddy `2.10.2-alpine`; Docker daemon unavailable in this environment (see residual risks) |
+| Production reference images | Node `22.23.1-bookworm-slim`, PostgreSQL `18.7`, Caddy `2.10.2-alpine`; validated on 2026-12-21 with Docker Engine 29.2.0 via Colima and Docker Compose 5.8.1 (macOS arm64/Linux containers) |
 
 No dependency versions were added or changed; `pnpm audit --prod` reported 0 vulnerabilities across
 97 production dependencies (1 optional dependency).
@@ -48,18 +48,21 @@ No dependency versions were added or changed; `pnpm audit --prod` reported 0 vul
 Run from the repository root with Node `v22.23.1` on 2026-12-20/21. No automated command made a paid
 model call. PostgreSQL was reachable at `postgres://127.0.0.1:5432/postgres`; tests used temporary
 databases and dropped them afterward. Playwright requires ports 4317, 4318, and 4319 free.
+Under heavy host load the post-fix unit suite was verified with
+`pnpm exec vitest run --maxWorkers=2` (same 57 files / 267 passed + 1 skipped); load-sensitive
+test deadlines/heartbeats were given explicit margins without changing production behavior.
 
 | Command | Result | Summary |
 |---|---|---|
 | `pnpm lint` | PASS | ESLint flat config, 0 errors/warnings (includes no-raw-HTML bans) |
 | `pnpm typecheck` | PASS | protocol + runner-bridge + control-plane build; pi-extension/web/tests `--noEmit` |
-| `pnpm test` | PASS | 57 files, **266 passed, 1 skipped** (no-Pi fallback when pinned Pi 1.10.0 present) |
+| `pnpm test` | PASS | 57 files, **267 passed, 1 skipped** (includes immutable-ID OIDC subject compatibility + runner 401 retry test; no-Pi fallback skipped) |
 | `pnpm build` | PASS | `tsc -b` packages; Vite build 148 modules |
 | `pnpm test:integration` | PASS | 5 files, **20 passed** (Phase 1 bridge, Phase 2 control plane/runner, Phase 3 workflow, Phase 4 security, Phase 4 resume) |
 | `pnpm --filter @agent-actions-console/web test:e2e` | PASS | rebuild + Playwright **3 passed** (Phase 1, Phase 2, Phase 3 specs) |
 | `pnpm --filter control-plane test` | PASS | 7 files, **39 passed** (includes real PostgreSQL + 3 security files/13 tests) |
 | `pnpm --filter control-plane test:security` | PASS | 3 files, **13 passed** |
-| `pnpm --filter runner-bridge test:remote` | PASS | 5 files, **21 passed** |
+| `pnpm --filter runner-bridge test:remote` | PASS | 5 files, **22 passed** (includes 401 auth refresh/reconnect) |
 | `pnpm --filter runner-bridge test:superpowers` | PASS | 6 files, **33 passed** |
 | `pnpm --filter runner-bridge test:security` | PASS | 6 files, **28 passed** |
 | `pnpm --filter pi-extension test` | PASS | 5 files, **21 passed, 1 skipped** (pinned Pi contract ran; fallback skipped) |
@@ -77,9 +80,11 @@ databases and dropped them afterward. Playwright requires ports 4317, 4318, and 
     artifact store/key, invalid key/App config, cross-origin redirect, and shared-token env vars;
     `describeConfig` leaks no secrets/DB URL; non-production dev-token mode/key rotation parsing
     preserved; exact repo/ref fail-closed parsing.
-  - `oidc.test.ts`: generated-key JWKS verification + cache; rejects every claim substitution
-    (issuer, audience, repository not allowlisted, repository_id, owner, event, ref, workflow_ref,
-    job_workflow_ref, subject, expired, not-before, future-issued), bad signature/alg/token; binds
+  - `oidc.test.ts`: generated-key JWKS verification + cache; accepts legacy and GitHub immutable-ID
+    (`repo:owner@ownerId/name@repoId:ref:...`) subject formats, rejecting mismatched owner/repo
+    IDs, ref suffix, and every other claim substitution (issuer, audience, repository not
+    allowlisted, repository_id, owner, event, ref, workflow_ref, job_workflow_ref, expired,
+    not-before, future-issued), bad signature/alg/token; binds
     repository/id/run/attempt/workflow ref+SHA to registration (repository A token cannot register
     B, bare run id not trusted); hashed `jti`/token replay single-use + expiry prune; hashed
     short-lived bound runner sessions with expiry/revocation grace; encrypted OAuth token storage,
@@ -115,7 +120,8 @@ databases and dropped them afterward. Playwright requires ports 4317, 4318, and 
     remote identity, no finish approval/PR/run_finalized side effects; corrupt resume artifacts
     fail `RESUME_FAILED`/`resume_failed` before Pi start.
   - `redaction-oidc.test.ts`, `checkpoint.test.ts`, `checkpoint-runtime.test.ts` plus existing
-    Security files for OIDC/remote/reconnect regressions (6 files total).
+    Security files for OIDC/remote/reconnect regressions (6 files total); remote client tests also
+    cover one-time fresh-auth refresh on 401 and reconnect with the new token.
 
 - **Integration security** (`tests/integration/security.test.ts`, 9 tests):
   1. Production OAuth start/callback state cookie/one-time state/replay denial, session cookie
@@ -221,10 +227,10 @@ installer, bounded 7-day artifact upload, and no automatic push/PR.
   events rejected, existing offline/heartbeat/rate tests pass.
 - **Deployment validation:** reference Compose/Caddy/env files written and `docker-compose.yml` +
   `.github/workflows/superpowers-agent.yml` YAML parsed successfully; `scripts/ops/*.sh` and CI
-  shell scripts passed `bash -n`. Docker daemon was not available in this environment, so container
-  image build/Compose runtime validation was not executed (recorded as residual risk).
-  Production-equivalent config fail-closed validation and local PostgreSQL migrations were executed
-  by tests.
+  shell scripts passed `bash -n`. On 2026-12-21 the production image was built and the
+  Docker/Compose/Caddy/PostgreSQL stack was exercised live (see Production live acceptance below).
+  Production-equivalent config fail-closed validation and local PostgreSQL migrations were also
+  executed by tests.
 
 ## Live acceptance checks (opt-in, paid model calls, not in automated gate)
 
@@ -267,14 +273,44 @@ history restored); 6 artifacts discovered; no page errors; local bridge shutdown
 253ms with Pi exited. The disposable private GitHub repository and temporary target clone were
 deleted after inspection; git-ignored local evidence remains only for operator inspection.
 
-### Production GitHub App/OAuth/OIDC live deployment — not executed (environment limitation)
+### Production GitHub App/OAuth/OIDC live deployment — EXECUTED (disposable, 2026-12-21)
 
-No production GitHub App/OAuth configuration, public TLS deployment, or Docker daemon is
-configured in this environment. Production-equivalent behavior was verified with generated
-OIDC/App keys, a local fake GitHub OAuth/API/App/JWKS server, real PostgreSQL/relay processes,
-and full state/audit/redaction/reconnect/timeout/drill assertions. Follow
-[../operations.md](../operations.md) and `deploy/env.production.example` for live deployment
-acceptance; do not claim live production OAuth/App deployment was executed here.
+- **Environment:** Docker Engine 29.2.0 via Colima on macOS arm64, Docker Compose 5.8.1, built
+  production image (Node 22.23.1-bookworm-slim), PostgreSQL 18.7, Caddy 2.10.2-alpine; production
+  fail-closed config (`NODE_ENV=production`) with exact repository allowlist, encrypted artifact
+  store/key, OAuth/App/OIDC settings, non-root/read-only/cap-drop control-plane container and
+  private artifact volume.
+- **Public ingress:** ports 80/443 were not internet-reachable, so a temporary named Cloudflare
+  tunnel (`cloudflared 2026.11.2`) routed a temporary HTTPS hostname to Caddy over localhost HTTPS
+  using `tls internal` and origin SNI/`noTLSVerify`; Cloudflare terminated public TLS. Caddy still
+  enforced security headers/reverse proxy; the control-plane port was never publicly published.
+  The tunnel and DNS record were removed after acceptance.
+- **Browser auth:** real GitHub OAuth App login/callback/token exchange succeeded. An initially
+  mis-pasted 40-hex client secret in `GITHUB_OAUTH_CLIENT_ID` produced a GitHub 404; corrected to
+  the OAuth App Client ID with callback `https://<tunnel-host>/api/auth/github/callback` and scope
+  `read:user repo`, after which admin login and dashboard access worked.
+- **Browser dispatch:** the least-privilege GitHub App dispatched the fixed `workflow_dispatch`
+  workflow to disposable private repo `acastillo9/aac-phase4-prod-20261221-120007` (repository id
+  `1505945807`), creating GitHub Actions run `50861904955`; the control plane recorded the pending
+  dispatch and audit events and correlated via `control_plane_run_id`.
+- **OIDC finding + fix:** the live runner token carried GitHub's immutable-ID subject claim
+  `repo:acastillo9@12093565/aac-phase4-prod-20261221-120007@1505945807:ref:refs/heads/main`.
+  The initial verifier accepted only legacy `repo:owner/name:ref:...`, rejecting the handshake
+  with HTTP 401; the runner's 401 retry timer was also `unref()`'d, causing the workflow bridge
+  step to exit silently and the run to hit `dispatch_timeout`. Fixed in commit `6504002`
+  (accept both legacy and immutable-ID subject forms with owner/repo/id/ref validation; keep the
+  auth retry timer referenced), added regression tests, rebuilt the control-plane image, updated
+  the disposable repo to `6504002`, and re-tested a fresh live run after rebuild; operator
+  confirmed the OIDC runner path was correct. The temporary debug OIDC workflow was removed.
+- **Live backup:** `scripts/ops/backup.sh` ran against the Compose stack and produced
+  `.local/backups/20261221T181151Z/{database.dump,artifacts.tgz,manifest.txt}` (mode 600; local
+  backup remains git-ignored).
+- **Cleanup / limits:** the disposable target repo, Cloudflare tunnel/DNS, Docker stack/volumes,
+  and local `.env*` files were removed after acceptance; raw live run transcript was not retained
+  in-repo. The automated gate/drills below remain reproducible evidence for backup/restore, key
+  rotation, retention, limits, checkpoint/resume, and session revocation. Disposable OAuth/App
+  credentials must not be reused; production deployments must configure and protect their own
+  persistent credentials.
 
 ## Exit criteria status
 
@@ -285,8 +321,8 @@ acceptance; do not claim live production OAuth/App deployment was executed here.
 | Browser dispatch is fixed, validated, idempotent, and correctly correlated | **Verified** strict schema/allowlist/fork/id/model/ref validation, App JWT + installation token + fixed workflow/ref/inputs, at-most-once same/concurrent idempotency, pending run before dispatch + control_plane_run_id/OIDC correlation, missing-runner timeout, dispatch failure state. |
 | Limits, retention, redaction, logs, backup, cancellation are tested/documented | **Verified** flooding/rate/queue/event/size limits, central + runner redaction canaries (best-effort limitation documented), 30d/365d retention + encrypted artifact deletion, content-free metrics, backup/restore/key-rotation/session-revocation drills, distinct audited GitHub/local pending cancel vs RPC abort. |
 | Long sessions resume at safe boundaries or are explicitly bounded to one live job with warnings | **Verified** safe-boundary-only capture, refusal of active tool/dialog/unsettled agent, deadline checkpoint/finalization below 6h, encrypted checkpoint storage, fresh resume workflow Git/session restore + verification + once-only answer + immutable lineage + no repeated side effects; live process cannot resume. |
-| Drills pass and residual risks are accepted by owner | **Automated/drill checks pass**; owner decisions recorded in threat-model; residual risks listed below/operations (production live deployment not run here, Docker unavailable, redaction best-effort, single-node HA out of scope, untrusted repo code out of scope). Owner acceptance of residual risks to be recorded operationally for the target deployment. |
-| Global acceptance passes without Actions as interaction UI | **Verified automated + live local smoke/Phase 3 check**; production live Actions dispatch with real GitHub App/OAuth is not executed in this environment (covered by fixture tests + workflow static tests). |
+| Drills pass and residual risks are accepted by owner | **Automated/drill checks pass**; owner decisions recorded in threat-model; disposable production live acceptance completed on 2026-12-21 including OIDC immutable-subject fix `6504002`. Residual risks: redaction best-effort, single-node HA out of scope, untrusted repo code out of scope, persistent production acceptance/ops to be recorded by owner for target deployment. |
+| Global acceptance passes without Actions as interaction UI | **Verified** automated + live local smoke/Phase 3 + disposable production Docker/OAuth/App/OIDC acceptance (temporary Cloudflare tunnel); persistent target-environment rollout remains operational. |
 
 ## Residual risks and limitations
 
@@ -297,9 +333,12 @@ acceptance; do not claim live production OAuth/App deployment was executed here.
   model credentials; only trusted allowlisted repositories/refs should be configured. Checkpoint/
   restore never executes artifact content and fails closed on conflicts/corruption/mismatches, but
   Pi/extensions run with job OS permissions inside the trusted repo.
-- Production live GitHub OAuth/OIDC/App deployment and Docker Compose runtime/image build were not
-  executed here (no production credentials/Docker daemon). Automated tests use generated keys and
-  a local fake GitHub server; workflow static checks cover the trusted OIDC/App boundary.
+- Live production GitHub OAuth/OIDC/App deployment and Docker Compose runtime were validated on a
+  disposable deployment (temporary Cloudflare tunnel, disposable GitHub repo/credentials,
+  2026-12-21; OIDC immutable-subject fix in `6504002`). Disposable resources were removed afterward
+  and the raw live run transcript was not committed. Persistent target-environment deployment
+  acceptance, live backup/restore/key-rotation/scheduled retention operations, and credential
+  hygiene must still be performed by operators; automated tests/drills cover those behaviors.
 - Single-node control plane/PostgreSQL/artifact volume with documented backups/restore and key
   rotation; no multi-instance HA or multi-region failover. Operators must schedule backups and
   retention cleanup and protect secrets/backup/artifact volumes.
@@ -310,8 +349,9 @@ acceptance; do not claim live production OAuth/App deployment was executed here.
   restoration verification.
 - Phase/task/verification evidence remains model/event-driven best-effort; unreported phases stay
   unknown and documents/checkboxes/ledger lines never prove approval or green tests.
-- macOS arm64/Node 22.23.1/PostgreSQL 18.7 was used for local automated/drill/live acceptance;
-  Linux container runtime and other OSes were not executed locally.
+- macOS arm64/Node 22.23.1/PostgreSQL 18.7 and a Colima Linux-container Docker/Compose/Caddy stack
+  were used for local automated/drill/live acceptance; other OSes and deployment topologies were
+  not executed locally.
 
 ## Reproduce
 
