@@ -1,3 +1,9 @@
+---
+title: Threat Model
+description: Confirmed production decisions, trust boundaries, threat controls, and residual risks.
+outline: deep
+---
+
 # Threat Model and Phase 4 Production Decisions
 
 **Date:** 2026-12-20
@@ -144,6 +150,18 @@ flowchart LR
 - The companion extension executes inside the trusted Pi process with OS permissions and is
   defense-in-depth, not a sandbox. Workflow permissions remain read-only for contents; nothing
   auto-pushes/creates PRs/merges during normal runs.
+- **Bootstrap and completion authority are host-owned.** Only the control plane generates the
+  deterministic `start`/objective `prompt` commands after pending-run/runner correlation and
+  registration; automatic runs require explicit stored `start_mode=automatic` (manual and external
+  discovery default manual), never retry rejected commands, and checkpoint resumes skip bootstrap
+  and retain once-only pending answers. Approval/completion evidence is derived from durable
+  commands, observed dialog resolutions, structured workflow reports, verification reports, and
+  lifecycle; agent text, document paths, acknowledgement reports, cancellation, decline, timeout,
+  and free text are never approval. `factory_v1` completion requires host gates and clean shutdown
+  with unmet gates yields typed `failed/workflow_incomplete`; authorization exceptions require an
+  approver/admin with append-only audit/durable record and are visibly distinct from green tests.
+  Plan 1 does not implement publication; `push_pr` publication receipts are a Plan 2 extension
+  point.
 - Checkpoint capture is allowed only at a settled safe boundary: Pi ready/idle, `agent_active`
   false, `agent_settled` observed, no pending dialogs, no active tool/subagent calls, no queued
   work, and no pending Pi RPC requests. Active work is aborted/waited on request/deadline; blocking
@@ -163,8 +181,10 @@ flowchart LR
 
 ### Boundary 5 — Persistence, redaction, limits, and operations
 
-- PostgreSQL stores validated bounded event payloads/previews, command metadata, operator/runner
-  sessions (tokens hashed), checkpoints metadata, dispatch requests, and append-only audit rows.
+- PostgreSQL stores validated bounded event payloads/previews, command metadata (including sender
+  actor type/id/role for durable approvals), one-to-one run orchestration state, durable approval
+  decisions and authorized verification exceptions, operator/runner sessions (tokens hashed),
+  checkpoints metadata, dispatch requests, and append-only audit rows.
   `audit_log` has a database trigger rejecting UPDATE/DELETE; audit details omit secrets/raw model
   output. Retention removes runs/events/commands/checkpoints/artifacts after 30 days by default and
   audit rows after 365 days by default via an authenticated/maintenance cleanup path. Backups cover
@@ -206,7 +226,8 @@ flowchart LR
 | Malicious repository instructions/output/Markdown/paths | Text-only rendering/no raw HTML/remote images/https links; Zod schemas; safe repo-relative paths (traversal/absolute/backslash/NUL/symlink rejection); artifact/checkpoint bounds; agent text cannot authorize; trusted workflow/ref only; untrusted PR code out of scope | XSS/URL/remote-image tests, artifact/symlink/traversal tests, authorization tests, static workflow checks |
 | Untrusted PR code / repo mutation | Trusted `workflow_dispatch` same-repo ref; read-only contents; no `pull_request_target`; explicit finish/publish opt-in; checkpoint fail-closed/restore no conflict overwrite; no auto-merge/auto-delete | Static workflow tests, companion guard tests, resume conflict/malicious/corrupt restore tests |
 | WebSocket/storage flooding | Frame/event/command/artifact/session caps; token-bucket message rate limits; bounded queues/buffers/outbox; slow-consumer 1013; event-per-run cap; dispatch concurrency/rate limits; bounded checkpoint/artifact store | Flood/oversize isolation tests, bounded memory/slow consumer tests, load test sized to intended concurrency |
-| Unauthorized push/PR/cancel/resume/checkpoint | Role hierarchy per action per repo; approver required for finish/publish approvals; admin for dispatch/cancel/checkpoint/resume; append-only audit actor/action/target/result/correlation; no secrets in audit | Viewer read-only tests, cross-repo denial, removed-access cache-bound test, approval audit actor test, cancel-vs-abort tests, resume authorization tests |
+| Unauthorized push/PR/cancel/resume/checkpoint | Role hierarchy per action per repo; approver required for finish/publish and verification-exception actions; admin for dispatch/cancel/checkpoint/resume; append-only audit actor/action/target/result/correlation; no secrets in audit | Viewer read-only tests, cross-repo denial, removed-access cache-bound test, approval audit actor test, cancel-vs-abort tests, resume authorization tests |
+| Spoofed automatic bootstrap or false factory completion | Control-plane-owned orchestration/policy forbids browser/Jira identity injection; bootstrap only after correlation/registration with deterministic idempotent commands; structured approval records tied to actor/role and observed dialogs; failed/cancelled/timeout/free-text/ack reports never approve; host evaluates `factory_v1` gates on shutdown/finalization; clean unmet shutdown is `failed/workflow_incomplete`; authorized exception is audited/typed | Bootstrap ordering/no-prompt-before-ready/rejection/reconnect/restart tests, policy unit tests, factory lifecycle/finalization and UI tests, fake Pi end-to-end integration |
 | Leaked secrets in logs/history/artifacts | Runner + control-plane redaction of configured values and patterns; bounded previews; encrypted checkpoint/session artifacts; no env streaming; redacted audit; no OIDC/session/cookie values in responses | Canary tests across event/tool/error/output/artifact paths, checkpoint encryption-at-rest test, log audit |
 | Long waits / deadline / GitHub termination | Deadline below 6h with reserve, inactivity and awaiting-human timeouts, non-approval timeout, safe-boundary checkpoint at agent_settled, no auto-approve, destructive failure if unsafe | Deterministic deadline/timeout tests, active tool/dialog/unsettled cannot checkpoint, cleanup/no orphan tests |
 | Backup corruption / credential rotation | Encrypted store key from secrets, hash/size/version/repo verification on restore, pg_dump + artifact volume backup procedure, key rotation/revocation docs, disposable restore/rotation drills | Compose/config validation, restore/retention/rotation tests and drill evidence in `docs/verification/phase-4.md` |
@@ -234,6 +255,11 @@ flowchart LR
 - **GitHub-hosted job lifetime** remains bounded by Actions limits; the runner enforces a shorter
   deadline with finalization reserve. A human wait beyond the deadline is checkpointed (if safe) or
   fails closed, not kept alive by suspending a process.
+- **Factory gates are host policy, not a sandbox or publication proof.** `factory_v1` enforces
+  structured decisions and verification evidence at lifecycle/finalization, but a trusted operator
+  can still record an authorized verification exception, and agent/companion code runs with job OS
+  permissions. Plan 1 does not implement Jira integration or push/PR publication receipts; Plan 2
+  must add verified publication evidence before `push_pr` can be treated as published.
 - **Local development/test mode** retains Phase 1/2 shared-token/loopback behavior for the existing
   local bridge and automated fixtures. Production configuration rejects shared tokens and insecure
   URLs; tests that use dev tokens explicitly run in non-production mode and are not a production

@@ -336,18 +336,20 @@ export class LocalRun implements CommandHost {
     branch: string | null;
     commit: string | null;
     pullRequest: RunPullRequestRef | null;
+    finishOption: "push_pr" | "keep_branch" | "merge_local" | null;
   } {
     this.refreshWorkflowArtifacts();
     const projection = this.getWorkflowProjection();
     // Only surface branch/PR metadata in run_finalized after an explicit finish
     // decision; cancelled/unselected runs never imply a branch or PR was made.
     if (projection.finish.selectedChoice === null) {
-      return { branch: null, commit: null, pullRequest: null };
+      return { branch: null, commit: null, pullRequest: null, finishOption: null };
     }
     return {
       branch: projection.finish.branch,
       commit: projection.finish.commit,
       pullRequest: projection.finish.pullRequest,
+      finishOption: projection.finish.selectedOption,
     };
   }
 

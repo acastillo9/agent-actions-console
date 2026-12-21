@@ -15,8 +15,9 @@ cross-run checkpoint/resume. Production is a containerized single-node deploymen
 non-production local/test mode keeps shared tokens for fixtures only (production fails closed).
 
 - `packages/protocol/` — versioned browser commands/events (including `checkpoint`), relay frames
-  (including session token/resume descriptor/control-plane run id/workflow ref+sha), error codes,
-  run-finalized/run-state/checkpoint/workflow Zod contracts, limits. Contracts change here first.
+  (including session token/resume descriptor/control-plane run id/workflow ref+sha/runner policy),
+  error codes, run-finalized/run-state/checkpoint/workflow/factory orchestration+policy contracts
+  (`factory.ts`), limits. Contracts change here first.
 - `packages/runner-bridge/` — Phase 1 Fastify HTTP/WS server (`src/server.ts`), `LocalRun`
   command/idempotency/replay/safe-boundary checkpoint aggregate (`src/run.ts`), remote client/
   OIDC auth/registration/outbox/runner (`src/remote/*`, `src/auth/oidc.ts`), checkpoint capture/
@@ -25,16 +26,20 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   Superpowers projector/parsers/artifact collector/read-only Git status
   (`src/superpowers/*`).
 - `packages/pi-extension/` — companion Pi extension loaded alongside pinned Superpowers: phase/
-  verification reporting tools, explicit approval dialogs, context injection, finish/cleanup safety
-  guard (`src/{index,reporting,approvals,context,validation,types}.ts`).
+  verification reporting tools, explicit approval dialogs, context injection (including
+  compaction-surviving `factory_v1` reporting/approval expectations), finish/cleanup safety guard
+  (`src/{index,reporting,approvals,context,validation,types}.ts`).
 - `apps/control-plane/` — Fastify control plane (`src/server.ts`), strict env config
   (`src/config.ts`), PostgreSQL migrations/repositories (`src/db`, `src/runs`, `src/events`,
   `src/commands`), GitHub OAuth/OIDC/App clients + session/role/audit/redaction/metrics
   (`src/auth/*`, `src/audit.ts`, `src/redaction.ts`, `src/metrics.ts`), dispatch service
   (`src/dispatch/*`), encrypted artifact store/checkpoints/retention (`src/artifacts/store.ts`,
-  `src/checkpoints/*`, `src/retention.ts`), and operator/runner relay sockets (`src/relay/*`).
+  `src/checkpoints/*`, `src/retention.ts`), durable factory orchestration/bootstrap/approval/
+  verification-exception service + repository (`src/orchestration/*`), and operator/runner relay
+  sockets (`src/relay/*`).
 - `apps/web/` — React + Vite UI: run list/detail (`src/pages`), GitHub/token login switch, admin
-  `NewRun`, `CheckpointCard`, cancel/checkpoint controls, HTTP history client (`src/api/runs.ts`),
+  `NewRun` (manual/legacy defaults with admin automatic/factory_v1 options), `CheckpointCard`,
+  text-only `OrchestrationCard`, cancel/checkpoint controls, HTTP history client (`src/api/runs.ts`),
   WebSocket client `src/api/socket.ts`, reducer `src/state/run.ts`, sequencing
   `src/state/sequence.ts`, RunResult, Phase 3 workflow components, preserved local Phase 1 console,
   Playwright e2e in `e2e/`.
@@ -46,12 +51,17 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   env template, backup/restore runbook scripts.
 - `tests/fixtures/` — executable fake Pi (`fake-pi.ts` with session JSONL + hostile/safe-boundary
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
-  (`fake-github.ts`), control-plane/Phase 3 e2e fixtures. `tests/integration/` tests real bridge,
-  control-plane/runner, Phase 3 workflow, and Phase 4 security/resume with PostgreSQL;
-  `tests/static/` checks workflow security.
-- `docs/threat-model.md`, `docs/architecture.md`, `docs/operations.md`,
-  `docs/verification/phase-{1,2,3,4}.md` — confirmed owner decisions + threat boundaries, env/CLI/
-  limits/workflow, acceptance evidence and residual risks.
+  (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario
+  tokens for gates/verification/finish variants). `tests/integration/` tests real bridge,
+  control-plane/runner, Phase 3 workflow, Phase 4 security/resume, and `factory-bootstrap` with
+  PostgreSQL; `tests/static/` checks workflow security.
+- `docs/` — VitePress documentation site (rooted at `docs/index.md`, with `.vitepress/` config/theme,
+  `public/` assets, `guide/`, `console/`, `deployment/`, `reference/`, `development/` guides,
+  `tests/docs/` browser smoke suite via root `playwright.docs.config.ts`) plus canonical
+  `docs/threat-model.md`, `docs/architecture.md`, `docs/operations.md`,
+  `docs/verification/phase-{1,2,3,4}.md`, and `docs/verification/factory-bootstrap.md` (confirmed
+  owner decisions + threat boundaries, env/CLI/limits/workflow, acceptance evidence and residual
+  risks).
 
 ## Setup and commands
 
@@ -59,7 +69,8 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   pnpm 11.5.3 via corepack.
 - `pnpm install`; once for e2e: `pnpm --filter @agent-actions-console/web exec playwright install chromium`.
 - Full gate (no paid model calls, run in this order): `pnpm lint`, `pnpm typecheck`, `pnpm test`,
-  `pnpm build`, `pnpm test:integration`, `pnpm --filter @agent-actions-console/web test:e2e`.
+  `pnpm build`, `pnpm docs:test`, `pnpm test:integration`, `pnpm --filter
+  @agent-actions-console/web test:e2e`.
   Focused gates also include `pnpm --filter control-plane test`, `pnpm --filter control-plane
   test:security`, `pnpm --filter runner-bridge test:remote`, `pnpm --filter runner-bridge
   test:security`, `pnpm --filter runner-bridge test:superpowers`, `pnpm --filter pi-extension test`,
@@ -67,6 +78,8 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   integration tests require reachable PostgreSQL (default `postgres://127.0.0.1:5432/postgres`,
   override `TEST_DATABASE_URL`) and permission to create/drop temporary databases; backup drill
   tests use `pg_dump`/`pg_restore`. There is no CI/pre-commit config, so run the gate yourself.
+  `pnpm docs:test` builds VitePress and runs its Playwright smoke suite on port 4322 (no PostgreSQL
+  or model calls).
 - Focused runs:
   - Unit: `pnpm exec vitest run packages/runner-bridge/test/config.test.ts` (or `-t "name"`).
   - Control plane security: `pnpm --filter control-plane test:security`; runner security:
@@ -75,6 +88,9 @@ non-production local/test mode keeps shared tokens for fixtures only (production
     tests/integration/security.test.ts` or `.../resume.test.ts`.
   - E2E: `pnpm build && pnpm --filter @agent-actions-console/web exec playwright test -g "pattern"`
     (ports 4317, 4318, and 4319 must be free; Phase 3 spec starts its own fixture on 4319).
+  - Docs: `pnpm docs:dev` (127.0.0.1:4322), `pnpm docs:build`, `pnpm docs:preview`,
+    `pnpm docs:test` (build + `playwright.docs.config.ts` preview suite + `playwright.docs-dev.config.ts`
+    dev-server regression on port 4322), or `pnpm docs:test:dev` for the dev-server check alone.
 - `pnpm test` covers `packages/**/test`, `apps/control-plane/test`, `tests/static`, and
   `apps/web/src/**/*.test.{ts,tsx}`. Integration runs with `pool: "forks"` and
   `fileParallelism: false` because it spawns processes and binds ephemeral loopback ports.
@@ -82,7 +98,8 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   Playwright `webServer` load built `dist/` files. Run `pnpm build` (or `pnpm build:packages`)
   before manual bridge runs or direct Playwright runs; `test:e2e` already rebuilds the whole repo.
 - `pnpm typecheck` runs `tsc -b` on protocol + runner-bridge + control-plane (emitting `dist/`),
-  then `--noEmit` checks for `packages/pi-extension`, web, and tests.
+  then `--noEmit` checks for `packages/pi-extension`, web, tests, and `docs/tsconfig.json`
+  (VitePress config/theme, docs Playwright config/tests).
 - `pnpm dev` builds packages, starts the bridge on `127.0.0.1:4310` against
   `tests/fixtures/target-repo` with the dialog extension, and Vite on strict port `127.0.0.1:5173`
   (proxies `/ws` and `/healthz`). The bridge dev script uses real `pi` (or `PI_BIN`), not fake Pi.
@@ -117,8 +134,25 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   workflow/repo/ref, validated bounded inputs (reject shell/YAML/package/setup/fork/id mismatch),
   idempotency key + request hash at most-once dispatch, durable pending run before dispatch,
   correlation via `control_plane_run_id` + OIDC/repo metadata (never timing guesses), dispatch
-  timeout finalization, and distinct authorized/audited cancellation vs RPC `abort`. Never
-  auto-merge.
+  timeout finalization, and distinct authorized/audited cancellation vs RPC `abort`. Optional
+  dispatch `startMode` (`manual` default/`automatic`) and `supervisionPolicy` (`legacy`
+  default/`factory_v1`) are validated strict enums in the request hash and fixed workflow inputs;
+  future Jira source identity is never trusted browser input. Never auto-merge.
+- Automatic bootstrap is host-owned and only after runner correlation/registration: durable
+  deterministic `start` then objective `prompt` commands (no prompt before start success/ready),
+  explicit failed state without retry on rejection, unfinished-only redelivery on reconnect/restart,
+  no bootstrap for manual/external/resume runs (`skipped_resume`), no objective replay on resume,
+  and once-only pending answer. Durable `run_orchestration`/`run_approval_records`/
+  `run_verification_exceptions` back run APIs/UI; structured approvals require observed answered
+  dialogs with actor identity/role, and cancellation/decline/timeout/free text/agent text/artifacts/
+  acknowledgements are never approval. `factory_v1` completion is enforced through one shared
+  protocol policy function in runner lifecycle and control-plane finalization: bootstrap (when
+  automatic), approved design/plan, completed execution/review evidence, no unresolved failed
+  verification plus passing reported/observed verification or an explicit authorized recorded
+  exception, and an explicit finish decision (non-publishing `keep_branch` allowed and retained as
+  `finishOption`; Plan 2 publication receipt gating is only an extension point). Clean unmet
+  shutdown is `failed/workflow_incomplete`; cancellation/checkpoint/provider/process/timeout outcomes
+  stay distinct. Manual/legacy behavior remains default and unchanged.
 - Run/prompt acceptance is not completion: only `agent_settled` ends active work. Sending `prompt`
   while streaming without explicit `streamingMode` fails `STREAMING_MODE_REQUIRED`. Remote
   completion/finalization waits for `agent_settled`, collects state/messages, writes redacted
@@ -161,16 +195,20 @@ non-production local/test mode keeps shared tokens for fixtures only (production
 
 - All automated tests use `tests/fixtures/fake-pi.ts` and disposable target repo copies, so they
   make no paid model calls. `fake-pi.ts` is directly executable (shebang + executable bit); its
-  `FAKE_PI_*` env vars simulate startup failure/stderr/EOF/SIGTERM resistance/argv logging, and
+  `FAKE_PI_*` env vars simulate startup failure/stderr/EOF/SIGTERM resistance/argv logging,
   scenarios include `dialog:*`, `open-tool` (in-flight subagent), `stubborn-abort` (unsettled),
-  `phase3`, and persisted session JSONL load/resume. `tests/fixtures/fake-github.ts` is a local
-  fake GitHub OAuth/API/App/JWKS server for security/resume integration tests; OIDC/App keys are
-  generated per test (never real credentials).
+  `phase3`, `factory*` (gates/verification/finish variants), and persisted session JSONL load/resume.
+  `tests/fixtures/fake-github.ts` is a local fake GitHub OAuth/API/App/JWKS server for
+  security/resume integration tests; OIDC/App keys are generated per test (never real credentials).
 - Playwright starts the built Phase 1 bridge on `127.0.0.1:4317` with fake Pi, `apps/web/dist`, and
   `.local/e2e-sessions`, plus the control-plane/runner fixture on `127.0.0.1:4318` using PostgreSQL;
   `reuseExistingServer: false` requires both ports free (plus 4319 for the Phase 3 fixture) and
   Chromium installed. The e2e fixture creates/drops a temporary database using
-  `E2E_ADMIN_DATABASE_URL`/`TEST_DATABASE_URL` or local default.
+  `E2E_ADMIN_DATABASE_URL`/`TEST_DATABASE_URL` or local default. Documentation tests use their own
+  root `playwright.docs.config.ts`, preview the built VitePress site on `127.0.0.1:4322`, and need
+  no PostgreSQL, GitHub credentials, or model calls. The dev regression uses
+  `playwright.docs-dev.config.ts` with the real `docs:dev` server and asserts no uncaught client or
+  console errors; it covers Mermaid/CommonJS prebundling under pnpm's strict dependency layout.
 - Run security/integration commands with Node 22.23.1 (`nvm use`); in-process control-plane tests
   use short heartbeat intervals, so keep heartbeat intervals generous enough for test event-loop
   pauses when spawning fake Pi/git processes.

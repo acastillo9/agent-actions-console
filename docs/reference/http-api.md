@@ -1,0 +1,317 @@
+---
+title: HTTP API
+description: Health, session, OAuth, run history, dispatch, cancellation, audit, metrics, checkpoint transfer, and WebSocket endpoints.
+outline: deep
+---
+
+# HTTP API
+
+The control plane serves a JSON HTTP API and two WebSocket endpoints from the same origin as the
+dashboard. Production uses HTTPS/WSS behind the TLS proxy. CORS is disabled, and authentication
+uses the opaque operator session cookie.
+
+Unless noted, errors use `{ "error": "CODE", "message": "..." }` and an appropriate HTTP status.
+Oversized bodies return `413 PAYLOAD_TOO_LARGE`; malformed requests return `400 INVALID_REQUEST`.
+
+## Endpoint summary
+
+| Method and path | Authentication / role | Purpose |
+|---|---|---|
+| `GET /healthz` | Public | Liveness and protocol metadata. |
+| `GET /readyz` | Public | PostgreSQL readiness. |
+| `GET /api/session` | Optional session | Auth mode and current operator/session info. |
+| `POST /api/session` | Dev token only | Exchange a local development token for a cookie. Disabled in production. |
+| `DELETE /api/session` | Optional session | Revoke current session and clear cookie. |
+| `GET /api/auth/github/start` | Public + Origin check | Begin GitHub OAuth with state/nonce. |
+| `GET /api/auth/github/callback` | Public + state/nonce | Complete GitHub OAuth and set session cookie. |
+| `GET /api/runs` | Viewer (list filtered) | List accessible runs. |
+| `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata. |
+| `GET /api/runs/:id/events` | Viewer on repository | Bounded durable event history. |
+| `POST /api/runs` | Admin on repository | Dispatch fixed workflow or resume checkpoint (includes optional start mode/supervision policy). |
+| `POST /api/runs/:id/cancel` | Admin on repository | Cancel pending dispatch or GitHub Actions run. |
+| `POST /api/runs/:id/verification-exception` | Approver on repository | Record an audited explicit factory verification exception with a bounded reason. |
+| `GET /api/audit` | Admin | Recent audit records, optionally filtered by run. |
+| `GET /api/metrics` | Admin | Content-free metrics as JSON or Prometheus text. |
+| `PUT /api/runner/checkpoints/:checkpointId` | Runner session | Upload encrypted checkpoint artifacts. |
+| `GET /api/runner/checkpoints/:checkpointId` | Runner session bound to resumed run | Download checkpoint artifacts. |
+| `GET /ws?runId=<uuid>` | Viewer on repository | Operator WebSocket: commands, replay, live events. |
+| `GET /runner` | Runner OIDC or bound session token | Outbound runner WebSocket. |
+
+## Health
+
+### `GET /healthz`
+
+```json
+{
+  "ok": true,
+  "service": "agent-actions-console-control-plane",
+  "protocolVersion": 1,
+  "timestamp": "2026-12-21T10:00:00.000Z"
+}
+```
+
+### `GET /readyz`
+
+Returns `200 { "ready": true }` when PostgreSQL answers, otherwise `503 { "ready": false }`.
+
+## Sessions and OAuth
+
+### `GET /api/session`
+
+Returns the detected auth mode and, when authenticated, the operator and accessible repositories:
+
+```json
+{
+  "authenticated": true,
+  "authMode": "github",
+  "user": { "id": 123, "login": "operator" },
+  "repositories": [
+    { "owner": "your-org", "name": "your-repo", "role": "operator" }
+  ],
+  "canDispatch": false,
+  "loginUrl": "/api/auth/github/start"
+}
+```
+
+Production `authMode` is `github`; non-production is `token`. An unauthenticated response includes
+`authenticated: false`. Tokens in query parameters are rejected with
+`TOKEN_IN_QUERY_NOT_ALLOWED`.
+
+### `POST /api/session` (non-production only)
+
+Exchanges the local development operator token for the session cookie:
+
+```bash
+curl -i -X POST http://127.0.0.1:4320/api/session \
+  -H 'Content-Type: application/json' \
+  -H 'Origin: http://127.0.0.1:4320' \
+  --data '{"token":"<development operator token>"}'
+```
+
+Production returns `403 TOKEN_AUTH_DISABLED` and audits the attempt. Invalid tokens return
+`401 INVALID_TOKEN`; malformed bodies return `400 INVALID_REQUEST`.
+
+### `DELETE /api/session`
+
+Revokes a GitHub operator session when present, clears the cookie, and returns `204`. It validates
+Origin and rejects tokens in the query.
+
+### `GET /api/auth/github/start`
+
+Requires OAuth configuration and an allowed Origin. Creates single-use, expiring OAuth state,
+sets a short-lived nonce cookie, and redirects to GitHub. Missing configuration returns
+`404 OAUTH_NOT_CONFIGURED`.
+
+### `GET /api/auth/github/callback`
+
+Validates state/nonce, exchanges the code server-side, verifies the user and access to at least one
+allowlisted repository with matching immutable ID, rotates any existing session, sets the session
+cookie, and redirects to `/`.
+
+Error codes include `OAUTH_DENIED`, `OAUTH_STATE_INVALID`, `OAUTH_FAILED`, and `NOT_AUTHORIZED`.
+Tokens are never returned in a response body.
+
+## Runs and history
+
+### `GET /api/runs?limit=N`
+
+Lists accessible runs. `limit` defaults to `DEFAULT_PAGE_LIMIT` (200), is capped at
+`MAX_PAGE_LIMIT` (500), and must be a positive integer. Production filters by the caller's current
+repository roles. Returns `{ "runs": [...] }`.
+
+Run summaries include IDs, repository identity, GitHub run/attempt when correlated, ref, SHA,
+status, model, execution mode, runner connection flag, timestamps, optional dispatch state/error,
+optional resume source, optional creator, optional result branch/PR, and additive host
+orchestration metadata (`startMode`, `supervisionPolicy`, `bootstrapState`, `bootstrapError`,
+`factoryState`, `factoryStateReason`, `finishOption`).
+
+### `GET /api/runs/:id`
+
+Requires a valid UUID and viewer access to the run's repository. Returns `{ "run": { ... } }` with
+detail fields such as objective, target, workflow identity, latest sequence, result, error summary,
+dispatch/resume/cancel metadata, latest `checkpoint` / `checkpointStatus`, and `orchestration`: the
+bounded host snapshot (policy/version, bootstrap state/error/objective hash/deterministic command
+ids, factory state/reason, gate states including unresolved verification failures, finish/publication
+state, durable approval records with actor role/correlation/revision, and any authorized
+verification exception). Unknown runs return `404 RUN_NOT_FOUND`; unauthorized repository access
+returns `403`.
+
+### `GET /api/runs/:id/events?after=N&limit=N`
+
+Returns a bounded page of durable events after sequence `after` (default 0):
+
+```json
+{
+  "runId": "9a2e4b5c-4c3a-4ad3-87ef-0c97a01a2d10",
+  "events": [],
+  "after": 0,
+  "limit": 200,
+  "nextAfter": 0,
+  "hasMore": false,
+  "latestSequence": 0,
+  "oldestSequence": null
+}
+```
+
+`limit` uses the same defaults and cap as the run list. Invalid `after`/`limit` returns
+`400 INVALID_QUERY`. Reconnect with the WebSocket using the last hydrated sequence as the resume
+cursor.
+
+### `POST /api/runs`
+
+Dispatches the fixed trusted workflow or resumes from a checkpoint. Requires an **admin** role on
+the target repository and an `Idempotency-Key` header matching `^[A-Za-z0-9._:-]{1,128}$`.
+
+New dispatch body:
+
+```json
+{
+  "repository": "your-org/your-repo",
+  "targetRef": "main",
+  "objective": "Implement the requested change and report verification evidence.",
+  "model": "kimi-k3.1-pro",
+  "executionMode": "inline",
+  "startMode": "manual",
+  "supervisionPolicy": "legacy"
+}
+```
+
+Resume body:
+
+```json
+{
+  "repository": "your-org/your-repo",
+  "resumeFromRunId": "9a2e4b5c-4c3a-4ad3-87ef-0c97a01a2d10",
+  "pendingAnswer": "Yes, continue with option B."
+}
+```
+
+Optional fields include `inactivityTimeoutMs` (60,000–21,600,000), `targetRef` (defaults to the
+checkpoint base SHA on resume and must equal it), `startMode` (`manual` default or `automatic`),
+and `supervisionPolicy` (`legacy` default or `factory_v1`). Both policy fields are strict enums,
+included in the idempotency request hash and fixed workflow inputs; future Jira/source identity is
+not accepted from browser input. `pendingAnswer` requires `resumeFromRunId`, and resumed runs never
+bootstrap or replay the original objective. Unknown fields such as `jiraKey`/`source` are rejected.
+Automatic dispatch exposes `bootstrapState: "pending"` in the response run detail/orchestration;
+bootstrap commands are created only after runner registration.
+
+The response is:
+
+```json
+{
+  "run": { "id": "new-run-uuid", "status": "queued", "dispatchState": "pending" },
+  "dispatch": {
+    "id": "dispatch-uuid",
+    "state": "pending",
+    "idempotentReplay": false
+  }
+}
+```
+
+A duplicate key with the same request returns the existing result with `idempotentReplay: true`; a
+duplicate key with different inputs returns `409 IDEMPOTENCY_CONFLICT`. Other errors include
+`INVALID_REQUEST`, `REPOSITORY_NOT_ALLOWED`, `REPOSITORY_FORK_NOT_ALLOWED`, `MODEL_NOT_ALLOWED`,
+`DISPATCH_NOT_CONFIGURED`, `DISPATCH_FAILED`, `GITHUB_API_ERROR`, `DISPATCH_RATE_LIMITED`,
+`TOO_MANY_ACTIVE_RUNS`, `CHECKPOINT_UNAVAILABLE`, and `CHECKPOINT_ALREADY_RESUMING`.
+
+### `POST /api/runs/:id/verification-exception`
+
+Requires an approver or admin role on the run repository. Records an audited explicit authorized
+factory verification exception before finalization:
+
+```json
+{ "reason": "Maintainer approved the known flaky check for this candidate." }
+```
+
+`reason` is required, trimmed non-empty, at most 500 characters, and rejects NUL. Returns `{
+"run": { ..., "orchestration": ... }, "exception": { ... } }` with `gates.verification:
+"exception"` and the exception's actor/revision metadata; it is visibly distinct from reported or
+observed passing tests and never rewrites verification reports. The runner receives a
+`runner_policy` update so lifecycle finalization uses the same policy. Terminal runs return `409
+RUN_ALREADY_FINISHED`; invalid bodies return `400 INVALID_REQUEST`.
+
+### `POST /api/runs/:id/cancel`
+
+Requires an admin role on the run's repository. Cancels a pending dispatch before it reaches
+GitHub or cancels the correlated GitHub Actions run through the GitHub App. Cancellation is
+audited and distinct from the WebSocket `abort` command. It returns the updated run/dispatch
+state or an error such as `RUN_ALREADY_FINISHED`, `CANCEL_NOT_AVAILABLE`, `CANCEL_NOT_CONFIGURED`,
+or `CANCEL_FAILED`.
+
+## Audit and metrics
+
+### `GET /api/audit?limit=N&runId=<uuid>`
+
+Admin only. Without `runId`, returns recent global audit records (limit 1–1,000, default 100).
+With `runId`, verifies admin access to that run's repository and returns records for the run.
+Records contain actor, action, target, run ID, result, correlation, timestamp, and bounded redacted
+details. They do not contain prompts, tokens, or secrets.
+
+### `GET /api/metrics`
+
+Admin only. Returns `{ "metrics": ... }` content-free counters, gauges, and duration summaries.
+Add `?format=prometheus` for Prometheus text exposition. Metrics contain no event content, prompts,
+tokens, or user identity.
+
+## Runner checkpoint transfer
+
+These endpoints authenticate a bound runner session token, not an operator cookie.
+
+### `PUT /api/runner/checkpoints/:checkpointId`
+
+Body:
+
+```json
+{
+  "summary": { "checkpointId": "uuid", "sourceRunId": "uuid", "..." : "..." },
+  "artifacts": [
+    { "name": "session.jsonl", "data": "<base64>" }
+  ]
+}
+```
+
+The request body limit accommodates bounded base64 payloads. The control plane verifies:
+
+- The runner session is bound to the source run, and the run is not finished.
+- Repository identity matches the run.
+- Latest durable run state is a safe idle boundary.
+- Manifest and artifact names are unique, flat, safe names; at least one artifact is present.
+- Each artifact and total size are within checkpoint limits and SHA-256/byte counts match.
+- A retry for an existing checkpoint ID is idempotent only for the same source run and manifest.
+
+Success returns `201 { "checkpoint": summary }`, or `200` with `idempotent: true` for an identical
+retry. Errors include `CHECKPOINT_INVALID`, `CHECKPOINT_UNSAFE_BOUNDARY`, `CHECKPOINT_TOO_LARGE`,
+`CHECKPOINT_STORE_FAILED`, `RUN_ALREADY_FINISHED`, and `ARTIFACT_STORE_UNAVAILABLE`.
+
+### `GET /api/runner/checkpoints/:checkpointId`
+
+The runner session must belong to a run whose `resumeFromCheckpointId` equals the checkpoint.
+Returns `{ "checkpoint": summary, "artifacts": [{ "name": "...", "data": "<base64>" }] }` after
+decryption, size, and SHA-256 verification. Expired, revoked, restored-to-another-run, corrupt, or
+repository-mismatched checkpoints fail closed.
+
+## WebSockets
+
+### Operator socket — `/ws?runId=<uuid>`
+
+Authenticated by the operator session cookie and Origin validation. The caller must have at least
+viewer access to the run's repository. `runId` is required.
+
+- Client sends browser commands as JSON text frames.
+- Server sends protocol events, including replayed durable events and live events.
+- `resume` replays after the supplied cursor; live events are buffered during replay.
+- Sequence-0 connection/transient events do not advance the cursor.
+- Slow or non-resuming clients are closed with `1013`.
+- Every command is re-authorized against the current repository role.
+
+### Runner socket — `/runner`
+
+Authenticated by GitHub OIDC JWT or a bound runner session token in the `Authorization` header
+(dev runner token only outside production). Origin is validated when present, and tokens in query
+parameters are rejected. See [Runner relay](/reference/relay).
+
+## Static dashboard
+
+When `WEB_DIR` is configured, the control plane serves the built SPA from `/` with same-origin
+fallback for client-side routes such as `/runs/<uuid>`. API, WebSocket, and health routes are
+excluded from the SPA fallback.

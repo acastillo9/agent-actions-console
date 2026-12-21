@@ -27,6 +27,8 @@ export function NewRun({ repositories, onCreated }: NewRunProps) {
   const [objective, setObjective] = useState("");
   const [model, setModel] = useState("kimi-k3.1-pro");
   const [executionMode, setExecutionMode] = useState<"inline" | "subagent">("inline");
+  const [startMode, setStartMode] = useState<"manual" | "automatic">("manual");
+  const [supervisionPolicy, setSupervisionPolicy] = useState<"legacy" | "factory_v1">("legacy");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -55,6 +57,9 @@ export function NewRun({ repositories, onCreated }: NewRunProps) {
           objective,
           model,
           executionMode,
+          ...(startMode !== "manual" || supervisionPolicy !== "legacy"
+            ? { startMode, supervisionPolicy }
+            : {}),
         },
         newIdempotencyKey(),
       );
@@ -140,6 +145,34 @@ export function NewRun({ repositories, onCreated }: NewRunProps) {
         >
           <option value="inline">inline</option>
           <option value="subagent">subagent</option>
+        </select>
+        <label htmlFor="new-run-start-mode">Start mode</label>
+        <select
+          id="new-run-start-mode"
+          data-testid="new-run-start-mode"
+          value={startMode}
+          onChange={(event) =>
+            setStartMode(event.target.value === "automatic" ? "automatic" : "manual")
+          }
+          disabled={busy}
+        >
+          <option value="manual">manual (browser Start/Prompt)</option>
+          <option value="automatic">automatic (host bootstrap once)</option>
+        </select>
+        <label htmlFor="new-run-policy">Supervision policy</label>
+        <select
+          id="new-run-policy"
+          data-testid="new-run-policy"
+          value={supervisionPolicy}
+          onChange={(event) =>
+            setSupervisionPolicy(
+              event.target.value === "factory_v1" ? "factory_v1" : "legacy",
+            )
+          }
+          disabled={busy}
+        >
+          <option value="legacy">legacy (normal completion)</option>
+          <option value="factory_v1">factory_v1 (host completion gates)</option>
         </select>
         {error ? (
           <p className="error" role="alert" data-testid="new-run-error">

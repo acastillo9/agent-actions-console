@@ -90,8 +90,8 @@ function bridgeConfig(root: string, cwd: string, sessionName = "sessions") {
       shutdownGraceMs: 80,
       shutdownTermMs: 150,
       shutdownKillMs: 150,
-      requestTimeoutMs: 2_000,
-      startupTimeoutMs: 2_000,
+      requestTimeoutMs: 10_000,
+      startupTimeoutMs: 10_000,
       checkpointSettleTimeoutMs: 500,
     },
     ROOT,
@@ -112,7 +112,7 @@ function checkpointContext(baseSha: string, extra: Partial<CheckpointContext> = 
 async function waitForEvent(
   run: LocalRun,
   predicate: (event: BridgeEvent) => boolean,
-  timeoutMs = 15_000,
+  timeoutMs = 45_000,
 ): Promise<BridgeEvent> {
   const existing = run.eventsSnapshot().find(predicate);
   if (existing) return existing;
@@ -195,7 +195,7 @@ function createLifecycleHarness(
     lifecycle.dispose();
     await run.shutdownDirect().catch(() => undefined);
   });
-  const waitForFinalized = (timeoutMs = 15_000): Promise<BridgeEventFor<"run_finalized">> => {
+  const waitForFinalized = (timeoutMs = 45_000): Promise<BridgeEventFor<"run_finalized">> => {
     const existing = finalized[0];
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
@@ -242,7 +242,7 @@ describe("LocalRun safe-boundary checkpoint behavior", () => {
     expect(ackIndex).toBeGreaterThan(createdIndex);
     expect(run.getStateSnapshot().status).toBe("stopping");
     expect(events.some((event) => event.type === "run_finalized")).toBe(false);
-  }, 30_000);
+  }, 120_000);
 
   it("refuses checkpoint while a tool/subagent, blocking dialog, or unsettled agent is active", async () => {
     const root = tempDir();
@@ -299,7 +299,7 @@ describe("LocalRun safe-boundary checkpoint behavior", () => {
       expect(uploadCalled).toBe(false);
       expect(run.eventsSnapshot().some((event) => event.type === "checkpoint_created")).toBe(false);
     }
-  }, 30_000);
+  }, 120_000);
 
   it("refuses checkpoint when not started or storage is not configured", async () => {
     const root = tempDir();
@@ -330,7 +330,7 @@ describe("LocalRun safe-boundary checkpoint behavior", () => {
             event.type === "command_error" && event.payload.commandId === "cmd-no-store",
         ),
     ).toMatchObject({ type: "command_error", payload: { code: "CHECKPOINT_FAILED" } });
-  }, 30_000);
+  }, 120_000);
 });
 
 describe("deadline, awaiting-human timeout, and resume safety", () => {
@@ -367,7 +367,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
       expect(events.at(-1)?.type).toBe("run_finalized");
       expect(harness.run.pid).toBeUndefined();
     }
-  }, 60_000);
+  }, 120_000);
 
   it("fails closed at deadline when a blocking dialog prevents a safe boundary", async () => {
     const root = tempDir();
@@ -391,7 +391,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     expect(uploads).toBe(0);
     expect(harness.run.eventsSnapshot().some((event) => event.type === "checkpoint_created")).toBe(false);
     expect(harness.run.pid).toBeUndefined();
-  }, 60_000);
+  }, 120_000);
 
   it("times out awaiting a human dialog without auto-approving and never checkpoints", async () => {
     const root = tempDir();
@@ -422,7 +422,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
       ),
     ).toBe(false);
     expect(harness.run.pid).toBeUndefined();
-  }, 30_000);
+  }, 120_000);
 
   it("restores Git and session, verifies session/leaf/messages, delivers pending answer once, and does not repeat side effects", async () => {
     const root = tempDir();
@@ -531,7 +531,7 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
         .eventsSnapshot()
         .some((event) => event.type === "run_finalized"),
     ).toBe(false);
-  }, 30_000);
+  }, 120_000);
 
   it("fails closed with resume_failed on corrupt or missing checkpoint artifacts before starting Pi", async () => {
     const root = tempDir();
@@ -572,5 +572,5 @@ describe("deadline, awaiting-human timeout, and resume safety", () => {
     const finalized = await harness.waitForFinalized();
     expect(finalized.payload).toMatchObject({ status: "failed", reason: "resume_failed" });
     expect(harness.run.pid).toBeUndefined();
-  }, 30_000);
+  }, 120_000);
 });

@@ -23,6 +23,7 @@ import {
   type Role,
 } from "../auth/policy.js";
 import type { RunRecord, RunsRepository } from "../runs/repository.js";
+import type { OrchestrationService } from "../orchestration/service.js";
 import type { OperatorConnection, RunRegistry } from "./run-registry.js";
 
 export interface OperatorSocketDeps {
@@ -34,6 +35,7 @@ export interface OperatorSocketDeps {
   audit: AuditRepository;
   metrics: MetricsRegistry;
   permissions: PermissionService;
+  orchestration?: OrchestrationService;
   now?: () => number;
 }
 
@@ -123,6 +125,8 @@ export class OperatorSocketManager {
         );
         if (record.closed) {
           this.cleanup(record);
+        } else {
+          await this.deps.orchestration?.reconcileRun(runId).catch(() => undefined);
         }
       } catch {
         this.closeWithError(record, 1011, "Failed to load run state");
@@ -588,6 +592,11 @@ export class OperatorSocketManager {
       requestHash,
       undefined,
       record.actor.login,
+      {
+        type: record.actor.type,
+        id: record.actor.userId,
+        role: currentRole,
+      },
     );
     const recordCommand = inserted.record;
     if (!inserted.inserted) {

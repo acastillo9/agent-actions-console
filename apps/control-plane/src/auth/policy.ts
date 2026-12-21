@@ -20,6 +20,7 @@ export type PermissionAction =
   | "follow_up"
   | "dialog_response"
   | "approval"
+  | "verification_exception"
   | "abort"
   | "shutdown"
   | "checkpoint"
@@ -41,6 +42,7 @@ const ACTION_ROLE: Record<PermissionAction, Role> = {
   follow_up: "operator",
   dialog_response: "operator",
   approval: "approver",
+  verification_exception: "approver",
   abort: "operator",
   shutdown: "operator",
   checkpoint: "admin",

@@ -122,6 +122,35 @@ describe("relay frame contracts", () => {
     expect(
       parseControlToRunnerFrame({
         protocolVersion: PROTOCOL_VERSION,
+        type: "runner_policy",
+        policy: {
+          supervisionPolicy: "factory_v1",
+          policyVersion: 1,
+          verificationException: null,
+        },
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: {
+          ...registration,
+          startMode: "automatic",
+          supervisionPolicy: "factory_v1",
+        },
+      }).ok,
+    ).toBe(true);
+    expect(
+      parseRunnerToControlFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: { ...registration, startMode: "always" },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
         type: "runner_error",
         code: "RUN_ALREADY_CONNECTED",
         message: "busy",

@@ -58,5 +58,9 @@ describe("companion context injection", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("Never auto-approve");
     expect(COMPANION_INSTRUCTIONS).toContain("git clean/checkout/reset/stash");
     expect(COMPANION_INSTRUCTIONS).toContain("unreported phases remain unknown");
+    expect(COMPANION_INSTRUCTIONS).toContain("factory_v1");
+    expect(COMPANION_INSTRUCTIONS).toContain("successful automatic bootstrap");
+    expect(COMPANION_INSTRUCTIONS).toContain("workflow_incomplete");
+    expect(COMPANION_INSTRUCTIONS).toContain("Never auto-generate approval responses");
   });
 });

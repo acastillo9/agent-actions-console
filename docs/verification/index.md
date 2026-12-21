@@ -1,0 +1,58 @@
+---
+title: Verification Evidence
+description: Phase 1–4 acceptance reports, test coverage, drills, and known verification limits.
+outline: deep
+---
+
+# Verification evidence
+
+The Phase 1–4 reports record implementation and acceptance evidence for the project. They are
+historical evidence and reproduction notes, **not** guarantees for your deployment. Repeat the
+relevant checks against your own environment and credentials.
+
+| Phase | Scope | Report |
+|---|---|---|
+| Phase 1 | Local loopback Pi RPC bridge, process adapter, replay, dialogs, live browser acceptance. | [Phase 1 verification](/verification/phase-1) |
+| Phase 2 | PostgreSQL control plane, outbound runner relay, GitHub Actions connectivity, durable history. | [Phase 2 verification](/verification/phase-2) |
+| Phase 3 | Superpowers workflow projections, companion extension, dashboard, artifacts, reviews, verification, finish controls. | [Phase 3 verification](/verification/phase-3) |
+| Phase 4 | Production hardening, GitHub OAuth/OIDC/App, roles, audit, redaction, metrics, retention, encrypted artifacts, checkpoint/resume. | [Phase 4 verification](/verification/phase-4) |
+| Plan 1 | Automatic factory bootstrap, durable orchestration/approval state, `factory_v1` completion gates, authorized verification exception. | [Factory bootstrap verification](/verification/factory-bootstrap) |
+
+## What the automated suites demonstrate
+
+- Protocol validation, limits, and error behavior against strict schemas.
+- Bridge and remote-runner behavior against executable fake Pi scenarios and disposable repos.
+- Production fail-closed configuration and OIDC/OAuth/App security against generated keys and a
+  local fake GitHub API.
+- Real Fastify/WebSocket and PostgreSQL integration for streaming, dialogs, replay, completion,
+  cancellation, redaction, workflow projections, authorization, dispatch, retention, and resume.
+- Backup/restore and artifact key-rotation drills in disposable environments.
+- Dashboard rendering safety and end-to-end browser flows.
+- Trusted workflow static security checks.
+- Documentation build, navigation, search, Mermaid rendering, and responsive behavior.
+
+## Live evidence and reproducibility
+
+Each phase report includes environment versions, commands, coverage mapping, live acceptance notes
+where applicable, known limitations, and reproduction steps. Live checks use real Pi and may make
+paid model calls; they are opt-in and never part of the automated gate.
+
+Phase 4's report records a disposable production deployment acceptance using temporary GitHub
+credentials and a temporary tunnel. Those resources were removed afterward. Real deployments must
+repeat deployment acceptance with their own persistent credentials.
+
+## Limits of the evidence
+
+- Automated tests do not call paid models; model quality and provider behavior are outside the
+  deterministic gate.
+- Redaction is tested with canaries and patterns but is not complete secret detection.
+- The reference production stack was validated on Linux containers via macOS arm64/Colima; other
+  operating systems and topologies require independent validation.
+- Single-node deployment has no HA/failover drill.
+- Workflow phase/verification projections are evidence-aware but remain best-effort model/event
+  driven.
+- Cross-run resume applies only at safe `agent_settled` boundaries; in-flight state is never
+  restored.
+
+For current behavior and operational procedures, use the [guide](/guide/introduction),
+[reference](/reference/), [operations runbook](/operations), and [threat model](/threat-model).

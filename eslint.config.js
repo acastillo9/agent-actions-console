@@ -12,6 +12,7 @@ export default tseslint.config(
       "**/test-results/**",
       "**/.local/**",
       "**/.agent-actions-console/**",
+      "**/.vitepress/cache/**",
       "**/*.d.ts",
     ],
   },

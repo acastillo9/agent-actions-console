@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from "react";
-import type { DialogResponse } from "@agent-actions-console/protocol";
+import type { DialogResponse, RunOrchestrationSnapshot } from "@agent-actions-console/protocol";
 import type { BrowserCommandInput } from "../api/socket";
 import type { ComposerMode } from "./Composer";
 import { ApprovalCard } from "./ApprovalCard";
@@ -10,6 +10,7 @@ import { DialogHost } from "./DialogHost";
 import { DiffPanel } from "./DiffPanel";
 import { ExecutionModeCard } from "./ExecutionModeCard";
 import { FinishCard } from "./FinishCard";
+import { OrchestrationCard } from "./OrchestrationCard";
 import { PhaseStepper } from "./PhaseStepper";
 import { ReviewTimeline } from "./ReviewTimeline";
 import { RunControls } from "./RunControls";
@@ -27,6 +28,7 @@ export interface RunWorkspaceProps {
   topbarExtra?: ReactNode;
   resultPanel?: ReactNode;
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
+  orchestration?: RunOrchestrationSnapshot | null;
   connectionLabel?: string;
   shutdownLabel?: string;
 }
@@ -49,6 +51,7 @@ export function RunWorkspace({
   topbarExtra,
   resultPanel,
   headerInfo,
+  orchestration,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
 }: RunWorkspaceProps) {
@@ -191,6 +194,7 @@ export function RunWorkspace({
 
         <aside className="side-column">
           {resultPanel}
+          <OrchestrationCard orchestration={orchestration} />
 
           <section className="panel workflow-tabs" aria-label="Artifacts and review views" data-testid="workflow-tabs">
             <div className="tab-list" role="tablist" aria-label="Workflow views">

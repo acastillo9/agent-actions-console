@@ -6,6 +6,8 @@ import {
   type CheckpointResumeDescriptor,
   type CheckpointSummary,
   type CheckpointVersions,
+  type FactoryVerificationException,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 
 import { createRunnerOidcAuthProvider } from "../auth/oidc.js";
@@ -58,6 +60,8 @@ export class RemoteRunner {
   private readonly client: RemoteClient;
   private localRun: LocalRun | null = null;
   private lifecycle: LifecycleController | null = null;
+  private supervisionPolicy: SupervisionPolicy;
+  private verificationException: FactoryVerificationException | null = null;
   private runId: string | undefined;
   private finalSequence: number | undefined;
   private finishedResult: RemoteRunnerResult | null = null;
@@ -69,6 +73,7 @@ export class RemoteRunner {
     this.remoteConfig = options.remoteConfig;
     this.env = options.env ?? {};
     this.onLog = options.onLog ?? (() => undefined);
+    this.supervisionPolicy = this.remoteConfig.registration.supervisionPolicy ?? "legacy";
 
     let resolveStopped!: (result: RemoteRunnerResult) => void;
     this.stopped = new Promise<RemoteRunnerResult>((resolve) => {
@@ -110,6 +115,11 @@ export class RemoteRunner {
       initialHeartbeatIntervalMs: this.remoteConfig.heartbeatIntervalMs,
       onRegistered: (info) => this.handleRegistered(info),
       onCommand: (command) => this.handleCommand(command),
+      onPolicy: (policy) => {
+        this.supervisionPolicy = policy.supervisionPolicy;
+        this.verificationException = policy.verificationException;
+        this.lifecycle?.updateRunnerPolicy(policy);
+      },
       onFatalError: (error) => {
         this.log(`Runner connection rejected (${error.code}): ${error.message}`);
         this.finish({ exitCode: 1, ...(this.runId !== undefined ? { runId: this.runId } : {}) });
@@ -221,6 +231,9 @@ export class RemoteRunner {
       awaitingHumanTimeoutMs: this.remoteConfig.awaitingHumanTimeoutMs,
       deadlineMs: this.remoteConfig.deadlineMs,
       settleTimeoutMs: this.remoteConfig.settleTimeoutMs,
+      startMode: this.remoteConfig.registration.startMode ?? "manual",
+      supervisionPolicy: this.supervisionPolicy,
+      verificationException: this.verificationException,
       env: this.env,
       onFinalized: (event) => this.handleFinalized(event),
       onError: (message) => this.log(message),

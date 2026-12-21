@@ -1,3 +1,9 @@
+---
+title: System Architecture
+description: Components, trust boundaries, protocol, authentication, dispatch, audit, checkpoint/resume, lifecycle, and artifact-store design.
+outline: deep
+---
+
 # Architecture — Phases 1–4
 
 Phase 1 proved that a browser can supervise a local, long-lived Pi process with Superpowers loaded
@@ -350,6 +356,55 @@ flowchart LR
   `scripts/ci/install-agent-resources.sh` remains fail-fast pinned Pi 1.10.0 and Superpowers 7.1.0
   commit verification; no global installs/unpinned branches.
 
+## Factory bootstrap and supervision policy (Plan 1)
+
+- **Dispatch/domain contracts:** `POST /api/runs` accepts optional strict `startMode`
+  (`manual` default, `automatic`) and `supervisionPolicy` (`legacy` default, `factory_v1`). They
+  are separate from future Jira/source identity (not accepted from browser input), included in the
+  dispatch request hash/idempotency and fixed workflow inputs (`start_mode`, `supervision_policy`),
+  and echoed in runner registration. Resume dispatch never bootstraps or replays the original
+  objective and keeps the existing once-only pending-answer path.
+- **Durable orchestration model:** protocol `RunOrchestrationSnapshot` exposes policy/version,
+  bootstrap state and deterministic start/prompt command ids, objective hash, bounded bootstrap
+  error, factory state, gate state (bootstrap, design/plan approvals, execution, review,
+  verification, finish/publication extension point, finish option), bounded unresolved verification
+  failures, durable approval records, and an authorized verification exception. PostgreSQL migration
+  3 adds one-to-one `run_orchestration`, `run_approval_records`, and `run_verification_exceptions`,
+  plus sender actor columns on `commands`; existing runs backfill as manual/legacy. Run list/detail
+  DTOs expose the additive summary/orchestration fields.
+- **Bootstrap authority:** the control-plane `OrchestrationService` triggers automatic bootstrap
+  only after successful pending-run/runner correlation and registration. It persists deterministic
+  `bootstrap:start:<runId>` then `bootstrap:prompt:<runId>` commands with request hashes, sends
+  `start` first, waits for start acceptance plus a ready run state before sending the objective
+  through the normal validated `prompt` path, and marks rejected/failed start or prompt as explicit
+  `bootstrap_failed` without retrying. Reconnect/operator reconnect/control-plane restart reconstruct
+  progress from durable command rows and redeliver only unfinished commands under existing
+  idempotency semantics. Manual/externally discovered runs default manual and are not bootstrapped;
+  checkpoint resumes record `skipped_resume`.
+- **Host-owned policy:** `deriveFactoryPolicyEvidence`/`evaluateFactoryPolicy` in
+  `packages/protocol/src/factory.ts` derive evidence from durable workflow reports, answered
+  structured dialogs, verifications, lifecycle, and state; the projector remains evidence-only.
+  Durable approval rows record kind, choice, outcome, actor identity/role, structured/dialog/tool
+  correlation, artifact/candidate revision, and timestamp; cancellation, dismissal, decline,
+  timeout, input/editor free text, agent text, paths, and acknowledgement-only reports are never
+  approval. The control plane records operator dialog decisions and non-approval outcomes, exposes
+  an approver-only `POST /api/runs/:id/verification-exception` (audited, visibly distinct from
+  green verification), and sends `runner_policy` updates so the runner lifecycle and control-plane
+  finalization enforce the same `factory_v1` function. Factory success requires successful
+  automatic bootstrap when applicable, approved design and plan, completed execution and review
+  evidence, no unresolved failed verification with a passing record or explicit authorized
+  exception, and an explicit finish decision (`push_pr`/`merge_local` approved; `keep_branch`
+  non-publishing allowed and retained as `finishOption`). Legacy/manual completion is unchanged;
+  clean factory shutdown with unmet gates finalizes `failed/workflow_incomplete`, while
+  cancellation/checkpoint/provider/process/timeout outcomes remain distinct. Plan 2 can require a
+  verified publication receipt for `push_pr` via the policy extension point.
+- **Companion/UI:** companion context instructions carry factory_v1 expectations across compaction
+  without auto-approval or autonomous continuation prompts; idle factory runs with unmet gates
+  surface `waiting_for_human_input`/`waiting_for_approval`/`ready_for_finish` host states. The
+  dashboard shows a separate text-only `OrchestrationCard` plus additive list metadata, never
+  conflated with the phase stepper; `NewRun` offers manual/legacy defaults with admin-selectable
+  automatic/factory_v1 while server validation remains authoritative.
+
 ## Deployment and source layout
 
 ```text
@@ -378,5 +433,6 @@ tests/fixtures/             fake-pi.ts scenarios, disposable repo, dialog extens
                             CP/Phase 3 e2e fixtures
 tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume
 tests/static/               Workflow/installer security checks
-docs/                       Architecture, operations, threat model, verification evidence (1–4)
+docs/                       VitePress documentation site, guides, reference, architecture, operations,
+                            threat model, verification evidence (1–4), and browser smoke tests
 ```

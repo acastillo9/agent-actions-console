@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Pool } from "pg";
-import { CHECKPOINT_LIMITS, type ControlRunStatus } from "@agent-actions-console/protocol";
+import {
+  CHECKPOINT_LIMITS,
+  START_MODES,
+  SUPERVISION_POLICIES,
+  type ControlRunStatus,
+  type StartMode,
+  type SupervisionPolicy,
+} from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import type { AuditActor, AuditRepository } from "../audit.js";
 import type { CheckpointsRepository } from "../checkpoints/repository.js";
@@ -14,6 +21,8 @@ import type { GitHubClient } from "../auth/github-api.js";
 import { sha256Hex } from "../auth/crypto.js";
 import { findAllowedRepository } from "../auth/policy.js";
 import { toRunDetail, type RunDetail } from "../runs/repository.js";
+import type { OrchestrationRepository } from "../orchestration/repository.js";
+import type { OrchestrationService } from "../orchestration/service.js";
 import type { DispatchRepository } from "./repository.js";
 
 export class DispatchError extends Error {
@@ -41,6 +50,8 @@ const DispatchInputSchema = z
     objective: z.string().max(16_000).optional(),
     model: z.string().max(128).optional(),
     executionMode: z.enum(["inline", "subagent"]).optional(),
+    startMode: z.enum(START_MODES).optional(),
+    supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),
     inactivityTimeoutMs: z.number().int().min(60_000).max(21_600_000).optional(),
     resumeFromRunId: z.string().uuid().optional(),
     pendingAnswer: z
@@ -108,12 +119,22 @@ export class DispatchService {
       audit: AuditRepository;
       metrics: MetricsRegistry;
       github: GitHubClient;
+      orchestration: OrchestrationRepository;
+      orchestrationService?: OrchestrationService;
       now?: () => number;
     },
   ) {}
 
   private now(): number {
     return (this.deps.now ?? Date.now)();
+  }
+
+  private async detailWithOrchestration(run: RunRecord): Promise<RunDetail> {
+    const orchestration = await this.deps.orchestration.snapshot(run.id).catch(() => null);
+    return {
+      ...toRunDetail(run),
+      ...(orchestration !== null ? { orchestration } : {}),
+    };
   }
 
   parseAndValidate(
@@ -200,6 +221,8 @@ export class DispatchService {
     let objective: string;
     let model: string;
     let executionMode: "inline" | "subagent";
+    const startMode: StartMode = input.startMode ?? "manual";
+    const supervisionPolicy: SupervisionPolicy = input.supervisionPolicy ?? "legacy";
     let resumeFromRunId: string | null = null;
     let checkpointId: string | null = null;
     let pendingAnswer: string | null = null;
@@ -287,6 +310,8 @@ export class DispatchService {
       model,
       executionMode,
       inactivityTimeoutMs: input.inactivityTimeoutMs ?? null,
+      startMode,
+      supervisionPolicy,
       resumeFromRunId,
       checkpointId,
       hasPendingAnswer: pendingAnswer !== null,
@@ -320,7 +345,7 @@ export class DispatchService {
         return {
           statusCode: 202,
           body: {
-            run: toRunDetail(run),
+            run: await this.detailWithOrchestration(run),
             dispatch: {
               id: existingBefore.id,
               state: existingBefore.state,
@@ -426,6 +451,20 @@ export class DispatchService {
         },
         client,
       );
+      await this.deps.orchestration.ensure(
+        run.id,
+        {
+          startMode,
+          supervisionPolicy,
+          bootstrapState:
+            resumeFromRunId !== null
+              ? "skipped_resume"
+              : startMode === "automatic"
+                ? "pending"
+                : "not_required",
+        },
+        client,
+      );
       return { inserted: true as const, run };
     });
 
@@ -444,7 +483,7 @@ export class DispatchService {
       return {
         statusCode: 202,
         body: {
-          run: toRunDetail(run),
+          run: await this.detailWithOrchestration(run),
           dispatch: {
             id: inserted.existing.id,
             state: inserted.existing.state,
@@ -460,6 +499,8 @@ export class DispatchService {
       objective,
       model,
       execution_mode: executionMode,
+      start_mode: startMode,
+      supervision_policy: supervisionPolicy,
       control_plane_run_id: run.id,
       resume_from_run_id: resumeFromRunId ?? "",
       inactivity_timeout_ms:
@@ -486,7 +527,10 @@ export class DispatchService {
           error: errorMessage,
         },
       ).catch(() => ({ event: null }));
-      if (finalized.event) this.deps.metrics.inc("run_dispatch_failed_total");
+      if (finalized.event) {
+        this.deps.metrics.inc("run_dispatch_failed_total");
+        await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
+      }
       await this.deps.audit.recordBestEffort({
         actor: { type: actor.type, id: actor.id, login: actor.login },
         runId: run.id,
@@ -500,6 +544,7 @@ export class DispatchService {
 
     await this.deps.dispatch.markDispatched(dispatchId, run.id);
     const updated = await this.deps.runs.updateDispatchState(run.id, "dispatched", null);
+    const dispatchedRun = (await this.deps.runs.findById(run.id)) ?? updated ?? run;
     this.deps.metrics.inc("run_dispatched_total");
     await this.deps.audit.recordBestEffort({
       actor: { type: actor.type, id: actor.id, login: actor.login },
@@ -513,6 +558,8 @@ export class DispatchService {
         workflowRef,
         model,
         executionMode,
+        startMode,
+        supervisionPolicy,
         resumeFromRunId,
         checkpointId,
         idempotencyKey,
@@ -521,7 +568,7 @@ export class DispatchService {
     return {
       statusCode: 202,
       body: {
-        run: toRunDetail(updated ?? run),
+        run: await this.detailWithOrchestration(dispatchedRun),
         dispatch: { id: dispatchId, state: "dispatched", idempotentReplay: false },
       },
     };
@@ -544,7 +591,10 @@ export class DispatchService {
       throw new DispatchError(409, "RUN_ALREADY_FINISHED", `Run is already ${run.status}`);
     }
     if (run.cancelRequestedAt !== null) {
-      return { statusCode: 202, body: { run: toRunDetail(run) } };
+      return {
+        statusCode: 202,
+        body: { run: await this.detailWithOrchestration(run) },
+      };
     }
     if (run.githubRunId === null) {
       const finalized = await finalizePendingRun(
@@ -580,10 +630,11 @@ export class DispatchService {
         details: { mechanism: "local_pending_cancel" },
       });
       this.deps.metrics.inc("run_cancelled_total");
+      await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
       const updated = await this.deps.runs.findById(run.id);
       return {
         statusCode: 202,
-        body: { run: toRunDetail(updated ?? run) },
+        body: { run: await this.detailWithOrchestration(updated ?? run) },
       };
     }
     if (this.deps.config.githubApp === undefined) {
@@ -608,6 +659,7 @@ export class DispatchService {
       throw new DispatchError(502, "CANCEL_FAILED", "GitHub Actions cancellation failed");
     }
     const updated = await this.deps.runs.markCancelRequested(run.id);
+    await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
     await this.deps.audit.recordBestEffort({
       actor: { type: actor.type, id: actor.id, login: actor.login },
       runId: run.id,
@@ -623,7 +675,7 @@ export class DispatchService {
     this.deps.metrics.inc("run_cancelled_total");
     return {
       statusCode: 202,
-      body: { run: toRunDetail(updated ?? run) },
+      body: { run: await this.detailWithOrchestration(updated ?? run) },
     };
   }
 
@@ -649,6 +701,7 @@ export class DispatchService {
       ).catch(() => ({ event: null }));
       if (!finalized.event) continue;
       finalizedCount += 1;
+      await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
       await this.deps.runs
         .updateDispatchState(run.id, "failed", "Runner did not connect before the dispatch timeout")
         .catch(() => undefined);

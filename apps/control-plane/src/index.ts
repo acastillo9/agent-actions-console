@@ -16,6 +16,8 @@ export * from "./dispatch/repository.js";
 export * from "./dispatch/service.js";
 export * from "./events/repository.js";
 export * from "./metrics.js";
+export * from "./orchestration/repository.js";
+export * from "./orchestration/service.js";
 export * from "./redaction.js";
 export * from "./relay/operator-socket.js";
 export * from "./relay/runner-socket.js";

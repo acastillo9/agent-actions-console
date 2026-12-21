@@ -38,6 +38,8 @@ interface LifecycleHarness {
 function createHarness(options: {
   inactivityTimeoutMs?: number;
   settleTimeoutMs?: number;
+  startMode?: "manual" | "automatic";
+  supervisionPolicy?: "legacy" | "factory_v1";
 } = {}): LifecycleHarness {
   const tempDir = mkdtempSync(join(tmpdir(), "aac-lifecycle-"));
   const targetDir = join(tempDir, "target");
@@ -74,6 +76,10 @@ function createHarness(options: {
     artifactDir,
     inactivityTimeoutMs: options.inactivityTimeoutMs ?? 0,
     settleTimeoutMs: options.settleTimeoutMs ?? 2_000,
+    ...(options.startMode !== undefined ? { startMode: options.startMode } : {}),
+    ...(options.supervisionPolicy !== undefined
+      ? { supervisionPolicy: options.supervisionPolicy }
+      : {}),
     env: {},
     onFinalized: (event) => {
       finalized.push(event);
@@ -274,6 +280,57 @@ describe("runner lifecycle finalization", () => {
     const event = await harness.lifecycle.finalizeAfterShutdown();
     expect(event?.payload.status).toBe("completed");
     expect(harness.run.pid).toBeUndefined();
+  });
+
+  it("fails a clean factory_v1 shutdown with typed workflow_incomplete when gates are unmet", async () => {
+    const harness = createHarness({
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+    });
+    await harness.run.start();
+    const settled = waitForRunEvent(
+      harness.run,
+      (event) => event.type === "agent_settled",
+      () => harness.run.prompt("hello without policy evidence"),
+    );
+    await settled;
+    await harness.run.shutdown();
+    const event = await harness.lifecycle.finalizeAfterShutdown();
+    expect(event?.payload).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+    });
+    expect(event?.payload.error).toContain("Factory policy v1 incomplete");
+    expect(event?.payload.error).toContain("design_approval");
+  });
+
+  it("keeps factory_v1 cancellation, provider errors, and timeouts distinct", async () => {
+    const providerHarness = createHarness({ supervisionPolicy: "factory_v1" });
+    await providerHarness.run.start();
+    const providerSettled = waitForRunEvent(
+      providerHarness.run,
+      (event) => event.type === "agent_settled",
+      () => providerHarness.run.prompt("provider-error shutdown"),
+    );
+    await providerSettled;
+    await providerHarness.run.shutdown();
+    await providerHarness.lifecycle.finalizeAfterShutdown();
+    const providerEvent = await providerHarness.waitForFinalized();
+    expect(providerEvent.payload).toMatchObject({
+      status: "failed",
+      reason: "provider_error",
+    });
+
+    const cancelHarness = createHarness({ supervisionPolicy: "factory_v1" });
+    await cancelHarness.run.start();
+    const streaming = waitForRunEvent(
+      cancelHarness.run,
+      (event) => event.type === "assistant_delta",
+      () => cancelHarness.run.prompt("long stream factory cancel"),
+    );
+    await streaming;
+    const cancelled = await cancelHarness.lifecycle.cancel("SIGTERM");
+    expect(cancelled?.payload).toMatchObject({ status: "cancelled", reason: "SIGTERM" });
   });
 
   it("finalizes inactivity timeouts as failed and shuts Pi down", async () => {

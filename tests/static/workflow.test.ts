@@ -44,6 +44,12 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/objective:/);
     expect(workflow).toMatch(/model:/);
     expect(workflow).toMatch(/execution_mode:/);
+    expect(workflow).toMatch(/start_mode:/);
+    expect(workflow).toMatch(/supervision_policy:/);
+    expect(workflow).toMatch(/RUN_START_MODE/);
+    expect(workflow).toMatch(/RUN_SUPERVISION_POLICY/);
+    expect(workflow).toMatch(/allowedStartModes/);
+    expect(workflow).toMatch(/allowedPolicies/);
     expect(workflow).toMatch(/control_plane_run_id:/);
     expect(workflow).toMatch(/resume_from_run_id:/);
     expect(workflow).toMatch(/inactivity_timeout_ms:/);

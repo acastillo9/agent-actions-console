@@ -88,7 +88,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
   it("migrates an empty database and is idempotent", async () => {
     const db = await setup({ migrate: false });
     const applied = await runMigrations(db.pool);
-    expect(applied).toEqual([1, 2]);
+    expect(applied).toEqual([1, 2, 3]);
     expect(await runMigrations(db.pool)).toEqual([]);
     const tables = await db.pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -103,7 +103,10 @@ describe("control plane PostgreSQL schema and repositories", () => {
       "oauth_states",
       "oidc_replays",
       "operator_sessions",
+      "run_approval_records",
       "run_events",
+      "run_orchestration",
+      "run_verification_exceptions",
       "runner_sessions",
       "runs",
       "schema_migrations",

@@ -42,6 +42,8 @@ export interface RunFinalizedPayload {
   error: string | null;
   messageCount?: number;
   sessionId?: string | null;
+  /** Explicit finish decision retained for downstream Jira/publication mapping. */
+  finishOption?: "push_pr" | "keep_branch" | "merge_local" | null;
 }
 
 const safeRelativeArtifactPath = z
@@ -89,5 +91,6 @@ export const RunFinalizedPayloadSchema = z
     error: z.string().max(RELAY_LIMITS.maxErrorChars).nullable(),
     messageCount: z.number().int().min(0).optional(),
     sessionId: z.string().max(256).nullable().optional(),
+    finishOption: z.enum(["push_pr", "keep_branch", "merge_local"]).nullable().optional(),
   })
   .strict();

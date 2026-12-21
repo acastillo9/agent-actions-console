@@ -1,0 +1,154 @@
+---
+title: Runner Relay
+description: Runner WebSocket authentication, registration, relay frames, persistence ordering, reconnect, and checkpoint transfer.
+outline: deep
+---
+
+# Runner relay
+
+The remote runner connects **outbound** to the control plane at `/runner`. It does not open an
+inbound listener. Relay frames wrap the same browser commands and bridge events used elsewhere,
+adding runner registration, heartbeats, acknowledgements, and session renewal.
+
+## Connection and authentication
+
+The runner derives its WebSocket URL from `CONTROL_PLANE_URL`: HTTPS becomes WSS and the path
+becomes `<base>/runner`. Non-loopback URLs must use HTTPS/WSS; credentials, query tokens, and path
+traversal are rejected.
+
+| Environment | Authentication |
+|---|---|
+| Production / GitHub Actions | Fresh GitHub Actions OIDC JWT for `CONTROL_PLANE_OIDC_AUDIENCE`, sent in the handshake `Authorization` header. |
+| Test/manual OIDC | Static `RUNNER_OIDC_TOKEN` in the Authorization header (never a CLI flag or URL). |
+| Local dev/test | `CONTROL_PLANE_RUNNER_TOKEN` environment value; rejected by production control planes. |
+
+The OIDC JWT is never placed in a URL or log. On a successful first registration, the control
+plane returns a short-lived opaque runner session token (`aac_rs_...`) in `runner_registered`. The
+runner keeps it in memory, uses it for reconnects, and requests one fresh OIDC token on a `401`.
+The control plane stores only a hash of the session token and binds it to run, repository, and
+attempt. Finalization or cancellation revokes it with a bounded reconnect grace.
+
+## Registration
+
+The first runner frame is `runner_register` with a `registration` object:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `repository` | Yes | `{ owner, name, id }` with immutable numeric ID. |
+| `githubRunId`, `githubRunAttempt` | Yes | GitHub Actions run identity. |
+| `runId` | Reconnect | Existing control-plane run ID for a reconnect. |
+| `controlPlaneRunId` | Dispatch | Pending run UUID supplied by browser dispatch for correlation. |
+| `ref`, `sha` | Yes | Target ref and resolved lowercase hex commit. |
+| `workflowRef`, `workflowSha` | Production | Workflow identity bound to OIDC claims. |
+| `target`, `objective`, `model`, `executionMode` | No | Bounded metadata passed from the workflow. |
+| `startMode`, `supervisionPolicy` | No | Validated host metadata (`manual`/`automatic`, `legacy`/`factory_v1`); must match stored run policy when supplied. |
+| `lastAckedSequence` | No | Durable high-water mark for resynchronization. |
+
+Registration is rejected when:
+
+- OIDC claims or the session token do not match the repository, workflow, ref, SHA, run, or attempt.
+- A pending dispatch identity does not match the existing run.
+- Another active runner writer owns the run attempt (`RUN_ALREADY_CONNECTED`).
+- The run is already terminal (`RUN_ALREADY_FINISHED`).
+- A resume checkpoint is expired, already restored by another run, has the wrong repository, or
+  does not match the workspace base SHA.
+
+## Relay frames
+
+### Runner to control plane
+
+| Frame | Payload |
+|---|---|
+| `runner_register` | `registration` object described above. |
+| `runner_event` | `event`: a complete protocol event envelope. |
+| `runner_heartbeat` | No additional fields. |
+
+### Control plane to runner
+
+| Frame | Payload |
+|---|---|
+| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor. |
+| `runner_event_ack` | Durable `sequence` acknowledged. |
+| `runner_command` | Run-scoped validated browser `command`. |
+| `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, and nullable bounded `verificationException` record. |
+| `runner_heartbeat_ack` | No additional fields. |
+| `runner_error` | `code`, bounded `message`, `fatal` flag. |
+
+All relay frames carry `protocolVersion: 1` and are strict discriminated unions. The optional
+`resume` descriptor contains the bounded checkpoint summary plus a nullable pending answer string;
+it is delivered only to the bound resumed run.
+
+## Persistence and acknowledgement order
+
+For every `runner_event`:
+
+1. Validate the frame and event envelope.
+2. Verify the event belongs to the registered run.
+3. Apply central deterministic redaction and size/rate/event-count limits.
+4. Persist under unique `(run_id, sequence)` in PostgreSQL.
+5. Acknowledge with `runner_event_ack`.
+6. Broadcast to subscribed authorized operators.
+
+Duplicate delivery of an already persisted sequence is idempotent only when the redacted payload
+hash matches. Conflicting content returns `SEQUENCE_CONFLICT`. Gaps return `SEQUENCE_GAP`.
+Oversized frames, invalid frames, overload, and finished runs return typed relay errors.
+
+A same-sequence retry cannot be acknowledged before it is durably stored. Events are never
+broadcast ahead of persistence.
+
+## Commands
+
+The control plane sends `runner_command` only to the active writer for that run. Commands are
+run-scoped, validated, and deduplicated by `(run_id, commandId)` request hash. The runner executes
+the command through the same `LocalRun` aggregate used by the local bridge, preserving command
+lanes, dialog handling, replay, and safe-boundary checkpoint behavior. Automatic runs receive
+deterministic control-plane-generated `bootstrap:start:<runId>` then `bootstrap:prompt:<runId>`
+commands only after registration; the objective prompt is not sent until start completion and a
+ready state are observed, and unfinished bootstrap commands are the only ones redelivered on
+reconnect/restart. Manual and resumed runs are never auto-bootstrapped. `runner_policy` frames keep
+the runner's factory completion policy and authorized verification exception aligned with durable
+control-plane state.
+
+## Heartbeats and reconnect
+
+- The control plane sends its expected `heartbeatIntervalMs` in `runner_registered`.
+- The runner sends heartbeats and handles heartbeat acknowledgements.
+- On disconnect, the run becomes `disconnected`; the control plane retains the previous status.
+- The runner reconnects with backoff and jitter using its bound session token or a fresh OIDC
+  exchange.
+- `runner_registered.lastPersistedSequence` plus the runner's bounded outbox determines which
+  unacknowledged events and unfinished commands must be resent.
+- If the runner remains unreachable past `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane finalizes
+  `failed/runner_unreachable`, revokes sessions, and rejects late connections.
+
+The runner outbox is bounded by `--outbox-max-events` (default 10,000) and `--outbox-max-bytes`
+(default 32 MiB). Exceeding it fails closed rather than growing without bound.
+
+## Relay errors
+
+| Code | Meaning |
+|---|---|
+| `INVALID_FRAME` | Malformed envelope or frame shape. |
+| `INVALID_REGISTRATION` | Registration identity/claims/run mismatch. |
+| `RUN_ALREADY_CONNECTED` | Another active runner owns the attempt. |
+| `RUN_ALREADY_FINISHED` | Run is terminal. |
+| `RUN_NOT_FOUND` | No matching run. |
+| `SEQUENCE_CONFLICT` | Sequence exists with different content. |
+| `SEQUENCE_GAP` | Sequence is ahead of expected contiguous history. |
+| `FRAME_TOO_LARGE` | Frame exceeds relay size limit. |
+| `OVERLOADED` | Rate/queue/event bounds exceeded. |
+| `INTERNAL_ERROR` | Unexpected server failure. |
+
+## Checkpoint transfer
+
+Checkpoint artifacts do **not** travel inside relay frames. The runner uses runner-session-
+authenticated HTTPS endpoints:
+
+- `PUT /api/runner/checkpoints/:checkpointId` — upload encrypted artifact blobs and the checkpoint
+  summary.
+- `GET /api/runner/checkpoints/:checkpointId` — download artifacts for the run bound to that
+  checkpoint.
+
+The control plane checks safe-boundary state, repository/run identity, manifest names, SHA-256,
+sizes, idempotent retries, expiry, and restore binding. See [HTTP API](/reference/http-api#runner-checkpoint-transfer)
+and [Checkpoints and resume](/console/checkpoints-and-resume).

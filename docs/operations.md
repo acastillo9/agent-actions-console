@@ -1,3 +1,9 @@
+---
+title: Operations Runbook
+description: Production deployment, configuration, remote runner mode, checkpoints, limits, recovery, and operational procedures.
+outline: deep
+---
+
 # Operations — Phases 1–4
 
 Phase 1 provides a loopback-only bridge for supervising Pi + Superpowers. Phase 2 adds a private
@@ -67,6 +73,33 @@ Playwright e2e requires ports 4317, 4318, and 4319 free. The pinned-Pi companion
 `pnpm --filter pi-extension test` runs when Pi 1.10.0 is available and skips cleanly when absent.
 `pnpm audit --prod` and production-equivalent empty-database migrations are part of the Phase 4
 evidence in [verification/phase-4.md](verification/phase-4.md).
+
+## Documentation site
+
+The VitePress site is rooted at `docs/` and built independently from the production dashboard. It
+uses Node 22.23.1 and the pinned root dev dependencies (`vitepress`, `vitepress-plugin-mermaid`,
+`mermaid`).
+
+```bash
+pnpm docs:dev       # http://127.0.0.1:4322
+pnpm docs:build     # static output in docs/.vitepress/dist, strict dead-link checks
+pnpm docs:preview   # serve the built site on 127.0.0.1:4322
+pnpm docs:test      # build + Playwright preview and dev-server smoke suites (port 4322 must be free)
+pnpm docs:test:dev  # dev-server regression suite only
+```
+
+The site is rooted at `docs/index.md`. Reader guides live under `docs/guide/`, `docs/console/`,
+`docs/deployment/`, `docs/reference/`, and `docs/development/`; the existing architecture,
+operations, threat model, and Phase 1–4 verification reports remain canonical references and are
+linked from the navigation. Configuration, sidebar entries, branding, and Mermaid options live in
+`docs/.vitepress/config.ts`; theme and brand CSS live in `docs/.vitepress/theme/`; static assets
+live in `docs/public/`. `playwright.docs.config.ts` and `tests/docs/docs.spec.ts` cover landing
+content, navigation, local search, Mermaid rendering, mobile navigation, dark mode, not-found
+behavior, and internal links on the built preview. `playwright.docs-dev.config.ts` and
+`tests/docs/dev/dev-server.spec.ts` start the real `docs:dev` server and fail on uncaught client or
+console errors, catching Vite dev-only dependency interop issues. `pnpm typecheck` also checks
+`docs/tsconfig.json`. No documentation check requires PostgreSQL, GitHub credentials, or paid model
+calls.
 
 ## Production deployment (containerized single-node)
 
@@ -273,8 +306,11 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   state/nonce), `runner_sessions` (hashed bound tokens/revocation/grace), `oidc_replays` (hashed
   `jti`/token expiry), `dispatch_requests` (actor idempotency key/request hash/state),
   `checkpoints`/`checkpoint_artifacts` (bounded metadata/references), `audit_log` (append-only
-  trigger rejects UPDATE/DELETE), and `schema_migrations`. Migrations run under an advisory lock
-  and are idempotent.
+  trigger rejects UPDATE/DELETE), and `schema_migrations`. Migration 3 adds `run_orchestration`
+  (one-to-one policy/bootstrap/factory gate state, backfilled manual/legacy), durable
+  `run_approval_records` (decision/choice/actor role/correlation/revision), `run_verification_exceptions`
+  (authorized host-recorded exceptions), and command sender actor columns. Migrations run under an
+  advisory lock and are idempotent.
 - Runner events are bounded/validated, centrally redacted deterministically, persisted
   transactionally with run/command state updates, acknowledged, then broadcast. Duplicate
   sequence same-hash retry is idempotent; conflicting/gap/oversized/over-limit events are rejected
@@ -353,6 +389,8 @@ or URLs).
 | `RUN_OBJECTIVE` / `--objective` | none | Bounded 16,000-char initial objective metadata |
 | `RUN_MODEL` / `--model` | none | Allowlisted model passed to Pi |
 | `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` or `subagent` metadata |
+| `RUN_START_MODE` / `--start-mode` | `manual` | `manual` or `automatic` host bootstrap mode metadata |
+| `RUN_SUPERVISION_POLICY` / `--supervision-policy` | `legacy` | `legacy` or `factory_v1` host completion policy metadata |
 | `RUN_FINISH_PUBLISH_ENABLED` / `--allow-finish-publish` | off | Explicit opt-in for finish Push/PR options; strict `true/false/1/0`; detached CI never enables local merge |
 | `RUN_INACTIVITY_TIMEOUT_MS` / `--inactivity-timeout-ms` | `1800000` | `0` disables; resets on activity |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` / `--awaiting-human-timeout-ms` | `1800000` | Separate pending-dialog timeout; no auto-approval |
@@ -373,14 +411,55 @@ and unavailable in the trusted read-only workflow. Checkpoints are uploaded to t
 encrypted artifact store over a runner-session-authenticated HTTPS endpoint; restore downloads the
 same way.
 
+## Automatic factory bootstrap and factory_v1 completion (Plan 1)
+
+- **Selection:** browser dispatch (admin only) may pass `startMode: "automatic"` and/or
+  `supervisionPolicy: "factory_v1"`; both default to `manual` and `legacy` so existing manual runs
+  and externally discovered/manual workflows are unchanged. The fixed workflow accepts only
+  validated `start_mode`/`supervision_policy` choice inputs and forwards them as runner metadata.
+- **Bootstrap:** after pending-run/runner correlation and successful registration, the control
+  plane persists deterministic `bootstrap:start:<runId>` and `bootstrap:prompt:<runId>` commands,
+  sends `start` first, waits for start acceptance and a ready state, then sends the objective once
+  through the normal validated prompt path. Rejected/failed start or prompt sets visible
+  `bootstrap_failed` orchestration state/error without retry and leaves no silent ready run.
+  Reconnects, operator reconnects, and control-plane restarts reconstruct progress from durable
+  rows and redeliver only unfinished commands; checkpoint resumes are `skipped_resume` and never
+  replay the objective or pending answer.
+- **Host orchestration:** `GET /api/runs` exposes additive start/policy/bootstrap/factory metadata;
+  `GET /api/runs/:id` adds the bounded `orchestration` snapshot (`bootstrapping`, `active`,
+  `waiting_for_human_input`, `waiting_for_approval`, `ready_for_finish`, terminal states; gates;
+  durable approvals; unresolved verification failures; exception). Stale `stopped`/provisional
+  transport completion is not Jira-ready completion evidence. Durable approval rows correlate
+  structured request/dialog/tool ids with actor identity/role and artifact/candidate revision;
+  cancellation/decline/timeout/free text/acknowledgements are non-approval.
+- **Completion rules:** `factory_v1` requires successful automatic bootstrap when applicable,
+  approved design and plan dialogs, reported/observed execution and review completion, passing
+  reported/observed verification with no unresolved failed verification (or an explicit authorized
+  exception), and an explicit finish decision. `keep_branch` is a valid non-publishing finish and
+  is retained in `run_finalized.finishOption`/orchestration; `push_pr` remains approval-gated and
+  publication-receipt gating is reserved for Plan 2. Clean shutdown with unmet gates finalizes
+  `failed/workflow_incomplete`; cancellation, checkpointing, provider/process errors, and timeouts
+  keep their own outcomes.
+- **Authorized exception:** approver/admin `POST /api/runs/:id/verification-exception` with a
+  bounded reason records an audited exception and sends `runner_policy` to the active runner. The
+  orchestration snapshot/UI labels it `verification.exception` distinctly from reported/observed
+  passing tests; it never fabricates a green test result.
+- **Troubleshooting:** inspect `GET /api/runs/:id` `orchestration.bootstrapState/bootstrapError`,
+  `factoryState/factoryStateReason`, gates, approvals, and verification failures; `GET
+  /api/runs/:id/events` shows the durable command/event trail; `GET /api/audit?runId=...` shows
+  bootstrap/exception/command actions. A `workflow_incomplete` result means required gates were
+  missing at normal shutdown, not that the process crashed. The companion pattern guard and host
+  gates are not a sandbox; Pi still runs with the trusted job's OS permissions.
+
 ## GitHub Actions workflow
 
 `.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only on a trusted same-repository
 ref. Inputs are validated: same-repository `target_ref` (branch/tag/commit SHA), bounded non-empty
 `objective`, allowlisted `model` (`kimi-k3.1-pro`), optional `execution_mode` (`inline` or
-`subagent`), and optional UUID-or-empty `control_plane_run_id`/`resume_from_run_id` correlation.
-Raw bridge commands, shell inputs, install scripts, arbitrary workflows, and fork refs are not
-accepted.
+`subagent`), validated `start_mode` (`manual`/`automatic`, default `manual`) and
+`supervision_policy` (`legacy`/`factory_v1`, default `legacy`), and optional UUID-or-empty
+`control_plane_run_id`/`resume_from_run_id` correlation. Raw bridge commands, shell inputs, install
+scripts, arbitrary workflows, and fork refs are not accepted.
 
 Repository configuration:
 
@@ -583,6 +662,10 @@ Repository configuration:
 - Phases/tasks/verification remain best-effort model/event driven; evidence sources never imply
   authority, and unrelated successful commands/documents never prove approval or green tests.
   Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
+  `factory_v1` completion gates are host-owned durable policy, but Pi/Superpowers and the companion
+  extension still execute inside the trusted job with OS permissions; the pattern guard is not a
+  sandbox, and Jira/publication integration is deferred to later plans (Plan 2 adds verified
+  publication receipts via the policy extension point).
 - Artifact previews are bounded and stored as durable preview events; the Phase 4 encrypted artifact
   store holds private checkpoint/session artifacts (not arbitrary repository browsing/downloads).
   GitHub Actions artifact upload remains bounded/redacted with 7-day retention.

@@ -103,8 +103,19 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
                     <span className="run-meta-line muted">
                       Runner: {run.runnerConnected ? "connected" : "not connected"}
                       {run.model ? ` · Model: ${run.model}` : ""}
+                      {run.startMode ? ` · Start: ${run.startMode}` : ""}
+                      {run.supervisionPolicy ? ` · Policy: ${run.supervisionPolicy}` : ""}
+                      {run.factoryState ? ` · Factory: ${run.factoryState}` : ""}
+                      {run.bootstrapState && run.bootstrapState !== "not_required"
+                        ? ` · Bootstrap: ${run.bootstrapState}`
+                        : ""}
                       {run.endedAt ? ` · Ended: ${run.endedAt}` : ` · Updated: ${run.updatedAt}`}
                     </span>
+                    {run.bootstrapError ? (
+                      <span className="run-meta-line error" data-testid="run-bootstrap-error">
+                        {run.bootstrapError}
+                      </span>
+                    ) : null}
                     {run.dispatchError ? (
                       <span className="run-meta-line error" data-testid="run-dispatch-error">
                         {run.dispatchError}

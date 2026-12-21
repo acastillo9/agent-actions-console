@@ -1,0 +1,118 @@
+---
+title: Results and Finishing
+description: Interpret run outcomes, finalization payloads, artifacts, finish options, and publication limits.
+outline: deep
+---
+
+# Results and finishing
+
+> Factory note: for `factory_v1` runs, a clean Finish run with unmet required gates produces the
+> typed `failed/workflow_incomplete` result instead of `completed/normal_completion`. A non-publishing
+> finish decision selecting "Keep branch (no push)" can complete successfully and is retained in
+> `run_finalized.finishOption` plus durable orchestration/approval records for later mapping.
+
+A run is complete only when it has a terminal outcome and a finalized record. The console shows a
+result panel with the status, reason, summary, error, branch, commit, pull-request reference when
+present, artifacts, and message/session counts.
+
+## Terminal outcomes
+
+Control-plane runs end in one of four terminal states:
+
+| Status | Meaning |
+|---|---|
+| `completed` | The agent settled normally and the runner finalized the run. |
+| `failed` | A provider error, Pi exit, timeout, runner loss, dispatch failure, unsafe checkpoint, or resume failure ended the run. |
+| `cancelled` | An operator cancelled the workflow or pending dispatch, or the job was cancelled. |
+| `checkpointed` | The run ended at a safe boundary after storing a checkpoint; it is not `completed`. |
+
+Common final reasons include `normal_completion`, `provider_error`, `pi_exit`, `inactivity_timeout`,
+`awaiting_human_timeout`, `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`,
+`cancelled_before_dispatch`, `checkpoint_deadline`, `resume_failed`, and
+`checkpoint_unsafe_boundary`.
+
+## Finalization is a durable handshake
+
+Remote completion follows this sequence:
+
+1. Wait for `agent_settled`.
+2. Collect final state and messages.
+3. Refresh bounded workflow artifacts.
+4. Write redacted `run-summary.json` and `events.jsonl`.
+5. Emit `run_finalized` with the final status, reason, summary, branch, optional commit, safe
+   pull-request reference, artifacts, error, message count, and session ID.
+6. Wait for the control plane's durable acknowledgement, bounded by `--final-ack-timeout-ms`
+   (default 15 seconds).
+7. Exit.
+
+If the final event is not acknowledged, the runner exits nonzero. The control plane's offline
+timeout can then finalize the run as `failed/runner_unreachable`.
+
+## Artifacts
+
+There are two different artifact mechanisms:
+
+- **Run artifacts** referenced by `run_finalized` are bounded, redacted files such as
+  `run-summary.json` and `events.jsonl`. The trusted GitHub Actions workflow uploads them as a
+  private Actions artifact with 7-day retention.
+- **Checkpoint artifacts** (session JSONL, Git bundle, patch, untracked archive) are private
+  encrypted blobs stored only in the control-plane artifact store. They are never attached to
+  browser history or Actions uploads.
+
+Artifact paths in finalization payloads must be safe relative paths. Pull-request URLs must use
+`https://`. A reported branch, commit, or PR link is an observation, not proof that this run
+performed a push or merge.
+
+## Finish decisions
+
+When Superpowers reaches finishing, the companion can request a finish approval. The finish card
+maps dialog choices to three option IDs:
+
+| Option | Intent |
+|---|---|
+| `push_pr` | Publish a branch and create/update a pull request. |
+| `keep_branch` | Keep the work on its branch without pushing. |
+| `merge_local` | Merge locally. |
+
+Availability depends on environment and policy:
+
+- **Local bridge:** finish publishing options are disabled by default. The operator must start the
+  bridge with `--allow-finish-publish` to make push/PR choices available.
+- **Detached CI / trusted Actions workflow:** local merge is never offered, and finish publishing
+  remains disabled because the reviewed workflow has read-only repository permission.
+
+Unavailable options are shown disabled with their reason. If Pi requested a finish decision but has
+not presented a dialog, the card waits and offers no response. If no dialog is pending during
+finishing, the card can send one explicit finish instruction as a normal prompt after a local
+operator selection; this fallback is one-shot and still respects unavailable options.
+
+### Finish approval is explicit
+
+- Selecting a choice or confirming sends the actual dialog response.
+- Declining or cancelling sends a non-approval response.
+- Text entered into an input or editor dialog is feedback, not approval.
+- A previously approved choice, a plan document, a passing test, or an agent statement is not a new
+  approval.
+- Nothing is merged, pushed, discarded, or auto-approved by the dashboard itself.
+
+## Finishing safeguards
+
+- The companion extension's command guard blocks destructive Git commands, `gh pr merge`, and
+  push/PR actions until an explicit approved finish choice exists. It is defense-in-depth, not a
+  sandbox.
+- Remote runs never replay prior push/PR side effects after resume.
+- Checkpoint finalization writes no finish or PR metadata for the checkpoint itself.
+- The trusted workflow has `contents: read` and no automatic push, PR creation, or merge.
+
+## Inspecting a failed or unusual outcome
+
+1. Read the status badge and result reason.
+2. Open the result panel's error and summary.
+3. Review the event timeline around the failure: process exit, provider error, timeout, dialog
+   expiry, or relay disconnect.
+4. In the control plane, inspect the run detail and admin audit records for authorization, cancel,
+   dispatch, checkpoint, or resume decisions.
+5. For resume failures, check `checkpointStatus`, `resumeFromRunId`, and the failure codes in
+   [Checkpoints and resume](/console/checkpoints-and-resume#checkpoint-statuses-and-failures).
+
+For exact payload fields, see [Events](/reference/events#finalization-and-replay).

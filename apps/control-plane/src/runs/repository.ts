@@ -1,11 +1,27 @@
 import type { Pool, PoolClient } from "pg";
 import {
+  type BootstrapState,
   type ControlRunStatus,
+  type FactoryState,
+  type FinishOptionId,
   type RunFinalizedPayload,
+  type RunOrchestrationSnapshot,
   type RunPullRequestRef,
+  type StartMode,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 
 export type Queryable = Pool | PoolClient;
+
+export interface RunOrchestrationBase {
+  startMode: StartMode;
+  supervisionPolicy: SupervisionPolicy;
+  bootstrapState: BootstrapState;
+  bootstrapError: string | null;
+  factoryState: FactoryState;
+  factoryStateReason: string | null;
+  finishOption: FinishOptionId | null;
+}
 
 export interface RunRecord {
   id: string;
@@ -49,6 +65,7 @@ export interface RunRecord {
   resumeAnswer: string | null;
   resumeAnswerDeliveredAt: string | null;
   cancelRequestedAt: string | null;
+  orchestration: RunOrchestrationBase | null;
 }
 
 export interface RunSummary {
@@ -74,6 +91,13 @@ export interface RunSummary {
   dispatchError?: string | null;
   resumeFromRunId?: string | null;
   createdBy?: string | null;
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
+  bootstrapState?: BootstrapState;
+  bootstrapError?: string | null;
+  factoryState?: FactoryState;
+  factoryStateReason?: string | null;
+  finishOption?: FinishOptionId | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -90,6 +114,7 @@ export interface RunDetail extends RunSummary {
   resumeFromCheckpointId?: string | null;
   resumeAnswerDeliveredAt?: string | null;
   cancelRequestedAt?: string | null;
+  orchestration?: RunOrchestrationSnapshot | null;
 }
 
 export interface CreateRunInput {
@@ -157,6 +182,13 @@ interface RunRow {
   resume_answer: string | null;
   resume_answer_delivered_at: Date | string | null;
   cancel_requested_at: Date | string | null;
+  orch_start_mode?: StartMode | null;
+  orch_supervision_policy?: SupervisionPolicy | null;
+  orch_bootstrap_state?: BootstrapState | null;
+  orch_bootstrap_error?: string | null;
+  orch_factory_state?: FactoryState | null;
+  orch_factory_state_reason?: string | null;
+  orch_finish_option?: FinishOptionId | null;
 }
 
 function iso(value: Date | string | null): string | null {
@@ -207,6 +239,18 @@ function mapRunRow(row: RunRow): RunRecord {
     resumeAnswer: row.resume_answer,
     resumeAnswerDeliveredAt: iso(row.resume_answer_delivered_at),
     cancelRequestedAt: iso(row.cancel_requested_at),
+    orchestration:
+      row.orch_start_mode !== undefined && row.orch_start_mode !== null
+        ? {
+            startMode: row.orch_start_mode,
+            supervisionPolicy: row.orch_supervision_policy ?? "legacy",
+            bootstrapState: row.orch_bootstrap_state ?? "not_required",
+            bootstrapError: row.orch_bootstrap_error ?? null,
+            factoryState: row.orch_factory_state ?? "not_applicable",
+            factoryStateReason: row.orch_factory_state_reason ?? null,
+            finishOption: row.orch_finish_option ?? null,
+          }
+        : null,
   };
 }
 
@@ -242,6 +286,17 @@ export function toRunSummary(run: RunRecord): RunSummary {
     dispatchError: run.dispatchError,
     resumeFromRunId: run.resumeFromRunId,
     createdBy: run.createdBy,
+    ...(run.orchestration !== null
+      ? {
+          startMode: run.orchestration.startMode,
+          supervisionPolicy: run.orchestration.supervisionPolicy,
+          bootstrapState: run.orchestration.bootstrapState,
+          bootstrapError: run.orchestration.bootstrapError,
+          factoryState: run.orchestration.factoryState,
+          factoryStateReason: run.orchestration.factoryStateReason,
+          finishOption: run.orchestration.finishOption,
+        }
+      : {}),
   };
 }
 
@@ -272,7 +327,20 @@ export class RunsRepository {
   constructor(private readonly pool: Pool) {}
 
   async findById(id: string, queryable: Queryable = this.pool): Promise<RunRecord | null> {
-    const result = await queryable.query<RunRow>("SELECT * FROM runs WHERE id = $1", [id]);
+    const result = await queryable.query<RunRow>(
+      `SELECT r.*,
+              o.start_mode AS orch_start_mode,
+              o.supervision_policy AS orch_supervision_policy,
+              o.bootstrap_state AS orch_bootstrap_state,
+              o.bootstrap_error AS orch_bootstrap_error,
+              o.factory_state AS orch_factory_state,
+              o.factory_state_reason AS orch_factory_state_reason,
+              o.finish_option AS orch_finish_option
+       FROM runs r
+       LEFT JOIN run_orchestration o ON o.run_id = r.id
+       WHERE r.id = $1`,
+      [id],
+    );
     const row = result.rows[0];
     return row ? mapRunRow(row) : null;
   }
@@ -284,8 +352,17 @@ export class RunsRepository {
     queryable: Queryable = this.pool,
   ): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
-      `SELECT * FROM runs
-       WHERE repository_id = $1 AND github_run_id = $2 AND github_run_attempt = $3`,
+      `SELECT r.*,
+              o.start_mode AS orch_start_mode,
+              o.supervision_policy AS orch_supervision_policy,
+              o.bootstrap_state AS orch_bootstrap_state,
+              o.bootstrap_error AS orch_bootstrap_error,
+              o.factory_state AS orch_factory_state,
+              o.factory_state_reason AS orch_factory_state_reason,
+              o.finish_option AS orch_finish_option
+       FROM runs r
+       LEFT JOIN run_orchestration o ON o.run_id = r.id
+       WHERE r.repository_id = $1 AND r.github_run_id = $2 AND r.github_run_attempt = $3`,
       [repositoryId, githubRunId, githubRunAttempt],
     );
     const row = result.rows[0];
@@ -509,9 +586,19 @@ export class RunsRepository {
 
   async listSummaries(limit: number, filter: RunListFilter = {}): Promise<RunSummary[]> {
     const repos = filter.repositories;
+    const projection = `r.*,
+              o.start_mode AS orch_start_mode,
+              o.supervision_policy AS orch_supervision_policy,
+              o.bootstrap_state AS orch_bootstrap_state,
+              o.bootstrap_error AS orch_bootstrap_error,
+              o.factory_state AS orch_factory_state,
+              o.factory_state_reason AS orch_factory_state_reason,
+              o.finish_option AS orch_finish_option`;
     if (repos === undefined) {
       const result = await this.pool.query<RunRow>(
-        "SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT $1",
+        `SELECT ${projection} FROM runs r
+         LEFT JOIN run_orchestration o ON o.run_id = r.id
+         ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
         [limit],
       );
       return result.rows.map((row) => toRunSummary(mapRunRow(row)));
@@ -522,11 +609,13 @@ export class RunsRepository {
     for (const repo of repos) {
       const ownerParam = params.push(repo.owner.toLowerCase());
       const nameParam = params.push(repo.name.toLowerCase());
-      clauses.push(`(lower(repository_owner) = $${ownerParam} AND lower(repository_name) = $${nameParam})`);
+      clauses.push(`(lower(r.repository_owner) = $${ownerParam} AND lower(r.repository_name) = $${nameParam})`);
     }
     const result = await this.pool.query<RunRow>(
-      `SELECT * FROM runs WHERE ${clauses.join(" OR ")}
-       ORDER BY created_at DESC, id DESC LIMIT $1`,
+      `SELECT ${projection} FROM runs r
+       LEFT JOIN run_orchestration o ON o.run_id = r.id
+       WHERE ${clauses.join(" OR ")}
+       ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
       params,
     );
     return result.rows.map((row) => toRunSummary(mapRunRow(row)));

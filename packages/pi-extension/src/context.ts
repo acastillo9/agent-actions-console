@@ -16,6 +16,12 @@ You are supervised through the Superpowers operator dashboard. Reporting is hone
 - Prefer inline executing-plans unless a subagent tool is actually installed and available. If no subagent/task tool is available, say so plainly instead of fabricating one.
 - Finish options must match the actual environment (for example detached CI has no local merge target). Never auto-approve, auto-merge, or run git clean/checkout/reset/stash, and never discard uncommitted user files.
 - Reference only safe repo-relative artifact paths (for example docs/superpowers/specs/... or docs/superpowers/plans/...); never absolute paths or paths outside the repository.
+
+Factory supervision (factory_v1, host-enforced):
+- When this run uses the factory_v1 supervision policy, successful host completion requires all of the following: a successful automatic bootstrap (start followed by the original objective once); explicit structured design approval; explicit structured plan approval; reported/observed execution and review completion phase reports; a passing reported/observed verification record with no unresolved failed verification (or an explicit host-recorded authorized exception); and an explicit structured finish decision.
+- A report_superpowers_phase complete acknowledgement alone, agent text, or a document path is never completion or approval. Approval must be an explicit structured dialog answer by an authorized human; cancellation, dismissal, decline, timeout, input/editor free text, and acknowledgement-only reports are never approval.
+- Never auto-generate approval responses, auto-approve, or send repeated autonomous continuation prompts when stalled. Stop and surface the waiting or incomplete state for a human operator; the host will keep the run waiting_for_approval, waiting_for_human_input, or workflow_incomplete.
+- A finish decision selecting "Keep branch (no push)" is a valid non-publishing finish outcome for factory_v1, but it is not permission to push or open a pull request. Push/PR requires explicit approval and remains disabled unless enabled by the trusted run.
 </superpowers-dashboard-companion>`;
 
 function contentContainsMarker(content: unknown): boolean {

@@ -3,6 +3,13 @@ import { CHECKPOINT_LIMITS, CheckpointSummarySchema } from "./checkpoint.js";
 import { PROTOCOL_VERSION } from "./commands.js";
 import type { BridgeEvent } from "./events.js";
 import { RELAY_LIMITS } from "./finalized.js";
+import {
+  FactoryVerificationExceptionSchema,
+  START_MODES,
+  SUPERVISION_POLICIES,
+  type StartMode,
+  type SupervisionPolicy,
+} from "./factory.js";
 import { BridgeEventSchema, BrowserCommandSchema } from "./schemas.js";
 
 export { RELAY_LIMITS, RUN_FINAL_STATUSES, RunFinalizedPayloadSchema } from "./finalized.js";
@@ -64,6 +71,8 @@ export interface RunnerRegistration {
   objective?: string;
   model?: string;
   executionMode?: ExecutionMode;
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
   lastAckedSequence?: number;
 }
 
@@ -119,6 +128,15 @@ export type ControlToRunnerFrame =
       type: "runner_command";
       command: z.infer<typeof BrowserCommandSchema>;
     }
+  | {
+      protocolVersion: typeof PROTOCOL_VERSION;
+      type: "runner_policy";
+      policy: {
+        supervisionPolicy: SupervisionPolicy;
+        policyVersion: number;
+        verificationException: z.infer<typeof FactoryVerificationExceptionSchema> | null;
+      };
+    }
   | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_heartbeat_ack" }
   | {
       protocolVersion: typeof PROTOCOL_VERSION;
@@ -163,6 +181,8 @@ const runnerRegistrationSchema = z
     objective: z.string().max(RELAY_LIMITS.maxObjectiveChars).optional(),
     model: z.string().max(128).optional(),
     executionMode: z.enum(EXECUTION_MODES).optional(),
+    startMode: z.enum(START_MODES).optional(),
+    supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),
     lastAckedSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })
   .strict();
@@ -236,6 +256,19 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       protocolVersion: z.literal(PROTOCOL_VERSION),
       type: z.literal("runner_command"),
       command: BrowserCommandSchema,
+    })
+    .strict(),
+  z
+    .object({
+      protocolVersion: z.literal(PROTOCOL_VERSION),
+      type: z.literal("runner_policy"),
+      policy: z
+        .object({
+          supervisionPolicy: z.enum(SUPERVISION_POLICIES),
+          policyVersion: z.number().int().min(1).max(1_000),
+          verificationException: FactoryVerificationExceptionSchema.nullable(),
+        })
+        .strict(),
     })
     .strict(),
   z

@@ -243,6 +243,114 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: 3,
+    name: "factory_bootstrap_and_supervision_policy",
+    sql: `
+      ALTER TABLE commands ADD COLUMN IF NOT EXISTS sender_type text;
+      ALTER TABLE commands ADD COLUMN IF NOT EXISTS sender_id text;
+      ALTER TABLE commands ADD COLUMN IF NOT EXISTS sender_role text;
+
+      CREATE TABLE run_orchestration (
+        run_id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        start_mode text NOT NULL DEFAULT 'manual'
+          CHECK (start_mode IN ('manual','automatic')),
+        supervision_policy text NOT NULL DEFAULT 'legacy'
+          CHECK (supervision_policy IN ('legacy','factory_v1')),
+        policy_version integer NOT NULL DEFAULT 1 CHECK (policy_version >= 1),
+        bootstrap_state text NOT NULL DEFAULT 'not_required'
+          CHECK (bootstrap_state IN (
+            'not_required','skipped_resume','pending','start_sent','start_accepted',
+            'prompt_pending','prompt_sent','prompt_accepted','failed'
+          )),
+        bootstrap_start_command_id text,
+        bootstrap_prompt_command_id text,
+        objective_hash text,
+        bootstrap_error text,
+        factory_state text NOT NULL DEFAULT 'not_applicable'
+          CHECK (factory_state IN (
+            'not_applicable','bootstrapping','active','waiting_for_human_input',
+            'waiting_for_approval','ready_for_finish','completed','failed','cancelled',
+            'checkpointed'
+          )),
+        factory_state_reason text,
+        bootstrap_gate text NOT NULL DEFAULT 'not_required'
+          CHECK (bootstrap_gate IN (
+            'not_required','pending','satisfied','failed','skipped_resume'
+          )),
+        design_approval_state text NOT NULL DEFAULT 'none'
+          CHECK (design_approval_state IN ('none','pending','approved','not_approved')),
+        plan_approval_state text NOT NULL DEFAULT 'none'
+          CHECK (plan_approval_state IN ('none','pending','approved','not_approved')),
+        execution_state text NOT NULL DEFAULT 'none'
+          CHECK (execution_state IN ('none','pending','completed')),
+        review_state text NOT NULL DEFAULT 'none'
+          CHECK (review_state IN ('none','pending','completed')),
+        verification_state text NOT NULL DEFAULT 'none'
+          CHECK (verification_state IN ('none','failed','passed','exception')),
+        finish_decision_state text NOT NULL DEFAULT 'none'
+          CHECK (finish_decision_state IN ('none','pending','approved','selected','not_approved')),
+        finish_option text
+          CHECK (finish_option IS NULL OR finish_option IN ('push_pr','keep_branch','merge_local')),
+        publication_state text NOT NULL DEFAULT 'not_required'
+          CHECK (publication_state IN ('not_required','pending','verified','failed')),
+        verification_failures jsonb NOT NULL DEFAULT '[]'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      INSERT INTO run_orchestration (run_id)
+        SELECT id FROM runs
+        ON CONFLICT (run_id) DO NOTHING;
+
+      CREATE TABLE run_approval_records (
+        id uuid PRIMARY KEY,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        kind text NOT NULL CHECK (kind IN ('design','plan','finish','security_sensitive')),
+        outcome text NOT NULL CHECK (outcome IN (
+          'approved','declined','answered','cancelled','expired','error','unknown'
+        )),
+        approved boolean NOT NULL,
+        selected_choice text,
+        structured_approval_id text,
+        dialog_request_id text,
+        tool_call_id text,
+        summary text NOT NULL DEFAULT '',
+        artifact_path text,
+        candidate_revision text,
+        actor_type text,
+        actor_id text,
+        actor_login text,
+        actor_role text,
+        timed_out boolean NOT NULL DEFAULT false,
+        recorded_at timestamptz NOT NULL DEFAULT now(),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX run_approval_records_run_kind_idx
+        ON run_approval_records (run_id, kind, recorded_at DESC);
+      CREATE UNIQUE INDEX run_approval_records_structured_idx
+        ON run_approval_records (run_id, structured_approval_id)
+        WHERE structured_approval_id IS NOT NULL;
+      CREATE UNIQUE INDEX run_approval_records_dialog_idx
+        ON run_approval_records (run_id, dialog_request_id)
+        WHERE dialog_request_id IS NOT NULL;
+
+      CREATE TABLE run_verification_exceptions (
+        id uuid PRIMARY KEY,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        reason text NOT NULL,
+        actor_type text,
+        actor_id text,
+        actor_login text,
+        actor_role text,
+        candidate_revision text,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX run_verification_exceptions_run_idx
+        ON run_verification_exceptions (run_id, created_at DESC);
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

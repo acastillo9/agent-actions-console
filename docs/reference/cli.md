@@ -1,0 +1,148 @@
+---
+title: CLI Reference
+description: Commands and flags for the local bridge, remote runner, and control-plane CLI.
+outline: deep
+---
+
+# CLI reference
+
+`--help` is authoritative for each executable. Run with the built `dist/` outputs after
+`pnpm build:packages`.
+
+## Local bridge
+
+```bash
+node packages/runner-bridge/dist/cli.js --help
+```
+
+The bridge listens only on loopback. `--host` rejects anything except `127.0.0.1`.
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--host` | `127.0.0.1` | Loopback only. |
+| `--port` | `4310` | `0` chooses an ephemeral loopback port. |
+| `--cwd` | Process cwd | Target repository directory; must exist. |
+| `--pi-bin` | `$PI_BIN` or `pi` | Bare command or path-like executable. |
+| `--session-dir` | `./.agent-actions-console/sessions` | Explicit Pi session directory; Pi is never started with `--no-session`. |
+| `--extension` | None | Repeatable. Local path or pinned `npm:`/`git:`/`https:` spec. |
+| `--skill` | None | Repeatable local skill file or directory. |
+| `--execution-mode` | `inline` | `inline` or `subagent` metadata. |
+| `--allow-finish-publish` | Off | Explicitly enables finish Push/PR choices locally. |
+| `--provider`, `--model` | None | Passed through to Pi. |
+| `--session-name` | None | Passed to Pi `--name`. |
+| `--web-dir` | None | Serves the built dashboard from `/`. |
+| `--shutdown-grace-ms` | `3000` | Wait after closing stdin before SIGTERM. |
+| `--shutdown-term-ms` | `1000` | Wait after SIGTERM before SIGKILL. |
+| `--shutdown-kill-ms` | `1000` | Wait after SIGKILL. |
+| `--request-timeout-ms` | `15000` | Per-RPC correlated request timeout. |
+| `--startup-timeout-ms` | `10000` | Startup `get_state` deadline. |
+| `--replay-buffer-events` | `2000` | Bounded event count. |
+| `--replay-buffer-bytes` | `8388608` | Bounded replay size. |
+| `--checkpoint-settle-timeout-ms` | `15000` | Wait for `agent_settled` during a checkpoint request. |
+
+Typical local invocation:
+
+```bash
+node packages/runner-bridge/dist/cli.js \
+  --host 127.0.0.1 --port 4310 \
+  --cwd "$TARGET" \
+  --extension .local/checkouts/superpowers \
+  --extension packages/pi-extension/src/index.ts \
+  --web-dir apps/web/dist
+```
+
+## Remote runner
+
+The same CLI adds `--remote` for outbound-only operation. The trusted workflow invokes it with
+pinned paths and environment metadata.
+
+```bash
+CONTROL_PLANE_URL=https://console.example.com \
+CONTROL_PLANE_OIDC_AUDIENCE=agent-actions-console-production \
+RUN_WORKFLOW_REF=refs/heads/main RUN_WORKFLOW_SHA=<40-hex> \
+RUN_REPOSITORY_OWNER=acme RUN_REPOSITORY_NAME=target RUN_REPOSITORY_ID=42 \
+RUN_GITHUB_RUN_ID=123 RUN_GITHUB_RUN_ATTEMPT=1 RUN_REF=main RUN_SHA=<40-hex> \
+node packages/runner-bridge/dist/cli.js --remote \
+  --cwd /path/to/checked-out-ref \
+  --pi-bin /path/to/pinned/pi \
+  --session-dir "$RUNNER_TEMP/pi-sessions" \
+  --extension /path/to/pinned/superpowers \
+  --extension packages/pi-extension/src/index.ts \
+  --artifact-dir "$RUNNER_TEMP/runner-artifacts"
+```
+
+### Remote flags and environment
+
+| Flag | Environment | Default | Notes |
+|---|---|---|---|
+| `--remote` | — | Off | Enables outbound mode. |
+| `--control-plane-url` | `CONTROL_PLANE_URL` | Required | HTTPS/WSS required for non-loopback. |
+| `--oidc-audience` | `CONTROL_PLANE_OIDC_AUDIENCE` | Required with OIDC request env | Matches control-plane audience. |
+| — | `RUNNER_OIDC_TOKEN` | None | Static OIDC token for manual/tests; env only. |
+| — | `CONTROL_PLANE_RUNNER_TOKEN` | None | Dev/test static token; rejected in production. |
+| `--control-plane-run-id` | `RUN_CONTROL_PLANE_RUN_ID` | None | Pending browser-dispatch correlation UUID. |
+| `--workflow-ref` | `RUN_WORKFLOW_REF` | None | OIDC-bound workflow ref. |
+| `--workflow-sha` | `RUN_WORKFLOW_SHA` | None | OIDC-bound workflow SHA. |
+| `--repository-owner` | `RUN_REPOSITORY_OWNER` | Required | GitHub owner. |
+| `--repository-name` | `RUN_REPOSITORY_NAME` | Required | GitHub repository name. |
+| `--repository-id` | `RUN_REPOSITORY_ID` | Required | Immutable GitHub repository ID. |
+| `--github-run-id` | `RUN_GITHUB_RUN_ID` | Required | GitHub Actions run ID. |
+| `--github-run-attempt` | `RUN_GITHUB_RUN_ATTEMPT` | Required | GitHub Actions run attempt. |
+| `--run-ref` | `RUN_REF` | Required | Trusted target ref or base SHA for resume. |
+| `--run-sha` | `RUN_SHA` | Required | Resolved lowercase hex commit. |
+| `--objective` | `RUN_OBJECTIVE` | None | Bounded initial objective metadata. |
+| `--model` | `RUN_MODEL` | None | Allowlisted model passed to Pi. |
+| `--execution-mode` | `RUN_EXECUTION_MODE` | None | `inline` or `subagent` metadata. |
+| `--allow-finish-publish` | `RUN_FINISH_PUBLISH_ENABLED` | Off | Opt-in local finish publish choices; strict boolean env. Detached CI never offers local merge. |
+| `--inactivity-timeout-ms` | `RUN_INACTIVITY_TIMEOUT_MS` | `1800000` | `0` disables; resets on activity. |
+| `--awaiting-human-timeout-ms` | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | `1800000` | Separate pending-dialog timeout; never approves. |
+| `--deadline-ms` | `RUN_DEADLINE_MS` | `19500000` (325m) | Below GitHub's 6-hour limit. |
+| `--artifact-dir` | `RUN_ARTIFACT_DIR` | `.agent-actions-console/artifacts` | Writes `run-summary.json` and `events.jsonl`; use a temp path. |
+| `--final-ack-timeout-ms` | `RUN_FINAL_ACK_TIMEOUT_MS` | `15000` | Wait for durable `run_finalized` ack. |
+| `--heartbeat-interval-ms` | — | `15000` | Relay heartbeat interval. |
+| `--reconnect-base-delay-ms` / `--reconnect-max-delay-ms` | — | `500` / `15000` | Backoff bounds with jitter. |
+| `--outbox-max-events` / `--outbox-max-bytes` | — | `10000` / `33554432` | Bounded unacknowledged-event memory. |
+| `--settle-timeout-ms` | — | `15000` | Wait for `agent_settled` during normal shutdown. |
+
+OIDC request authentication uses GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` environment variables. They must be provided together, and the
+audience is required. Secrets are accepted only through the environment, never CLI flags or URLs.
+
+## Control plane
+
+```bash
+node apps/control-plane/dist/cli.js --help
+```
+
+| Option | Behavior |
+|---|---|
+| `--retention-cleanup` | Runs run/artifact/audit retention deletion with the current environment and exits, printing JSON counts. |
+| `--help`, `-h` | Prints usage. |
+
+The control plane reads configuration strictly from environment variables. Shared dev tokens are
+rejected when `NODE_ENV=production` or `CONTROL_PLANE_ENV=production`. Retention cleanup requires a
+complete config and an already-migrated database; it does not create tables itself.
+
+Local development example:
+
+```bash
+DATABASE_URL=postgres://user:pass@127.0.0.1:5432/aac \
+CONTROL_PLANE_OPERATOR_TOKEN='<random at least 16 characters>' \
+CONTROL_PLANE_RUNNER_TOKEN='<different random token>' \
+PUBLIC_URL=http://127.0.0.1:4320 \
+WEB_DIR=apps/web/dist \
+node apps/control-plane/dist/cli.js
+```
+
+See [Configuration](/reference/configuration) for every environment variable.
+
+## Utility scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/prepare-superpowers.sh` | Clone/check out pinned Superpowers into `.local/checkouts/superpowers`. |
+| `scripts/ci/install-agent-resources.sh` | Install pinned Pi 1.10.0 and Superpowers 7.1.0 into a local prefix with verification. |
+| `scripts/ops/backup.sh [dir]` | Back up PostgreSQL and the encrypted artifact volume. |
+| `scripts/ops/restore.sh <dir>` | Restore a backup into the single-node stack. |
+| `pnpm live:smoke` | Opt-in paid live smoke with real Pi and browser. |
+| `pnpm live:phase3` | Opt-in paid Phase 3 design-to-PR acceptance against a disposable repository. |

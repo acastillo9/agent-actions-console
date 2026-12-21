@@ -1,10 +1,16 @@
 import {
   validateBridgeEvent,
+  type BootstrapState,
   type BridgeEvent,
   type CheckpointSummary,
   type ControlRunStatus,
+  type FactoryState,
+  type FinishOptionId,
   type RunFinalizedPayload,
+  type RunOrchestrationSnapshot,
   type RunPullRequestRef,
+  type StartMode,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 
 export class ApiError extends Error {
@@ -42,6 +48,13 @@ export interface RunSummary {
   dispatchError?: string | null;
   resumeFromRunId?: string | null;
   createdBy?: string | null;
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
+  bootstrapState?: BootstrapState;
+  bootstrapError?: string | null;
+  factoryState?: FactoryState;
+  factoryStateReason?: string | null;
+  finishOption?: FinishOptionId | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -58,6 +71,7 @@ export interface RunDetail extends RunSummary {
   resumeFromCheckpointId?: string | null;
   resumeAnswerDeliveredAt?: string | null;
   cancelRequestedAt?: string | null;
+  orchestration?: RunOrchestrationSnapshot | null;
 }
 
 export interface SessionRepositoryRole {
@@ -225,6 +239,8 @@ export interface DispatchRunInput {
   objective?: string;
   model?: string;
   executionMode?: "inline" | "subagent";
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
   resumeFromRunId?: string;
   pendingAnswer?: string;
 }
@@ -251,6 +267,19 @@ export async function cancelRun(id: string): Promise<RunDetail> {
     { method: "POST" },
   );
   return body.run;
+}
+
+export async function recordVerificationException(
+  id: string,
+  reason: string,
+): Promise<{ run: RunDetail; exception: unknown }> {
+  return requestJson<{ run: RunDetail; exception: unknown }>(
+    `/api/runs/${encodeURIComponent(id)}/verification-exception`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    },
+  );
 }
 
 export async function listRuns(limit?: number): Promise<RunSummary[]> {

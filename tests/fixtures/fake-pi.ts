@@ -901,9 +901,250 @@ function runPhase3Scenario(message: string): void {
   })();
 }
 
+function runFactoryScenario(message: string): void {
+  emitUserMessage(message);
+  emit({ type: "agent_start" });
+  streaming = true;
+  const timestamp = nextTimestamp();
+  beginAssistant(timestamp);
+  emitDelta("Running factory workflow. ");
+  const run: ActiveRun = {
+    token: ++runToken,
+    interval: null,
+    timers: [],
+    assistantTimestamp: timestamp,
+    assistantText: "Running factory workflow. ",
+  };
+  activeRun = run;
+  const skip = (token: string): boolean => message.includes(token);
+  const finishWith = (text: string): void => {
+    emitDelta(text);
+    run.assistantText += text;
+    endAssistant(timestamp, run.assistantText);
+    activeRun = null;
+    settle(false);
+  };
+  const requestApproval = async (
+    toolCallId: string,
+    kind: "design" | "plan" | "finish",
+    summary: string,
+    choices: Array<{ label: string; approved: boolean }>,
+    options: { artifactPath?: string; timeoutMs?: number } = {},
+  ): Promise<{ response: JsonRecord; value: string | null }> => {
+    emit({
+      type: "tool_execution_start",
+      toolCallId,
+      toolName: "request_superpowers_approval",
+      args: {
+        kind,
+        summary,
+        ...(options.artifactPath !== undefined ? { artifactPath: options.artifactPath } : {}),
+        choices,
+      },
+    });
+    const response = await requestDialog(
+      {
+        method: "select",
+        title: `${kind === "design" ? "Design approval" : kind === "plan" ? "Plan approval" : "Finish approval"}: ${summary}`,
+        options: choices.map((choice) => choice.label),
+        ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+      },
+      options.timeoutMs,
+    );
+    const value = dialogValueOf(response);
+    const selected = choices.find((choice) => choice.label === value);
+    const timedOut = response.cancelled === true && options.timeoutMs !== undefined;
+    const approved = response.cancelled !== true && selected?.approved === true;
+    const outcome = response.cancelled === true
+      ? timedOut
+        ? "expired"
+        : "cancelled"
+      : approved
+        ? "approved"
+        : selected !== undefined
+          ? "answered"
+          : "unknown";
+    emit({
+      type: "tool_execution_end",
+      toolCallId,
+      toolName: "request_superpowers_approval",
+      result: {
+        content: [{ type: "text", text: `${kind}: ${outcome}` }],
+        details: {
+          kind: "approval",
+          approval: {
+            approvalKind: kind,
+            summary,
+            ...(options.artifactPath !== undefined ? { artifactPath: options.artifactPath } : {}),
+            choices,
+            dialog: "select",
+            outcome,
+            selectedChoice: value,
+            approved,
+            cancelled: response.cancelled === true && !timedOut,
+            timedOut,
+          },
+        },
+      },
+      isError: false,
+    });
+    return { response, value };
+  };
+  void (async () => {
+    const designPath = "docs/superpowers/specs/2026-12-20-factory-design.md";
+    const planPath = "docs/superpowers/plans/2026-12-20-factory-plan.md";
+    if (!skip("factory:no-design")) {
+      reportPhaseTool("tc-factory-phase-design", {
+        phase: "design_review",
+        status: "active",
+        summary: "Design ready for approval",
+        artifactPath: designPath,
+      });
+      await requestApproval(
+        "tc-factory-design",
+        "design",
+        "Approve factory design",
+        [
+          { label: "Approve design", approved: true },
+          { label: "Request changes", approved: false },
+        ],
+        { artifactPath: designPath },
+      );
+    }
+    if (!skip("factory:no-plan")) {
+      reportPhaseTool("tc-factory-phase-plan", {
+        phase: "plan_review",
+        status: "active",
+        summary: "Plan ready for approval",
+        artifactPath: planPath,
+      });
+      await requestApproval(
+        "tc-factory-plan",
+        "plan",
+        "Approve factory plan",
+        [
+          { label: "Approve plan", approved: true },
+          { label: "Request changes", approved: false },
+        ],
+        { artifactPath: planPath },
+      );
+    }
+    if (!skip("factory:no-execution")) {
+      reportPhaseTool("tc-factory-phase-exec", {
+        phase: "execution",
+        status: "completed",
+        summary: "Execution completed inline",
+        artifactPath: planPath,
+      });
+    }
+    if (!skip("factory:no-review")) {
+      reportPhaseTool("tc-factory-phase-review", {
+        phase: "review",
+        status: "completed",
+        summary: "Review completed",
+      });
+    }
+    if (!skip("factory:no-verification")) {
+      if (skip("factory:bad-verification")) {
+        reportVerificationTool("tc-factory-verify-fail", {
+          command: "node --test failing.test.mjs",
+          outcome: "failed",
+          evidence: "1 failing test (agent-reported)",
+        });
+        reportVerificationTool("tc-factory-verify-unrelated", {
+          command: "node --test greeting.test.mjs",
+          outcome: "passed",
+          evidence: "1 passed (unrelated command)",
+        });
+      } else {
+        reportVerificationTool("tc-factory-verify", {
+          command: "node --test greeting.test.mjs",
+          outcome: "passed",
+          evidence: "1 passed (agent-reported)",
+        });
+        emit({
+          type: "tool_execution_start",
+          toolCallId: "tc-factory-bash-test",
+          toolName: "bash",
+          args: { command: "node --test greeting.test.mjs" },
+        });
+        emit({
+          type: "tool_execution_end",
+          toolCallId: "tc-factory-bash-test",
+          toolName: "bash",
+          result: { content: [{ type: "text", text: "# pass 1\n" }], details: {} },
+          isError: false,
+          durationMs: 8,
+        });
+      }
+    }
+    if (!skip("factory:no-finish")) {
+      const finishChoices = [
+        { label: "Push branch and create pull request", approved: true },
+        { label: "Keep branch (no push)", approved: false },
+      ];
+      if (skip("factory:finish-free-text")) {
+        emit({
+          type: "tool_execution_start",
+          toolCallId: "tc-factory-finish-free",
+          toolName: "request_superpowers_approval",
+          args: { kind: "finish", summary: "Approve finish action", choices: finishChoices },
+        });
+        const response = await requestDialog({
+          method: "input",
+          title: "Finish approval: Approve finish action",
+          placeholder: "free text is not approval",
+        });
+        const value = dialogValueOf(response);
+        emit({
+          type: "tool_execution_end",
+          toolCallId: "tc-factory-finish-free",
+          toolName: "request_superpowers_approval",
+          result: {
+            content: [{ type: "text", text: "Finish: answered (not approved)" }],
+            details: {
+              kind: "approval",
+              approval: {
+                approvalKind: "finish",
+                summary: "Approve finish action",
+                choices: finishChoices,
+                dialog: "input",
+                outcome: "answered",
+                selectedChoice: value,
+                approved: false,
+                cancelled: false,
+                timedOut: false,
+              },
+            },
+          },
+          isError: false,
+        });
+      } else {
+        await requestApproval(
+          "tc-factory-finish",
+          "finish",
+          "Approve finish action",
+          finishChoices,
+          skip("factory:finish-timeout") ? { timeoutMs: 100 } : {},
+        );
+      }
+    }
+    reportPhaseTool("tc-factory-phase-complete", {
+      phase: "complete",
+      status: "completed",
+      summary: "Factory scenario finished",
+    });
+    finishWith("Factory scenario complete.");
+  })();
+}
+
 function startScenario(message: string, rawEmitMalformed: boolean): void {
   if (rawEmitMalformed) {
     emitRaw("this line is not json\n");
+  }
+  if (message.includes("factory")) {
+    runFactoryScenario(message);
+    return;
   }
   if (message.includes("phase3")) {
     runPhase3Scenario(message);
@@ -1008,6 +1249,10 @@ function handleCommand(command: JsonRecord): void {
       if (message.includes("crash")) {
         process.stderr.write("fake-pi: simulated crash during prompt\n");
         process.exit(7);
+      }
+      if (message.includes("reject-prompt")) {
+        respond(id, "prompt", false, undefined, "Simulated prompt rejection");
+        return;
       }
       const streamingBehavior =
         typeof command.streamingBehavior === "string" ? command.streamingBehavior : undefined;

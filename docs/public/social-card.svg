@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">Agent Actions Console documentation</title>
+  <desc id="desc">Supervise long-running coding agents from the browser.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#071b20"/>
+      <stop offset=".56" stop-color="#0c3437"/>
+      <stop offset="1" stop-color="#172b55"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="translate(940 128) rotate(135) scale(540 440)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#43d6c2" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#43d6c2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="80" y1="95" x2="520" y2="530" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8af1df"/>
+      <stop offset="1" stop-color="#77aaff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <g opacity=".12" stroke="#b9fff6">
+    <path d="M0 80h1200M0 160h1200M0 240h1200M0 320h1200M0 400h1200M0 480h1200M0 560h1200"/>
+    <path d="M80 0v630M160 0v630M240 0v630M320 0v630M400 0v630M480 0v630M560 0v630M640 0v630M720 0v630M800 0v630M880 0v630M960 0v630M1040 0v630M1120 0v630"/>
+  </g>
+  <g transform="translate(84 86)">
+    <rect width="112" height="112" rx="30" fill="#0a2a2f" stroke="#93f4e5" stroke-opacity=".3" stroke-width="2"/>
+    <path d="m28 34 18 15-18 15" fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="55" y="58" width="34" height="8" rx="4" fill="url(#accent)"/>
+    <circle cx="78" cy="34" r="6" fill="#8af1df"/>
+  </g>
+  <text x="84" y="270" fill="#8af1df" font-family="Inter, Arial, sans-serif" font-size="22" font-weight="700" letter-spacing="5">DOCUMENTATION</text>
+  <text x="84" y="356" fill="#f4fbfa" font-family="Inter, Arial, sans-serif" font-size="76" font-weight="750" letter-spacing="-3">Agent Actions Console</text>
+  <text x="84" y="420" fill="#b6d4d4" font-family="Inter, Arial, sans-serif" font-size="30">Supervise long-running coding agents from the browser.</text>
+  <g transform="translate(84 486)" font-family="Inter, Arial, sans-serif" font-size="21" font-weight="600">
+    <rect width="238" height="52" rx="26" fill="#7ce9da" fill-opacity=".14" stroke="#7ce9da" stroke-opacity=".35"/>
+    <text x="119" y="34" text-anchor="middle" fill="#b9fff5">LOCAL &amp; REMOTE RUNS</text>
+    <rect x="258" width="260" height="52" rx="26" fill="#7da9ff" fill-opacity=".13" stroke="#7da9ff" stroke-opacity=".3"/>
+    <text x="388" y="34" text-anchor="middle" fill="#c6d9ff">PROTOCOL V1 REFERENCE</text>
+  </g>
+  <g transform="translate(880 430)" opacity=".92">
+    <circle cx="90" cy="90" r="112" fill="none" stroke="#8af1df" stroke-opacity=".16" stroke-width="2"/>
+    <circle cx="90" cy="90" r="76" fill="none" stroke="#8af1df" stroke-opacity=".2" stroke-width="2"/>
+    <circle cx="90" cy="90" r="40" fill="#7ce9da" fill-opacity=".1" stroke="#7ce9da" stroke-opacity=".55" stroke-width="2"/>
+    <circle cx="90" cy="-22" r="9" fill="#8af1df"/>
+    <circle cx="202" cy="90" r="9" fill="#7da9ff"/>
+    <circle cx="90" cy="202" r="9" fill="#7da9ff"/>
+    <circle cx="-22" cy="90" r="9" fill="#8af1df"/>
+    <path d="M90 90 90 -22M90 90l112 0M90 90v112M90 90L-22 90" stroke="#9eece3" stroke-opacity=".4" stroke-width="2"/>
+  </g>
+</svg>

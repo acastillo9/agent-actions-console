@@ -232,6 +232,33 @@ export class EventsRepository {
     return parsed.success ? (parsed.data as WorkflowProjectionSnapshot) : null;
   }
 
+  async allEvents(
+    runId: string,
+    limit: number = 100_000,
+    queryable: Queryable = this.pool,
+  ): Promise<BridgeEvent[]> {
+    const result = await queryable.query<EventRow>(
+      `SELECT * FROM run_events WHERE run_id = $1 ORDER BY sequence ASC LIMIT $2`,
+      [runId, limit],
+    );
+    return result.rows.map(storedRowToEvent);
+  }
+
+  async dialogMethodForRequest(
+    runId: string,
+    requestId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<string | null> {
+    const result = await queryable.query<{ method: string | null }>(
+      `SELECT payload->>'method' AS method FROM run_events
+       WHERE run_id = $1 AND type = 'extension_ui_request'
+         AND payload->>'requestId' = $2
+       ORDER BY sequence DESC LIMIT 1`,
+      [runId, requestId],
+    );
+    return result.rows[0]?.method ?? null;
+  }
+
   async latestRunState(
     runId: string,
     queryable: Queryable = this.pool,

@@ -60,6 +60,7 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm docs:test
 pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 pnpm --filter control-plane test
@@ -71,6 +72,10 @@ pnpm --filter runner-bridge test:security
 pnpm test:integration -- security
 pnpm test:integration -- resume
 ```
+
+`pnpm docs:test` builds the VitePress site and runs its browser smoke suites (preview and actual
+dev server) on `127.0.0.1:4322`; it requires Playwright Chromium and no PostgreSQL or paid model
+calls.
 
 What the suites cover:
 
@@ -192,6 +197,25 @@ load, drill, and available live smoke evidence is in
 [docs/verification/phase-4.md](docs/verification/phase-4.md).
 
 ## Documentation
+
+### Documentation site
+
+```bash
+pnpm docs:dev       # VitePress dev server on 127.0.0.1:4322
+pnpm docs:build     # static site in docs/.vitepress/dist
+pnpm docs:preview   # serve the built site on 127.0.0.1:4322
+pnpm docs:test      # build + preview and dev-server smoke tests (port 4322 must be free)
+pnpm docs:test:dev  # dev-server regression test only
+```
+
+The site starts at [docs/index.md](docs/index.md) and includes reader guides for installation,
+local and remote runs, console usage, dialogs/approvals, workflow views, checkpoints, deployment,
+GitHub setup, security/roles, backup/retention, troubleshooting, the protocol v1 and service
+reference, and development. The VitePress config, branding, and static assets live in
+`docs/.vitepress/` and `docs/public/`. Documentation tooling is included in `pnpm lint`,
+`pnpm typecheck`, and the [documentation site guide](docs/development/documentation.md).
+
+### Canonical references
 
 - [docs/threat-model.md](docs/threat-model.md) — confirmed Phase 4 deployment/allowlist/roles/
   retention/resume decisions, trust boundaries, threat controls, residual risks.

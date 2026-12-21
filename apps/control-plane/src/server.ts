@@ -69,6 +69,8 @@ import {
   type RunnerSessionRecord,
 } from "./auth/run-session.js";
 import { RunsRepository, toRunDetail, toRunSummary } from "./runs/repository.js";
+import { OrchestrationRepository } from "./orchestration/repository.js";
+import { OrchestrationService } from "./orchestration/service.js";
 
 export interface ControlPlaneServerOptions {
   config: ControlPlaneConfig;
@@ -121,6 +123,8 @@ export class ControlPlaneServer {
   readonly commands: CommandsRepository;
   readonly checkpoints: CheckpointsRepository;
   readonly dispatchRepo: DispatchRepository;
+  readonly orchestrationRepo: OrchestrationRepository;
+  readonly orchestration: OrchestrationService;
   readonly redactor: Redactor;
   readonly audit: AuditRepository;
   readonly metrics = new MetricsRegistry();
@@ -195,6 +199,17 @@ export class ControlPlaneServer {
     this.runs = new RunsRepository(this.pool);
     this.events = new EventsRepository(this.pool);
     this.commands = new CommandsRepository(this.pool);
+    this.orchestrationRepo = new OrchestrationRepository(this.pool);
+    this.orchestration = new OrchestrationService({
+      runs: this.runs,
+      events: this.events,
+      commands: this.commands,
+      orchestration: this.orchestrationRepo,
+      registry: this.registry,
+      audit: this.audit,
+      redactor: this.redactor,
+      now: this.now,
+    });
     this.dispatchService = new DispatchService({
       config: this.config,
       pool: this.pool,
@@ -205,6 +220,8 @@ export class ControlPlaneServer {
       audit: this.audit,
       metrics: this.metrics,
       github: this.githubClient,
+      orchestration: this.orchestrationRepo,
+      orchestrationService: this.orchestration,
       now: this.now,
     });
     this.runnerManager = new RunnerSocketManager({
@@ -221,6 +238,7 @@ export class ControlPlaneServer {
       redactor: this.redactor,
       audit: this.audit,
       metrics: this.metrics,
+      orchestration: this.orchestration,
       now: this.now,
     });
     this.operatorManager = new OperatorSocketManager({
@@ -232,6 +250,7 @@ export class ControlPlaneServer {
       audit: this.audit,
       metrics: this.metrics,
       permissions: this.permissions,
+      orchestration: this.orchestration,
       now: this.now,
     });
 
@@ -390,6 +409,7 @@ export class ControlPlaneServer {
     this.maintenanceRunning = true;
     try {
       await this.dispatchService.sweepPendingDispatches().catch(() => 0);
+      await this.orchestration.reconcileActiveAutomaticRuns().catch(() => 0);
       const nowMs = this.now();
       if (nowMs - this.lastPruneAt >= 60_000) {
         this.lastPruneAt = nowMs;
@@ -948,9 +968,11 @@ export class ControlPlaneServer {
           return;
         }
         const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id).catch(() => null);
+        const orchestration = await this.orchestrationRepo.snapshot(run.id).catch(() => null);
         return {
           run: {
             ...toRunDetail(run),
+            orchestration,
             checkpoint: checkpoint?.summary ?? null,
             checkpointStatus: checkpoint?.status ?? null,
           },
@@ -1076,6 +1098,71 @@ export class ControlPlaneServer {
         } catch (error) {
           this.handleDispatchError(reply, error);
         }
+      },
+    );
+
+    this.app.post(
+      "/api/runs/:id/verification-exception",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        const { id } = request.params as { id?: string };
+        if (id === undefined || !UUID_PATTERN.test(id)) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        const run = await this.runs.findById(id);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.endedAt !== null || run.result !== null) {
+          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
+          return;
+        }
+        const role = await this.requireRole(
+          request,
+          reply,
+          { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+          "verification_exception",
+          run.id,
+        );
+        if (role === null) return;
+        const body = request.body as { reason?: unknown } | null | undefined;
+        if (
+          typeof body !== "object" ||
+          body === null ||
+          typeof body.reason !== "string" ||
+          body.reason.trim().length === 0 ||
+          body.reason.length > 500 ||
+          body.reason.includes("\0")
+        ) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const actor = this.actorOf(request);
+        const result = await this.orchestration.recordVerificationException(run.id, {
+          reason: body.reason.trim(),
+          actorType: actor.type === "dev-token" ? "dev-token" : "operator",
+          actorId: actor.userId,
+          actorLogin: actor.login,
+          actorRole: role,
+        });
+        await this.audit.recordBestEffort({
+          actor: { type: actor.type, id: actor.userId, login: actor.login },
+          runId: run.id,
+          action: "verification_exception",
+          target: run.id,
+          result: "success",
+          details: { exceptionId: result.exception.id, role },
+        });
+        const refreshed = (await this.runs.findById(run.id)) ?? run;
+        return {
+          run: {
+            ...toRunDetail(refreshed),
+            orchestration: result.snapshot,
+          },
+          exception: result.exception,
+        };
       },
     );
 

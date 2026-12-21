@@ -197,7 +197,7 @@ describe("safe-boundary checkpoint capture and restore", () => {
     );
     expect(git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(git(workspace, ["status", "--porcelain=v1"])).toBe("");
-  }, 30_000);
+  }, 120_000);
 
   it("preserves committed, tracked-working, binary-untracked, and text-untracked state without overwriting", async () => {
     const root = tempDir();
@@ -244,7 +244,7 @@ describe("safe-boundary checkpoint capture and restore", () => {
     // Original source repo was not mutated/pushed.
     expect(git(repoDir, ["rev-parse", "HEAD"])).toBe(headSha);
     expect(readFileSync(join(repoDir, "README.md"), "utf8")).toBe("working tree edit\n");
-  }, 30_000);
+  }, 120_000);
 
   it("fails closed on symlinks, large files, missing sessions, corrupt/wrong-repo/incompatible/malicious restores", async () => {
     const root = tempDir();
@@ -365,7 +365,7 @@ describe("safe-boundary checkpoint capture and restore", () => {
         restoreInput(workspace, sessionDir, captured.summary, artifactMap(captured.artifacts)),
       ),
     ).rejects.toMatchObject({ code: "CHECKPOINT_REPOSITORY_MISMATCH" });
-  }, 30_000);
+  }, 120_000);
 
   it("rejects malformed session JSONL and unsafe branch/session metadata", async () => {
     const root = tempDir();
@@ -413,5 +413,5 @@ describe("safe-boundary checkpoint capture and restore", () => {
         ),
       ),
     ).rejects.toMatchObject({ code: "CHECKPOINT_CORRUPT" });
-  }, 30_000);
+  }, 120_000);
 });

@@ -40,6 +40,9 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
   await expect(page.getByTestId("agent-status")).toContainText("Not started");
   await expect(page.getByTestId("run-status")).toHaveText("ready");
+  await expect(page.getByTestId("orchestration-card")).toBeVisible();
+  await expect(page.getByTestId("orchestration-start-mode")).toHaveText("manual");
+  await expect(page.getByTestId("orchestration-supervision-policy")).toHaveText("legacy");
 
   await page.getByTestId("start-button").click();
   await expect(page.getByTestId("agent-status")).toContainText("Agent ready");

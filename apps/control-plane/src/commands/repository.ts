@@ -4,11 +4,20 @@ import type { Queryable } from "../runs/repository.js";
 
 export type CommandState = "pending" | "delivered" | "completed" | "failed";
 
+export interface CommandSenderActor {
+  type?: string | null;
+  id?: string | null;
+  role?: string | null;
+}
+
 export interface CommandRecord {
   runId: string;
   commandId: string;
   commandType: string;
   sender: string;
+  senderType: string | null;
+  senderId: string | null;
+  senderRole: string | null;
   requestHash: string;
   request: BrowserCommand;
   state: CommandState;
@@ -24,6 +33,9 @@ interface CommandRow {
   command_id: string;
   command_type: string;
   sender: string;
+  sender_type?: string | null;
+  sender_id?: string | null;
+  sender_role?: string | null;
   request_hash: string;
   request: BrowserCommand;
   state: CommandState;
@@ -44,6 +56,9 @@ function mapRow(row: CommandRow): CommandRecord {
     commandId: row.command_id,
     commandType: row.command_type,
     sender: row.sender,
+    senderType: row.sender_type ?? null,
+    senderId: row.sender_id ?? null,
+    senderRole: row.sender_role ?? null,
     requestHash: row.request_hash,
     request: row.request,
     state: row.state,
@@ -77,10 +92,13 @@ export class CommandsRepository {
     requestHash: string,
     queryable: Queryable = this.pool,
     sender: string = "operator",
+    actor?: CommandSenderActor,
   ): Promise<{ inserted: boolean; record: CommandRecord }> {
     const inserted = await queryable.query<CommandRow>(
-      `INSERT INTO commands (run_id, command_id, command_type, sender, request_hash, request, state)
-       VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+      `INSERT INTO commands
+         (run_id, command_id, command_type, sender, sender_type, sender_id, sender_role,
+          request_hash, request, state)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending')
        ON CONFLICT (run_id, command_id) DO NOTHING
        RETURNING *`,
       [
@@ -88,6 +106,9 @@ export class CommandsRepository {
         command.commandId,
         command.type,
         sender.slice(0, 128),
+        actor?.type?.slice(0, 64) ?? null,
+        actor?.id?.slice(0, 256) ?? null,
+        actor?.role?.slice(0, 64) ?? null,
         requestHash,
         JSON.stringify(command),
       ],

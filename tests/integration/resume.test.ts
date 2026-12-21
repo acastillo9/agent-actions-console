@@ -501,6 +501,14 @@ describe("Phase 4 safe-boundary checkpoint and cross-run resume", () => {
       20_000,
     );
     await operator2.waitFor((event) => event.type === "agent_settled", 20_000);
+    expect(
+      operator2.values.some(
+        (event) =>
+          event.type === "message_completed" &&
+          event.payload.role === "user" &&
+          event.payload.text === "Resume feature",
+      ),
+    ).toBe(false);
     expect(existsSync(join(workspace, "resume-artifact.txt"))).toBe(true);
     expect(readFileSync(join(workspace, "resume-artifact.txt"), "utf8")).toBe(
       "preserved across runs\n",

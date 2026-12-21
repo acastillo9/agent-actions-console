@@ -6,6 +6,7 @@ node_modules/
 dist/
 *.tsbuildinfo
 vite.config.ts.timestamp-*
+docs/.vitepress/cache/
 apps/web/playwright-report/
 apps/web/test-results/
 coverage/

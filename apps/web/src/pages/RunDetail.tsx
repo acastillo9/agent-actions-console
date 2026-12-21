@@ -308,6 +308,7 @@ export function RunDetail({
         costUsd: state.run.costUsd ?? null,
         runnerConnected: runRecord?.runnerConnected ?? null,
       }}
+      orchestration={runRecord?.orchestration ?? null}
       connectionLabel="Control plane"
       shutdownLabel="Finish run"
       resultPanel={

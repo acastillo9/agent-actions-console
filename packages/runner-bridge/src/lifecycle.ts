@@ -1,9 +1,13 @@
 import {
   RELAY_LIMITS,
+  evaluateFactoryCompletion,
   type BridgeEvent,
   type BridgeEventFor,
   type CheckpointSummary,
+  type FactoryVerificationException,
   type RunFinalizedPayload,
+  type StartMode,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 import { writeRunArtifacts } from "./artifacts.js";
 import { redactText } from "./redact.js";
@@ -20,6 +24,9 @@ export interface LifecycleOptions {
   deadlineMs?: number;
   env?: NodeJS.ProcessEnv;
   settleTimeoutMs?: number;
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
+  verificationException?: FactoryVerificationException | null;
   onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
   onError?: (message: string) => void;
 }
@@ -32,6 +39,7 @@ export interface OutcomeWithoutArtifacts {
   commit?: string | null;
   pullRequest: RunFinalizedPayload["pullRequest"];
   error: string | null;
+  finishOption?: RunFinalizedPayload["finishOption"];
 }
 
 function boundedSummary(snapshot: FinalSnapshot | null): string | null {
@@ -102,6 +110,9 @@ export class LifecycleController {
   private readonly deadlineMs: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly settleTimeoutMs: number;
+  private startMode: StartMode;
+  private supervisionPolicy: SupervisionPolicy;
+  private verificationException: FactoryVerificationException | null;
   private readonly onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
   private readonly onError?: (message: string) => void;
 
@@ -127,8 +138,19 @@ export class LifecycleController {
     this.deadlineMs = options.deadlineMs ?? 0;
     this.env = options.env ?? process.env;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 15_000;
+    this.startMode = options.startMode ?? "manual";
+    this.supervisionPolicy = options.supervisionPolicy ?? "legacy";
+    this.verificationException = options.verificationException ?? null;
     if (options.onFinalized) this.onFinalized = options.onFinalized;
     if (options.onError) this.onError = options.onError;
+  }
+
+  updateRunnerPolicy(policy: {
+    supervisionPolicy: SupervisionPolicy;
+    verificationException: FactoryVerificationException | null;
+  }): void {
+    this.supervisionPolicy = policy.supervisionPolicy;
+    this.verificationException = policy.verificationException;
   }
 
   start(): void {
@@ -239,7 +261,32 @@ export class LifecycleController {
     if (this.normalFinalizePromise) return this.normalFinalizePromise;
     this.normalFinalizePromise = (async () => {
       if (this.finalized) return null;
-      return this.emitOutcome(classifyNormalOutcome(this.snapshot, this.settleFailed));
+      let outcome = classifyNormalOutcome(this.snapshot, this.settleFailed);
+      if (outcome.status === "completed" && this.supervisionPolicy === "factory_v1") {
+        const evaluation = evaluateFactoryCompletion(this.run.eventsSnapshot(), {
+          startMode: this.startMode,
+          verificationException: this.verificationException !== null,
+        });
+        if (!evaluation.allowed) {
+          outcome = {
+            ...outcome,
+            status: "failed",
+            reason: "workflow_incomplete",
+            error: redactText(
+              evaluation.summary,
+              RELAY_LIMITS.maxErrorChars,
+              this.env,
+            ).text,
+            branch: null,
+            commit: null,
+            pullRequest: null,
+            finishOption: evaluation.finishOption,
+          };
+        } else {
+          outcome = { ...outcome, finishOption: evaluation.finishOption };
+        }
+      }
+      return this.emitOutcome(outcome);
     })();
     return this.normalFinalizePromise;
   }
@@ -415,6 +462,7 @@ export class LifecycleController {
       branch: string | null;
       commit: string | null;
       pullRequest: RunFinalizedPayload["pullRequest"];
+      finishOption: RunFinalizedPayload["finishOption"];
     } | null = null;
     try {
       finishMetadata = this.run.getFinishMetadata();
@@ -434,6 +482,7 @@ export class LifecycleController {
             branch: outcome.branch ?? boundedBranch(finishMetadata?.branch ?? null),
             commit: outcome.commit ?? finishMetadata?.commit ?? null,
             pullRequest: outcome.pullRequest ?? finishMetadata?.pullRequest ?? null,
+            finishOption: outcome.finishOption ?? finishMetadata?.finishOption ?? null,
           };
     let artifacts: RunFinalizedPayload["artifacts"] = [];
     try {
@@ -465,6 +514,7 @@ export class LifecycleController {
       pullRequest: effectiveOutcome.pullRequest,
       artifacts,
       error: effectiveOutcome.error,
+      finishOption: outcome.status === "checkpointed" ? null : (effectiveOutcome.finishOption ?? null),
       ...(this.snapshot !== null
         ? {
             messageCount: this.snapshot.messageCount,

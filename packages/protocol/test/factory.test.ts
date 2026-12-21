@@ -1,0 +1,569 @@
+import { describe, expect, it } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  WorkflowProjectionSnapshotSchema,
+  deriveFactoryPolicyEvidence,
+  deriveFactoryPolicyEvidenceFromProjection,
+  evaluateFactoryCompletion,
+  evaluateFactoryPolicy,
+  type BridgeEvent,
+  type WorkflowProjectionSnapshot,
+} from "../src/index.js";
+
+const RUN_ID = "11111111-1111-4111-8111-111111111111";
+
+function ev<T extends BridgeEvent["type"]>(
+  sequence: number,
+  type: T,
+  payload: Extract<BridgeEvent, { type: T }>["payload"],
+): Extract<BridgeEvent, { type: T }> {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    runId: RUN_ID,
+    sequence,
+    timestamp: new Date(1_700_000_000_000 + sequence * 1000).toISOString(),
+    type,
+    payload,
+  } as Extract<BridgeEvent, { type: T }>;
+}
+
+function approvalEvents(
+  start: number,
+  input: {
+    toolCallId: string;
+    kind: "design" | "plan" | "finish" | "security_sensitive";
+    summary: string;
+    choices: Array<{ label: string; approved: boolean }>;
+    dialogMethod?: "select" | "confirm" | "input" | "editor";
+    resolution?: "answered" | "cancelled" | "expired";
+    outcome:
+      | "approved"
+      | "declined"
+      | "answered"
+      | "cancelled"
+      | "expired"
+      | "error"
+      | "unknown";
+    approved: boolean;
+    selectedChoice: string | null;
+    timedOut?: boolean;
+  },
+): { events: BridgeEvent[]; next: number } {
+  const method = input.dialogMethod ?? "select";
+  const approvalId = `approval:${input.toolCallId}`;
+  const requestId = `dialog-${input.toolCallId}`;
+  let seq = start;
+  const events: BridgeEvent[] = [];
+  events.push(
+    ev(seq++, "workflow_report", {
+      reportType: "approval",
+      source: "reported",
+      toolCallId: input.toolCallId,
+      approvalId,
+      approvalKind: input.kind,
+      summary: input.summary,
+      choices: input.choices,
+      expectedDialog: method,
+      outcome: null,
+      selectedChoice: null,
+      approved: null,
+    }),
+  );
+  events.push(
+    ev(seq++, "extension_ui_request", {
+      requestId,
+      method,
+      title: input.summary,
+      ...(method === "select" ? { options: input.choices.map((c) => c.label) } : {}),
+    }),
+  );
+  if (input.resolution !== undefined) {
+    events.push(ev(seq++, "dialog_resolved", { requestId, resolution: input.resolution }));
+  }
+  events.push(
+    ev(seq++, "workflow_report", {
+      reportType: "approval",
+      source: "reported",
+      toolCallId: input.toolCallId,
+      approvalId,
+      approvalKind: input.kind,
+      summary: input.summary,
+      choices: input.choices,
+      expectedDialog: method,
+      outcome: input.outcome,
+      selectedChoice: input.selectedChoice,
+      approved: input.approved,
+      ...(input.timedOut !== undefined ? { timedOut: input.timedOut } : {}),
+    }),
+  );
+  return { events, next: seq };
+}
+
+function successEvents(options: { keepBranch?: boolean } = {}): BridgeEvent[] {
+  let seq = 1;
+  const events: BridgeEvent[] = [];
+  events.push(ev(seq++, "command_ack", { commandId: "bootstrap:start", commandType: "start" }));
+  events.push(
+    ev(seq++, "command_ack", {
+      commandId: "bootstrap:prompt",
+      commandType: "prompt",
+      data: { disposition: "started" },
+    }),
+  );
+  const design = approvalEvents(seq, {
+    toolCallId: "tc-design",
+    kind: "design",
+    summary: "Approve design",
+    choices: [
+      { label: "Approve design", approved: true },
+      { label: "Request changes", approved: false },
+    ],
+    resolution: "answered",
+    outcome: "approved",
+    approved: true,
+    selectedChoice: "Approve design",
+  });
+  events.push(...design.events);
+  seq = design.next;
+  const plan = approvalEvents(seq, {
+    toolCallId: "tc-plan",
+    kind: "plan",
+    summary: "Approve plan",
+    choices: [
+      { label: "Approve plan", approved: true },
+      { label: "Request changes", approved: false },
+    ],
+    resolution: "answered",
+    outcome: "approved",
+    approved: true,
+    selectedChoice: "Approve plan",
+  });
+  events.push(...plan.events);
+  seq = plan.next;
+  events.push(
+    ev(seq++, "workflow_report", {
+      reportType: "phase",
+      source: "reported",
+      toolCallId: "tc-exec",
+      phase: "execution",
+      phaseStatus: "completed",
+      summary: "executed",
+    }),
+  );
+  events.push(
+    ev(seq++, "workflow_report", {
+      reportType: "phase",
+      source: "reported",
+      toolCallId: "tc-review",
+      phase: "review",
+      phaseStatus: "completed",
+      summary: "reviewed",
+    }),
+  );
+  events.push(
+    ev(seq++, "workflow_report", {
+      reportType: "verification",
+      source: "reported",
+      toolCallId: "tc-verify",
+      command: "node --test",
+      suite: null,
+      outcome: "passed",
+      evidence: "1 passed",
+      independentlyVerified: false,
+    }),
+  );
+  const finishChoices = [
+    { label: "Push branch and create pull request", approved: true },
+    { label: "Keep branch (no push)", approved: false },
+  ];
+  const finish = approvalEvents(seq, {
+    toolCallId: "tc-finish",
+    kind: "finish",
+    summary: "Approve finish",
+    choices: finishChoices,
+    resolution: "answered",
+    outcome: options.keepBranch ? "answered" : "approved",
+    approved: !options.keepBranch,
+    selectedChoice: options.keepBranch
+      ? "Keep branch (no push)"
+      : "Push branch and create pull request",
+  });
+  events.push(...finish.events);
+  return events;
+}
+
+function minimalProjection(
+  overrides: Partial<WorkflowProjectionSnapshot> = {},
+): WorkflowProjectionSnapshot {
+  const projection: WorkflowProjectionSnapshot = {
+    schemaVersion: 1,
+    currentPhase: "complete",
+    currentPhaseSource: "reported",
+    phases: [
+      {
+        phase: "execution",
+        status: "completed",
+        summary: "done",
+        source: "reported",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      {
+        phase: "review",
+        status: "completed",
+        summary: "done",
+        source: "reported",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+    ],
+    approvals: [],
+    tasks: [],
+    findings: [],
+    verifications: [],
+    artifacts: [],
+    artifactLimit: null,
+    execution: {
+      selectedMode: "inline",
+      source: "observed",
+      subagentAvailable: false,
+      taskToolAvailable: false,
+      notes: [],
+    },
+    finish: {
+      environment: "detached_ci",
+      options: [],
+      selectedOption: null,
+      selectedChoice: null,
+      source: "unknown",
+      approved: null,
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      parked: [],
+      deferred: [],
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    },
+    capabilities: {
+      detachedCi: true,
+      finishPublishEnabled: false,
+      executionMode: "inline",
+      companionConfigured: true,
+      subagentAvailable: false,
+      taskToolAvailable: false,
+    },
+    conflicts: [],
+    notes: [],
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    ...overrides,
+  };
+  expect(WorkflowProjectionSnapshotSchema.safeParse(projection).success).toBe(true);
+  return projection;
+}
+
+describe("factory_v1 policy evaluation", () => {
+  it("accepts a complete automatic factory run with push_pr or keep_branch finish", () => {
+    const push = evaluateFactoryCompletion(successEvents(), { startMode: "automatic" });
+    expect(push).toMatchObject({
+      allowed: true,
+      unmetGates: [],
+      finishOption: "push_pr",
+      verificationState: "passed",
+    });
+    const keep = evaluateFactoryCompletion(successEvents({ keepBranch: true }), {
+      startMode: "automatic",
+    });
+    expect(keep).toMatchObject({
+      allowed: true,
+      finishOption: "keep_branch",
+    });
+  });
+
+  it("requires bootstrap, design, plan, execution, review, verification, and finish evidence", () => {
+    const missingBootstrap = evaluateFactoryCompletion(successEvents(), {
+      startMode: "automatic",
+      bootstrapSucceeded: false,
+    });
+    expect(missingBootstrap.allowed).toBe(false);
+    expect(missingBootstrap.unmetGates).toContain("bootstrap");
+
+    const events = successEvents().filter(
+      (event) =>
+        !(
+          event.type === "workflow_report" &&
+          event.payload.reportType === "approval" &&
+          (event.payload.approvalKind === "design" || event.payload.approvalKind === "finish")
+        ) &&
+        !(
+          event.type === "workflow_report" &&
+          event.payload.reportType === "phase" &&
+          event.payload.phase === "review"
+        ) &&
+        !(event.type === "workflow_report" && event.payload.reportType === "verification"),
+    );
+    const evaluation = evaluateFactoryCompletion(events, { startMode: "automatic" });
+    expect(evaluation.allowed).toBe(false);
+    expect(evaluation.unmetGates).toEqual(
+      expect.arrayContaining(["design_approval", "review", "verification", "finish"]),
+    );
+  });
+
+  it("never treats cancellation, decline, timeout, or free text as approval", () => {
+    for (const method of ["select", "confirm", "input", "editor"] as const) {
+      let seq = 1;
+      const design = approvalEvents(seq, {
+        toolCallId: "tc-design",
+        kind: "design",
+        summary: "Approve design",
+        choices: [{ label: "Approve design", approved: true }],
+        dialogMethod: method,
+        resolution: "answered",
+        outcome: "answered",
+        approved: false,
+        selectedChoice: "free text approval",
+      });
+      seq = design.next;
+      const events = [
+        ...design.events,
+        ...approvalEvents(seq, {
+          toolCallId: "tc-plan",
+          kind: "plan",
+          summary: "Approve plan",
+          choices: [{ label: "Approve plan", approved: true }],
+          dialogMethod: "select",
+          resolution: "cancelled",
+          outcome: "cancelled",
+          approved: false,
+          selectedChoice: null,
+        }).events,
+      ];
+      const evidence = deriveFactoryPolicyEvidence(events, { startMode: "automatic" });
+      expect(evidence.designApproval).not.toBe("approved");
+      expect(evidence.planApproval).not.toBe("approved");
+    }
+
+    const finishCases: Array<{
+      resolution: "answered" | "cancelled" | "expired";
+      outcome: "answered" | "cancelled" | "expired" | "declined";
+      dialogMethod?: "select" | "confirm" | "input" | "editor";
+      selectedChoice: string | null;
+      timedOut?: boolean;
+    }> = [
+      {
+        resolution: "answered",
+        outcome: "answered",
+        dialogMethod: "input",
+        selectedChoice: "Approve finish",
+      },
+      {
+        resolution: "answered",
+        outcome: "answered",
+        dialogMethod: "editor",
+        selectedChoice: "Approve finish",
+      },
+      {
+        resolution: "answered",
+        outcome: "answered",
+        dialogMethod: "input",
+        selectedChoice: "Keep branch (no push)",
+      },
+      {
+        resolution: "answered",
+        outcome: "answered",
+        dialogMethod: "editor",
+        selectedChoice: "Keep branch (no push)",
+      },
+      {
+        resolution: "cancelled",
+        outcome: "cancelled",
+        selectedChoice: null,
+      },
+      {
+        resolution: "expired",
+        outcome: "expired",
+        selectedChoice: null,
+        timedOut: true,
+      },
+      {
+        resolution: "answered",
+        outcome: "declined",
+        dialogMethod: "confirm",
+        selectedChoice: null,
+      },
+    ];
+    for (const finishCase of finishCases) {
+      const finish = approvalEvents(1, {
+        toolCallId: "tc-finish-bad",
+        kind: "finish",
+        summary: "Approve finish",
+        choices: [{ label: "Approve finish", approved: true }],
+        ...(finishCase.dialogMethod !== undefined
+          ? { dialogMethod: finishCase.dialogMethod }
+          : {}),
+        resolution: finishCase.resolution,
+        outcome: finishCase.outcome,
+        approved: false,
+        selectedChoice: finishCase.selectedChoice,
+        ...(finishCase.timedOut !== undefined ? { timedOut: finishCase.timedOut } : {}),
+      });
+      const evidence = deriveFactoryPolicyEvidence(finish.events, { startMode: "automatic" });
+      expect(evidence.finish).not.toBe("approved");
+      expect(evidence.finishOption).toBeNull();
+    }
+  });
+
+  it("does not let an unrelated passing command hide an unresolved failed verification", () => {
+    let seq = 1;
+    const events = successEvents().filter(
+      (event) => !(event.type === "workflow_report" && event.payload.reportType === "verification"),
+    );
+    const filtered = events.map((event) => ({ ...event, sequence: seq++ }));
+    filtered.push(
+      ev(seq++, "workflow_report", {
+        reportType: "verification",
+        source: "reported",
+        toolCallId: "tc-fail",
+        command: "node --test failing.test.ts",
+        suite: null,
+        outcome: "failed",
+        evidence: "1 failed",
+        independentlyVerified: false,
+      }),
+      ev(seq++, "workflow_report", {
+        reportType: "verification",
+        source: "reported",
+        toolCallId: "tc-pass",
+        command: "node --test other.test.ts",
+        suite: null,
+        outcome: "passed",
+        evidence: "1 passed",
+        independentlyVerified: true,
+      }),
+    );
+    for (let index = 0; index < filtered.length; index += 1) {
+      filtered[index] = { ...filtered[index]!, sequence: index + 1 } as BridgeEvent;
+    }
+    const evidence = deriveFactoryPolicyEvidence(filtered, { startMode: "automatic" });
+    expect(evidence.verification.state).toBe("failed");
+    expect(evidence.verification.unresolvedFailures).toContain("node --test failing.test.ts");
+    const evaluation = evaluateFactoryPolicy(evidence);
+    expect(evaluation.allowed).toBe(false);
+    expect(evaluation.unmetGates).toContain("verification");
+  });
+
+  it("keeps an authorized verification exception visibly distinct from green reports", () => {
+    let seq = 1;
+    const events = successEvents()
+      .filter(
+        (event) => !(event.type === "workflow_report" && event.payload.reportType === "verification"),
+      )
+      .map((event) => {
+        const next = { ...event, sequence: seq++ } as BridgeEvent;
+        return next;
+      });
+    events.push(
+      ev(seq++, "workflow_report", {
+        reportType: "verification",
+        source: "reported",
+        toolCallId: "tc-fail",
+        command: "node --test",
+        suite: null,
+        outcome: "failed",
+        evidence: "1 failed",
+        independentlyVerified: false,
+      }),
+    );
+    const withoutException = deriveFactoryPolicyEvidence(events, { startMode: "automatic" });
+    expect(withoutException.verification.state).toBe("failed");
+    const withException = deriveFactoryPolicyEvidence(events, {
+      startMode: "automatic",
+      verificationException: true,
+    });
+    expect(withException.verification.state).toBe("exception");
+    const evaluation = evaluateFactoryPolicy(withException);
+    expect(evaluation.allowed).toBe(true);
+    expect(evaluation.verificationState).toBe("exception");
+  });
+
+  it("reserves the publication gate extension point for Plan 2", () => {
+    const evidence = deriveFactoryPolicyEvidence(successEvents(), { startMode: "automatic" });
+    expect(evaluateFactoryPolicy(evidence).allowed).toBe(true);
+    const withPublication = evaluateFactoryPolicy(evidence, {
+      requirePublicationForPushPr: true,
+    });
+    expect(withPublication.allowed).toBe(false);
+    expect(withPublication.unmetGates).toEqual(["publication"]);
+    expect(
+      evaluateFactoryPolicy(
+        { ...evidence, publication: "verified" },
+        { requirePublicationForPushPr: true },
+      ).allowed,
+    ).toBe(true);
+  });
+
+  it("derives policy evidence from projections and durable approval records", () => {
+    const approvals = deriveFactoryPolicyEvidence(successEvents(), {
+      startMode: "automatic",
+      durableApprovals: [],
+    });
+    expect(approvals.finish).not.toBe("none");
+    const projection = minimalProjection({
+      approvals: [
+        {
+          id: "approval:design",
+          kind: "design",
+          status: "approved",
+          summary: "Approve design",
+          source: "reported",
+          choices: [{ label: "Approve design", approved: true }],
+          selectedChoice: "Approve design",
+          approved: true,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          id: "approval:plan",
+          kind: "plan",
+          status: "approved",
+          summary: "Approve plan",
+          source: "reported",
+          choices: [{ label: "Approve plan", approved: true }],
+          selectedChoice: "Approve plan",
+          approved: true,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          id: "approval:finish",
+          kind: "finish",
+          status: "answered",
+          summary: "Choose finish",
+          source: "reported",
+          choices: [{ label: "Keep branch (no push)", approved: false }],
+          selectedChoice: "Keep branch (no push)",
+          approved: false,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      verifications: [
+        {
+          id: "v1",
+          command: "node --test",
+          suite: null,
+          outcome: "passed",
+          evidence: "ok",
+          source: "observed",
+          independentlyVerified: true,
+          timestamp: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+    });
+    const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
+      startMode: "automatic",
+      bootstrapSucceeded: true,
+    });
+    expect(evaluateFactoryPolicy(evidence)).toMatchObject({
+      allowed: true,
+      finishOption: "keep_branch",
+    });
+  });
+});

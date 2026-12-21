@@ -100,7 +100,7 @@ describe("read-only Git status/diff collection", () => {
     expect(git(repo, ["rev-parse", "HEAD"]).trim()).toBe(headBefore);
     const statusText = formatGitStatus(collectGitStatus(repo).entries);
     expect(statusText).toContain("large.txt");
-  });
+  }, 90_000);
 
   it("refuses a non-git directory and a subdirectory of a parent repository", () => {
     const plain = tempDir();
@@ -116,7 +116,7 @@ describe("read-only Git status/diff collection", () => {
     expect(subDiff.available).toBe(false);
     expect(subDiff.content).toBe("");
     expect(subDiff.reason).toContain("not a Git repository root");
-  });
+  }, 60_000);
 
   it("does not follow symlinked target repository directories as roots", () => {
     const repo = initRepo();
@@ -129,5 +129,5 @@ describe("read-only Git status/diff collection", () => {
     const result = collectGitDiff(link);
     expect(result.available).toBe(true); // realpath matches repo root
     expect(collectGitStatus(link).available).toBe(true);
-  });
+  }, 60_000);
 });

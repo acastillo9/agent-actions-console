@@ -6,8 +6,10 @@ import {
   type BrowserCommand,
   type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
+  type FactoryVerificationException,
   type RelayErrorCode,
   type RunnerRegistration,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 import type { Outbox } from "./outbox.js";
 import type { RemoteRegistrationFields } from "./registration.js";
@@ -19,6 +21,12 @@ export interface RemoteClientRegistrationInfo {
   firstRegistration: boolean;
   resume?: CheckpointResumeDescriptor;
   sessionToken?: string;
+}
+
+export interface RunnerPolicyUpdate {
+  supervisionPolicy: SupervisionPolicy;
+  policyVersion: number;
+  verificationException: FactoryVerificationException | null;
 }
 
 export interface RemoteClientFatalError {
@@ -34,6 +42,7 @@ export interface RemoteClientOptions {
   outbox: Outbox;
   onRegistered: (info: RemoteClientRegistrationInfo) => Promise<void> | void;
   onCommand: (command: BrowserCommand) => void | Promise<void>;
+  onPolicy?: (policy: RunnerPolicyUpdate) => void | Promise<void>;
   onFatalError?: (error: RemoteClientFatalError) => void;
   onDisconnect?: () => void;
   onError?: (message: string) => void;
@@ -343,6 +352,14 @@ export class RemoteClient {
         return;
       case "runner_command": {
         await this.options.onCommand(frame.command);
+        return;
+      }
+      case "runner_policy": {
+        await this.options.onPolicy?.({
+          supervisionPolicy: frame.policy.supervisionPolicy,
+          policyVersion: frame.policy.policyVersion,
+          verificationException: frame.policy.verificationException,
+        });
         return;
       }
       case "runner_error": {

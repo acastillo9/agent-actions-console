@@ -59,6 +59,41 @@ describe("NewRun", () => {
     expect(onCreated).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111");
   });
 
+  it("keeps manual/legacy as defaults and allows admin-selected automatic factory dispatch", async () => {
+    mocks.dispatchRun.mockResolvedValue({
+      run: { id: "22222222-2222-4222-8222-222222222222" },
+      dispatch: { id: "d2", state: "dispatched", idempotentReplay: false },
+    });
+    render(
+      <NewRun repositories={[{ owner: "acastillo9", name: "demo", role: "admin" }]} />,
+    );
+    expect((screen.getByTestId("new-run-start-mode") as HTMLSelectElement).value).toBe("manual");
+    expect((screen.getByTestId("new-run-policy") as HTMLSelectElement).value).toBe("legacy");
+    fireEvent.change(screen.getByTestId("new-run-objective"), {
+      target: { value: "Automatic factory objective" },
+    });
+    fireEvent.change(screen.getByTestId("new-run-start-mode"), {
+      target: { value: "automatic" },
+    });
+    fireEvent.change(screen.getByTestId("new-run-policy"), {
+      target: { value: "factory_v1" },
+    });
+    fireEvent.click(screen.getByTestId("new-run-submit"));
+    await waitFor(() => expect(mocks.dispatchRun).toHaveBeenCalledTimes(1));
+    expect(mocks.dispatchRun).toHaveBeenCalledWith(
+      {
+        repository: "acastillo9/demo",
+        targetRef: "main",
+        objective: "Automatic factory objective",
+        model: "kimi-k3.1-pro",
+        executionMode: "inline",
+        startMode: "automatic",
+        supervisionPolicy: "factory_v1",
+      },
+      expect.stringMatching(/^ui-/),
+    );
+  });
+
   it("renders nothing without admin repository access and shows dispatch errors", async () => {
     const { container, rerender } = render(
       <NewRun repositories={[{ owner: "acastillo9", name: "demo", role: "operator" }]} />,

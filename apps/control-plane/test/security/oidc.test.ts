@@ -375,6 +375,8 @@ describe("runner and operator session storage", () => {
     expect(isAuthorizedForAction("operator", "prompt")).toBe(true);
     expect(isAuthorizedForAction("operator", "approval")).toBe(false);
     expect(isAuthorizedForAction("approver", "approval")).toBe(true);
+    expect(isAuthorizedForAction("operator", "verification_exception")).toBe(false);
+    expect(isAuthorizedForAction("approver", "verification_exception")).toBe(true);
     expect(isAuthorizedForAction("approver", "dispatch")).toBe(false);
     expect(isAuthorizedForAction("admin", "dispatch")).toBe(true);
   });

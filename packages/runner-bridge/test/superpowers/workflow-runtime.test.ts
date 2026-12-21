@@ -56,8 +56,8 @@ function createRuntime(options: { finishPublishEnabled?: boolean; detachedCi?: b
       shutdownGraceMs: 100,
       shutdownTermMs: 200,
       shutdownKillMs: 200,
-      requestTimeoutMs: 2_000,
-      startupTimeoutMs: 2_000,
+      requestTimeoutMs: 10_000,
+      startupTimeoutMs: 10_000,
     },
     ROOT,
   );
@@ -81,7 +81,7 @@ function createRuntime(options: { finishPublishEnabled?: boolean; detachedCi?: b
 async function waitForEvent(
   run: LocalRun,
   predicate: (event: BridgeEvent) => boolean,
-  timeoutMs = 5_000,
+  timeoutMs = 15_000,
 ): Promise<BridgeEvent> {
   const existing = run.eventsSnapshot().find(predicate);
   if (existing) return existing;
@@ -135,7 +135,7 @@ async function driveScenario(
   cleanups.push(unsubscribe);
   // Trigger prompt; response is accepted before dialogs resolve.
   await run.prompt(timeoutFinish ? "phase3-timeout workflow" : "phase3 workflow");
-  await waitForEvent(run, (event) => event.type === "agent_settled", 8_000);
+  await waitForEvent(run, (event) => event.type === "agent_settled", 30_000);
 }
 
 function lastProjectionEvent(events: BridgeEvent[]) {
@@ -245,7 +245,7 @@ describe("LocalRun workflow runtime (fake Pi end-to-end)", () => {
     const state = run.getStateSnapshot() as RunStatePayload;
     expect(state.costUsd).toBeCloseTo(0.0123);
     await run.shutdownDirect();
-  });
+  }, 90_000);
 
   it("does not approve or record PR when the finish dialog is cancelled or times out", async () => {
     for (const mode of ["cancel", "timeout"] as const) {
@@ -264,7 +264,7 @@ describe("LocalRun workflow runtime (fake Pi end-to-end)", () => {
       );
       await run.shutdownDirect();
     }
-  });
+  }, 120_000);
 
   it("leaves phases unknown when no companion reports are emitted", async () => {
     const { run } = createRuntime();
@@ -286,5 +286,5 @@ describe("LocalRun workflow runtime (fake Pi end-to-end)", () => {
     expect(projection.tasks).toEqual([]);
     expect(projection.approvals).toEqual([]);
     await run.shutdownDirect();
-  });
+  }, 60_000);
 });

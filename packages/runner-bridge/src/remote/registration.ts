@@ -2,8 +2,12 @@ import { resolve } from "node:path";
 import {
   EXECUTION_MODES,
   RELAY_LIMITS,
+  START_MODES,
+  SUPERVISION_POLICIES,
   type ExecutionMode,
   type RunnerRegistration,
+  type StartMode,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 
 export class RemoteConfigError extends Error {
@@ -31,6 +35,8 @@ export interface RemoteConfigInput {
   objective?: string;
   model?: string;
   executionMode?: ExecutionMode;
+  startMode?: StartMode;
+  supervisionPolicy?: SupervisionPolicy;
   inactivityTimeoutMs?: number;
   awaitingHumanTimeoutMs?: number;
   deadlineMs?: number;
@@ -334,6 +340,34 @@ export function createRemoteConfig(
   }
   const executionMode = rawExecutionMode as ExecutionMode | undefined;
 
+  const rawStartMode =
+    input.startMode ??
+    (env.RUN_START_MODE !== undefined && env.RUN_START_MODE !== ""
+      ? env.RUN_START_MODE
+      : undefined);
+  if (
+    rawStartMode !== undefined &&
+    !(START_MODES as readonly string[]).includes(rawStartMode)
+  ) {
+    throw new RemoteConfigError(`RUN_START_MODE must be one of: ${START_MODES.join(", ")}`);
+  }
+  const startMode = rawStartMode as StartMode | undefined;
+
+  const rawSupervisionPolicy =
+    input.supervisionPolicy ??
+    (env.RUN_SUPERVISION_POLICY !== undefined && env.RUN_SUPERVISION_POLICY !== ""
+      ? env.RUN_SUPERVISION_POLICY
+      : undefined);
+  if (
+    rawSupervisionPolicy !== undefined &&
+    !(SUPERVISION_POLICIES as readonly string[]).includes(rawSupervisionPolicy)
+  ) {
+    throw new RemoteConfigError(
+      `RUN_SUPERVISION_POLICY must be one of: ${SUPERVISION_POLICIES.join(", ")}`,
+    );
+  }
+  const supervisionPolicy = rawSupervisionPolicy as SupervisionPolicy | undefined;
+
   const controlPlaneRunId = input.controlPlaneRunId ??
     (env.RUN_CONTROL_PLANE_RUN_ID !== undefined && env.RUN_CONTROL_PLANE_RUN_ID !== ""
       ? env.RUN_CONTROL_PLANE_RUN_ID
@@ -375,6 +409,8 @@ export function createRemoteConfig(
     ...(objective !== undefined ? { objective } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(executionMode !== undefined ? { executionMode } : {}),
+    ...(startMode !== undefined ? { startMode } : {}),
+    ...(supervisionPolicy !== undefined ? { supervisionPolicy } : {}),
   };
 
   const heartbeatIntervalMs = requireInteger(
@@ -498,6 +534,8 @@ const REMOTE_FLAGS = new Map<string, keyof RemoteConfigInput>([
   ["--objective", "objective"],
   ["--model", "model"],
   ["--execution-mode", "executionMode"],
+  ["--start-mode", "startMode"],
+  ["--supervision-policy", "supervisionPolicy"],
   ["--inactivity-timeout-ms", "inactivityTimeoutMs"],
   ["--awaiting-human-timeout-ms", "awaitingHumanTimeoutMs"],
   ["--deadline-ms", "deadlineMs"],

@@ -27,6 +27,22 @@ on:
         options:
           - inline
           - subagent
+      start_mode:
+        description: Host start mode (manual default; automatic bootstraps once from control plane)
+        required: false
+        default: manual
+        type: choice
+        options:
+          - manual
+          - automatic
+      supervision_policy:
+        description: Host completion policy (legacy default; factory_v1 enforces workflow gates)
+        required: false
+        default: legacy
+        type: choice
+        options:
+          - legacy
+          - factory_v1
       control_plane_run_id:
         description: Control-plane pending run UUID supplied by authorized browser dispatch
         required: false
@@ -65,6 +81,8 @@ jobs:
           OBJECTIVE: ${{ inputs.objective }}
           MODEL: ${{ inputs.model }}
           EXECUTION_MODE: ${{ inputs.execution_mode }}
+          START_MODE: ${{ inputs.start_mode }}
+          SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
           CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
           RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
           INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
@@ -74,11 +92,15 @@ jobs:
           const objective = process.env.OBJECTIVE ?? "";
           const model = process.env.MODEL ?? "";
           const mode = process.env.EXECUTION_MODE ?? "";
+          const startMode = process.env.START_MODE ?? "";
+          const supervisionPolicy = process.env.SUPERVISION_POLICY ?? "";
           const controlRunId = process.env.CONTROL_PLANE_RUN_ID ?? "";
           const resumeFromRunId = process.env.RESUME_FROM_RUN_ID ?? "";
           const inputInactivity = process.env.INPUT_INACTIVITY_TIMEOUT_MS ?? "";
           const allowedModels = new Set(["kimi-k3.1-pro"]);
           const allowedModes = new Set(["inline", "subagent"]);
+          const allowedStartModes = new Set(["manual", "automatic"]);
+          const allowedPolicies = new Set(["legacy", "factory_v1"]);
           const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           if (!/^[A-Za-z0-9._/-]{1,200}$/.test(ref) || ref.startsWith("/") || ref.includes("..")) {
             console.error("Invalid target_ref");
@@ -98,6 +120,14 @@ jobs:
           }
           if (!allowedModes.has(mode)) {
             console.error("Invalid execution_mode");
+            process.exit(1);
+          }
+          if (!allowedStartModes.has(startMode)) {
+            console.error("Invalid start_mode");
+            process.exit(1);
+          }
+          if (!allowedPolicies.has(supervisionPolicy)) {
+            console.error("Invalid supervision_policy");
             process.exit(1);
           }
           if (controlRunId !== "" && !uuid.test(controlRunId)) {
@@ -217,6 +247,8 @@ jobs:
           RUN_OBJECTIVE: ${{ inputs.objective }}
           RUN_MODEL: ${{ inputs.model }}
           RUN_EXECUTION_MODE: ${{ inputs.execution_mode }}
+          RUN_START_MODE: ${{ inputs.start_mode }}
+          RUN_SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
           RUN_TARGET: ${{ github.workspace }}
           INACTIVITY_TIMEOUT_MS: ${{ vars.INACTIVITY_TIMEOUT_MS }}
           RUN_AWAITING_HUMAN_TIMEOUT_MS: ${{ vars.RUN_AWAITING_HUMAN_TIMEOUT_MS }}
@@ -252,7 +284,9 @@ jobs:
             --inactivity-timeout-ms "${INACTIVITY}" \
             --artifact-dir "$RUN_ARTIFACT_DIR" \
             --run-ref "$RUN_REF" \
-            --run-sha "$RESOLVED_SHA"
+            --run-sha "$RESOLVED_SHA" \
+            --start-mode "${RUN_START_MODE}" \
+            --supervision-policy "${RUN_SUPERVISION_POLICY}"
 
       - name: Upload bounded redacted run artifacts
         if: always()

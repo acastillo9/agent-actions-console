@@ -1,0 +1,92 @@
+---
+title: Console Overview
+description: Understand the console's local, authenticated, run-list, and run-detail views.
+outline: deep
+---
+
+# Console overview
+
+The browser application adapts to the mode it detects at startup:
+
+- **Local mode:** when the server has no `/api/session` endpoint (the loopback bridge), the browser
+  opens the single-run workspace directly.
+- **Control-plane mode:** the browser checks `/api/session`, shows GitHub sign-in or local
+  development-token login, then presents the run list and per-run workspace.
+
+All modes render agent output as **text only**. Raw HTML is never injected, Markdown is displayed
+safely, remote images are not loaded, and pull-request links are rendered only for `https://` URLs.
+
+## The run list
+
+After authentication, the run list shows the repositories and runs the current operator may access.
+Each summary can include:
+
+- Repository, target ref, and commit SHA.
+- Control-plane status: `queued`, `runner_connecting`, `ready`, `waiting_for_input`, `running`,
+  `disconnected`, `completed`, `failed`, `cancelled`, or `checkpointed`.
+- Dispatch state and any pending-dispatch error or timeout.
+- GitHub run ID and attempt once correlated with the runner.
+- Model, execution mode, timestamps, result summary, and resume lineage where available.
+
+The list is filtered to repositories authorized for the signed-in operator. Opening a run the
+operator cannot view returns `403`.
+
+### Browser dispatch
+
+Operators with an **admin** role on an allowlisted repository also see the **Dispatch trusted
+workflow** form. It accepts only:
+
+- Repository — selected from the admin-authorized allowlist.
+- Target ref — a same-repository branch, tag, or commit.
+- Objective — bounded text.
+- Model — must match the server allowlist.
+- Execution mode — `inline` or `subagent` metadata.
+
+Each submission generates an idempotency key so retrying the same browser request cannot dispatch
+the workflow twice. The new run is persisted as pending before GitHub is called. A runner must then
+register with the matching control-plane run ID and valid OIDC identity. Missing runners time out
+to `failed` with reason `dispatch_timeout`.
+
+## The run workspace
+
+The run detail page combines a hydrated HTTP history with a live WebSocket subscription. It
+contains:
+
+- **Run header** with status, repository, ref, SHA, model, execution mode, runner state, cost when
+  reported, and admin controls.
+- **Run controls** for starting, stopping the agent, and shutting down/finishing.
+- **Conversation and tool console** for messages, thinking, tool calls, retries, compaction,
+  diagnostics, and process state.
+- **Composer** for prompts, steering, and follow-ups.
+- **Dialog host** for blocking extension UI requests.
+- **Workflow views** for phases, approvals, tasks, reviews, verification, execution mode, finish
+  decisions, artifacts, and diffs.
+- **Result and checkpoint panels** for final outcomes, artifacts, checkpoint metadata, and resume.
+
+Connection and run status are separate. For example, the browser can be `disconnected` while the
+remote runner keeps working; reconnecting replays the missing events.
+
+## Mode comparison in the UI
+
+| Capability | Local bridge | Control plane |
+|---|---|---|
+| Single-run workspace | Yes | Yes |
+| Run list and HTTP history hydration | No | Yes |
+| Sign-in screen | No | GitHub OAuth in production; dev token locally |
+| Browser dispatch | No | Admin only |
+| Cancel workflow | No | Admin only |
+| Checkpoint and resume | No | Admin only, with encrypted artifact storage |
+| Label for shutdown | **Shutdown bridge** | **Finish run** |
+
+## Rendering and content rules
+
+The dashboard treats all agent, repository, and extension text as untrusted display content:
+
+- React text nodes are used for messages, tool payloads, artifact previews, and checkpoint
+  questions.
+- Raw HTML injection and `innerHTML` are rejected by ESLint.
+- Artifact and diff previews are bounded, with truncation, binary, and oversized notices surfaced.
+- Repository-relative paths reject traversal, absolute paths, backslashes, NUL, and symlink escapes.
+- The browser never receives raw Pi session JSONL or private checkpoint artifact payloads.
+
+Continue with [Runs, prompts, and controls](/console/runs-and-prompts).
