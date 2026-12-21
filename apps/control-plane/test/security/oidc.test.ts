@@ -111,6 +111,18 @@ describe("GitHub OIDC verification", () => {
     expect(claims.runAttempt).toBe(1);
     await oidc.verify(token(baseOidcClaims({ jti: "unique-jti-2" })));
     expect(fetches).toBe(1);
+    const immutableClaims = await oidc.verify(
+      token(
+        baseOidcClaims({
+          sub: "repo:acastillo9@12093565/demo@12345:ref:refs/heads/main",
+          repository_owner_id: "12093565",
+          jti: "immutable-subject",
+        }),
+      ),
+    );
+    expect(immutableClaims.repository).toBe("acastillo9/demo");
+    expect(immutableClaims.repositoryId).toBe(12345);
+    expect(fetches).toBe(1);
 
     const nowSeconds = Math.floor(Date.now() / 1000);
     const invalidCases: Array<[string, Record<string, unknown>]> = [
@@ -124,6 +136,28 @@ describe("GitHub OIDC verification", () => {
       ["workflow ref path", { workflow_ref: "acastillo9/demo/.github/workflows/other.yml@refs/heads/main", job_workflow_ref: "acastillo9/demo/.github/workflows/other.yml@refs/heads/main" }],
       ["job workflow ref", { job_workflow_ref: "acastillo9/demo/.github/workflows/other.yml@refs/heads/main" }],
       ["subject", { sub: "repo:other/repo:ref:refs/heads/main" }],
+      ["subject ref mismatch", { sub: "repo:acastillo9/demo:ref:refs/heads/feature" }],
+      [
+        "immutable subject repository id",
+        {
+          sub: "repo:acastillo9@12093565/demo@999:ref:refs/heads/main",
+          repository_owner_id: "12093565",
+        },
+      ],
+      [
+        "immutable subject owner id",
+        {
+          sub: "repo:acastillo9@999/demo@12345:ref:refs/heads/main",
+          repository_owner_id: "12093565",
+        },
+      ],
+      [
+        "immutable subject partial ids",
+        {
+          sub: "repo:acastillo9@12093565/demo:ref:refs/heads/main",
+          repository_owner_id: "12093565",
+        },
+      ],
       ["expired", { exp: nowSeconds - 1 }],
       ["not before", { nbf: nowSeconds + 3600 }],
       ["issued in future", { iat: nowSeconds + 3600 }],

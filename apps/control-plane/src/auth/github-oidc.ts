@@ -151,6 +151,66 @@ function normalizeClaims(payload: Record<string, unknown>): OidcClaims {
   };
 }
 
+function parseSubjectSegment(segment: string): { name: string; id: number | null } | null {
+  if (segment.length === 0) return null;
+  const at = segment.lastIndexOf("@");
+  if (at === -1) return { name: segment, id: null };
+  if (at === 0 || at === segment.length - 1) return null;
+  const name = segment.slice(0, at);
+  const rawId = segment.slice(at + 1);
+  if (!/^\d+$/.test(rawId)) return null;
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return { name, id };
+}
+
+function optionalPositiveIntegerClaim(
+  payload: Record<string, unknown>,
+  key: string,
+): number | null {
+  const value = payload[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  throw new GitHubOidcError(`OIDC claim ${key} is invalid`);
+}
+
+function subjectMatchesRepository(
+  subject: string,
+  repository: string,
+  ref: string,
+  repositoryId: number,
+  repositoryOwnerId: number | null,
+): boolean {
+  if (!subject.startsWith("repo:")) return false;
+  const rest = subject.slice("repo:".length);
+  const delimiter = rest.indexOf(":");
+  if (delimiter <= 0) return false;
+  const identity = rest.slice(0, delimiter);
+  const suffix = rest.slice(delimiter);
+  const repoParts = repository.split("/");
+  if (repoParts.length !== 2) return false;
+  const [expectedOwner, expectedName] = repoParts;
+  if (expectedOwner === undefined || expectedName === undefined) return false;
+  const slash = identity.indexOf("/");
+  if (slash <= 0 || identity.indexOf("/", slash + 1) !== -1) return false;
+  const owner = parseSubjectSegment(identity.slice(0, slash));
+  const name = parseSubjectSegment(identity.slice(slash + 1));
+  if (owner === null || name === null) return false;
+  // GitHub uses either legacy `owner/name` or immutable `owner@id/name@id`.
+  if ((owner.id === null) !== (name.id === null)) return false;
+  if (owner.name.toLowerCase() !== expectedOwner.toLowerCase()) return false;
+  if (name.name.toLowerCase() !== expectedName.toLowerCase()) return false;
+  if (name.id !== null && name.id !== repositoryId) return false;
+  if (owner.id !== null && repositoryOwnerId !== null && owner.id !== repositoryOwnerId) {
+    return false;
+  }
+  return suffix === `:ref:${ref}`;
+}
+
 export interface GitHubOidcVerifierOptions {
   audience: string;
   issuer: string;
@@ -295,7 +355,15 @@ export class GitHubOidcVerifier {
     if (claims.repositoryOwner.toLowerCase() !== expectedOwnerInClaim.toLowerCase()) {
       throw new GitHubOidcError("OIDC repository_owner mismatch");
     }
-    if (!claims.sub.startsWith(`repo:${claims.repository}:`)) {
+    if (
+      !subjectMatchesRepository(
+        claims.sub,
+        claims.repository,
+        claims.ref,
+        claims.repositoryId,
+        optionalPositiveIntegerClaim(payload, "repository_owner_id"),
+      )
+    ) {
       throw new GitHubOidcError("OIDC subject does not match repository");
     }
     const expectedWorkflowRef = `${claims.repository}/${this.options.workflowFile}@${claims.ref}`;

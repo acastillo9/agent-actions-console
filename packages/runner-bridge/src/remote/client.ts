@@ -283,7 +283,6 @@ export class RemoteClient {
             this.retryTimer = null;
             this.open();
           }, 25);
-          this.retryTimer.unref?.();
         }
         return;
       }

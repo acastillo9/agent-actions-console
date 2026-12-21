@@ -157,7 +157,9 @@ tokens, keys, and database URLs.
   and GitHub's request environment; no static runner token secret exists. The control plane verifies
   JWKS signature/issuer/audience/expiry/not-before, replay (`jti`), repository owner/name/id,
   workflow_dispatch event, allowlisted ref, reviewed workflow identity, run id/attempt and
-  workflow SHA binding. Valid OIDC is exchanged for a short-lived bound session token; reconnect
+  workflow SHA binding; `subject` accepts both legacy `repo:owner/name:ref:...` and immutable-ID
+  `repo:owner@ownerId/name@repoId:ref:...` GitHub formats. Valid OIDC is exchanged for a
+  short-lived bound session token; reconnect
   uses that token (with one fresh OIDC refresh on 401). Session tokens are revoked on finalization
   with bounded grace. OIDC/session tokens never enter history/audit/browser responses.
 - **GitHub App (browser dispatch/cancel):** Configure a GitHub App installed only on allowlisted

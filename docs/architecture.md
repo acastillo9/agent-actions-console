@@ -121,7 +121,9 @@ flowchart LR
    RS256 signature against GitHub JWKS, issuer, audience, `exp`/`nbf`/`iat`, single-use `jti`
    replay store, and required claims (`repository`, immutable `repository_id`, owner, `ref`, `sha`,
    `workflow_ref`/`job_workflow_ref`, `event_name=workflow_dispatch`, `run_id`, `run_attempt`,
-   subject) against the allowlist and registration, including target run/attempt/workflow identity.
+   and `subject` in both legacy `repo:owner/name:ref:...` and immutable-ID
+   `repo:owner@ownerId/name@repoId:ref:...` forms) against the allowlist and registration,
+   including target run/attempt/workflow identity.
    A bare run ID is never trusted. Valid OIDC is exchanged for a short-lived opaque runner session
    token stored hashed and bound to run/repository/run attempt; reconnects use the session token
    (401 triggers a fresh OIDC token request), old session tokens are revoked on rotation, and

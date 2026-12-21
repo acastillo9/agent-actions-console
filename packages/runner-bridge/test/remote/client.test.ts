@@ -58,15 +58,19 @@ interface FakeServer {
 
 function startFakeServer(handlers: {
   onConnection?: (socket: WebSocket, requestUrl: string, authorization: string | undefined, connectionIndex: number) => void;
-  rejectStatus?: number;
+  rejectStatus?: number | (() => number | undefined);
 }): Promise<FakeServer> {
   const wss = new WebSocketServer({
     host: "127.0.0.1",
     port: 0,
     path: "/runner",
     verifyClient: (info, callback) => {
-      if (handlers.rejectStatus !== undefined) {
-        callback(false, handlers.rejectStatus, "Rejected");
+      const rejectStatus =
+        typeof handlers.rejectStatus === "function"
+          ? handlers.rejectStatus()
+          : handlers.rejectStatus;
+      if (rejectStatus !== undefined) {
+        callback(false, rejectStatus, "Rejected");
         return;
       }
       if (info.req.headers.authorization !== `Bearer ${TOKEN}`) {
@@ -307,6 +311,52 @@ describe("remote runner client", () => {
     expect(rejectedFatal[0]?.message).toContain("401");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(rejectingServer.connections).toBe(0);
+  });
+
+  it("refreshes auth once on a 401 handshake and reconnects with the new token", async () => {
+    const runId = randomUUID();
+    let rejectFirst = true;
+    const server = await startFakeServer({
+      rejectStatus: () => {
+        if (!rejectFirst) return undefined;
+        rejectFirst = false;
+        return 401;
+      },
+      onConnection: (socket) => {
+        socket.on("message", (data) => {
+          const frame = JSON.parse(data.toString()) as RunnerToControlFrame;
+          if (frame.type === "runner_register") {
+            socket.send(
+              JSON.stringify({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "runner_registered",
+                runId,
+                lastPersistedSequence: 0,
+                heartbeatIntervalMs: 1_000,
+              } satisfies ControlToRunnerFrame),
+            );
+          }
+        });
+      },
+    });
+    const authCalls: boolean[] = [];
+    const client = new RemoteClient({
+      url: server.url,
+      authProvider: async (forceRefresh) => {
+        authCalls.push(forceRefresh);
+        return TOKEN;
+      },
+      registration,
+      outbox: new Outbox(),
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 20,
+      onRegistered: () => undefined,
+      onCommand: () => undefined,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => client.isRegistered, 2_000, "auth refresh registration");
+    expect(authCalls).toEqual([false, true]);
   });
 
   it("detects a half-open connection via missing heartbeats and reconnects", async () => {
