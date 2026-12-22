@@ -64,6 +64,7 @@ export function collectSecretValues(
     add(config.sessionSecret);
     add(config.githubOAuth?.clientSecret);
     add(config.githubApp?.privateKeyPem);
+    add(config.githubPublisher?.privateKeyPem);
     for (const key of config.artifactEncryptionKeys) {
       add(key.toString("base64"));
       add(key.toString("hex"));

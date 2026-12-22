@@ -46,6 +46,9 @@ describe("control plane config", () => {
     expect(config.runnerOfflineTimeoutMs).toBeGreaterThan(config.heartbeatIntervalMs);
     expect(config.maxPageLimit).toBeGreaterThanOrEqual(config.defaultPageLimit);
     expect(config.cookieSecure).toBe(false);
+    expect(config.publishingEnabled).toBe(false);
+    expect(config.githubPublisher).toBeUndefined();
+    expect(config.publisherConcurrency).toBe(1);
   });
 
   it("requires distinct strong tokens and a PostgreSQL URL", () => {

@@ -54,6 +54,9 @@ export type DialogResponse =
 export interface DialogResponseCommand extends CommandBase<"dialog_response"> {
   requestId: string;
   response: DialogResponse;
+  /** Optional UI binding to the exact displayed publication candidate. Server revalidates. */
+  publicationRequestId?: string;
+  candidateHash?: string;
 }
 
 export interface ResumeCommand extends CommandBase<"resume"> {

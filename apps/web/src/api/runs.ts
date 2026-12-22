@@ -6,6 +6,7 @@ import {
   type ControlRunStatus,
   type FactoryState,
   type FinishOptionId,
+  type PublicationSnapshot,
   type RunFinalizedPayload,
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
@@ -72,6 +73,7 @@ export interface RunDetail extends RunSummary {
   resumeAnswerDeliveredAt?: string | null;
   cancelRequestedAt?: string | null;
   orchestration?: RunOrchestrationSnapshot | null;
+  publication?: PublicationSnapshot | null;
 }
 
 export interface SessionRepositoryRole {

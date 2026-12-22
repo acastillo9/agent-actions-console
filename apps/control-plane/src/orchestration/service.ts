@@ -24,6 +24,8 @@ import { stableJson, type EventsRepository } from "../events/repository.js";
 import type { Redactor } from "../redaction.js";
 import type { RunRecord, RunsRepository } from "../runs/repository.js";
 import type { RunnerConnection, RunRegistry } from "../relay/run-registry.js";
+import type { PublicationService } from "../publication/service.js";
+import type { PublicationReceiptRecord } from "../publication/repository.js";
 import type {
   EnsureOrchestrationInput,
   OrchestrationRecord,
@@ -38,6 +40,7 @@ export interface OrchestrationServiceDeps {
   registry: RunRegistry;
   audit: AuditRepository;
   redactor: Redactor;
+  publications?: PublicationService;
   now?: () => number;
 }
 
@@ -214,6 +217,23 @@ export class OrchestrationService {
       });
       await this.refreshFactoryStateLocked(runId);
     });
+    if (event.type === "run_finalized") {
+      const receipt = event.payload.publicationReceipt ?? null;
+      await this.deps.publications
+        ?.onRunFinalized(
+          runId,
+          event.payload.status,
+          event.payload.finishOption ?? null,
+          receipt === null
+            ? null
+            : {
+                requestId: receipt.requestId,
+                candidateHash: receipt.candidateHash,
+                prNumber: receipt.prNumber,
+              },
+        )
+        .catch(() => undefined);
+    }
   }
 
   async recordVerificationException(
@@ -254,50 +274,152 @@ export class OrchestrationService {
     await this.deps.orchestration.ensure(runId);
     const record = await this.deps.orchestration.findByRunId(runId);
     if (!record || record.supervisionPolicy !== "factory_v1") return payload;
-    const isIncompleteFailure =
-      payload.status === "failed" && payload.reason === "workflow_incomplete";
-    if (payload.status !== "completed" && !isIncompleteFailure) return payload;
+    const isRecoverableFailure =
+      payload.status === "failed" &&
+      (payload.reason === "workflow_incomplete" || payload.reason === "publication_failed");
+    if (payload.status !== "completed" && !isRecoverableFailure) return payload;
     const projection = await this.deps.events.latestWorkflowProjection(runId);
     const approvals = await this.deps.orchestration.listApprovals(runId);
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
-    const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
+    const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
+    const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
       startMode: record.startMode,
       bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
       verificationException: exception !== null,
       durableApprovals: approvals,
       publication: record.gates.publication,
     });
+    let publicationGate: FactoryGateState["publication"] =
+      baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
+    if (baseEvidence.finishOption === "push_pr") {
+      if (publicationSnapshot?.state === "verified" && publicationSnapshot.receipt !== null) {
+        publicationGate = "verified";
+      } else if (
+        publicationSnapshot?.state === "failed" ||
+        publicationSnapshot?.state === "cancelled"
+      ) {
+        publicationGate = "failed";
+      }
+    }
+    const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
+      startMode: record.startMode,
+      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      verificationException: exception !== null,
+      durableApprovals: approvals,
+      publication: publicationGate,
+    });
     // The runner already evaluated its own events; control-plane validates the
-    // durable host-owned policy state (bootstrap, durable approvals, exception).
-    const evaluation = evaluateFactoryPolicy(evidence);
+    // durable host-owned policy state (bootstrap, durable approvals, exception,
+    // publication receipt).
+    const evaluation = evaluateFactoryPolicy(evidence, {
+      requirePublicationForPushPr: true,
+    });
+    const receipt = await this.deps.publications?.receiptForRun(runId) ?? null;
+    const applyVerifiedReceipt = (
+      base: RunFinalizedPayload,
+      finishOption: RunFinalizedPayload["finishOption"],
+    ): RunFinalizedPayload => {
+      if (finishOption !== "push_pr" || receipt === null) {
+        return {
+          ...base,
+          status: "completed",
+          reason: "normal_completion",
+          error: null,
+          finishOption: finishOption ?? null,
+          publicationReceipt: null,
+        };
+      }
+      const verifiedPullRequest = {
+        url: receipt.prUrl,
+        number: receipt.prNumber,
+        verified: true,
+        source: "verified" as const,
+        receiptId: receipt.receiptId,
+      };
+      return {
+        ...base,
+        status: "completed",
+        reason: "normal_completion",
+        error: null,
+        branch: receipt.branch,
+        commit: receipt.headSha,
+        pullRequest: verifiedPullRequest,
+        finishOption: "push_pr",
+        publicationReceipt: verifiedReceiptFromRecord(receipt),
+      };
+    };
     if (payload.status === "completed") {
       if (!evaluation.allowed) {
+        const publicationFailed =
+          baseEvidence.finishOption === "push_pr" &&
+          (publicationGate === "failed" || payload.publicationReceipt == null);
+        const failure =
+          publicationFailed && publicationSnapshot?.failure != null
+            ? boundedError(
+                `Publication failed (${publicationSnapshot.failure.code}): ${publicationSnapshot.failure.message}`,
+              )
+            : publicationFailed
+              ? boundedError(payload.error ?? "Publication was not independently verified")
+              : boundedError(evaluation.summary);
+        return {
+          ...payload,
+          status: "failed",
+          reason:
+            baseEvidence.finishOption === "push_pr" && publicationGate === "failed"
+              ? "publication_failed"
+              : "workflow_incomplete",
+          error: failure,
+          branch: null,
+          commit: null,
+          pullRequest: null,
+          publicationReceipt: null,
+          finishOption: evaluation.finishOption ?? payload.finishOption ?? null,
+        };
+      }
+      if (evaluation.finishOption === "push_pr" && receipt === null) {
         return {
           ...payload,
           status: "failed",
           reason: "workflow_incomplete",
-          error: boundedError(evaluation.summary),
-          finishOption: evaluation.finishOption ?? payload.finishOption ?? null,
+          error: "Verified publication receipt is missing",
+          branch: null,
+          commit: null,
+          pullRequest: null,
+          publicationReceipt: null,
+          finishOption: "push_pr",
         };
+      }
+      if (evaluation.finishOption === "push_pr") {
+        return applyVerifiedReceipt(payload, "push_pr");
       }
       return {
         ...payload,
         finishOption: evaluation.finishOption ?? payload.finishOption ?? null,
+        publicationReceipt: null,
       };
     }
     if (evaluation.allowed) {
-      return {
-        ...payload,
-        status: "completed",
-        reason: "normal_completion",
-        error: null,
-        finishOption: evaluation.finishOption,
-      };
+      if (evaluation.finishOption === "push_pr" && receipt === null) {
+        return {
+          ...payload,
+          reason: "workflow_incomplete",
+          error: boundedError(payload.error ?? "Verified publication receipt is missing"),
+          finishOption: "push_pr",
+        };
+      }
+      return applyVerifiedReceipt(payload, evaluation.finishOption);
     }
     return {
       ...payload,
-      reason: "workflow_incomplete",
+      reason:
+        baseEvidence.finishOption === "push_pr" && publicationGate === "failed"
+          ? "publication_failed"
+          : "workflow_incomplete",
       error: boundedError(payload.error ?? evaluation.summary),
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      publicationReceipt: null,
       finishOption: evaluation.finishOption ?? payload.finishOption ?? null,
     };
   }
@@ -632,6 +754,15 @@ export class OrchestrationService {
           actorRole: null,
           timedOut: false,
         });
+        if (report.approvalKind === "finish") {
+          await this.deps.publications?.onApprovalReport(
+            runId,
+            report.approvalKind,
+            "approved",
+            false,
+            report.selectedChoice,
+          );
+        }
         return;
       }
       const normalizedOutcome =
@@ -660,6 +791,15 @@ export class OrchestrationService {
         actorRole: null,
         timedOut: report.timedOut === true || report.outcome === "expired",
       });
+      if (report.approvalKind === "finish") {
+        await this.deps.publications?.onApprovalReport(
+          runId,
+          report.approvalKind,
+          normalizedOutcome,
+          false,
+          normalizedOutcome === "answered" ? report.selectedChoice : null,
+        );
+      }
       return;
     }
     if (event.type === "dialog_resolved") {
@@ -689,6 +829,9 @@ export class OrchestrationService {
         actorRole: null,
         timedOut: resolution === "expired",
       });
+      if (projected.kind === "finish") {
+        await this.deps.publications?.onDialogCancelledOrExpired(runId, resolution);
+      }
     }
   }
 
@@ -756,7 +899,7 @@ export class OrchestrationService {
     } else {
       outcome = "unknown";
     }
-    await this.deps.orchestration.upsertApproval({
+    const record = await this.deps.orchestration.upsertApproval({
       runId,
       kind: approval.kind,
       outcome,
@@ -783,6 +926,13 @@ export class OrchestrationService {
           : null,
       timedOut,
     });
+    if (approval.kind === "finish") {
+      await this.deps.publications?.handleApprovalDecision(
+        runId,
+        record,
+        command.request.type === "dialog_response" ? command.request : null,
+      );
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -809,14 +959,36 @@ export class OrchestrationService {
     const projection = await this.deps.events.latestWorkflowProjection(runId);
     const approvals = await this.deps.orchestration.listApprovals(runId);
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
+    const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
+    const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
+      startMode: record.startMode,
+      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      verificationException: exception !== null,
+      durableApprovals: approvals,
+      publication: "not_required",
+    });
+    let publicationGate: FactoryGateState["publication"] =
+      baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
+    if (baseEvidence.finishOption === "push_pr") {
+      if (publicationSnapshot?.state === "verified" && publicationSnapshot.receipt !== null) {
+        publicationGate = "verified";
+      } else if (
+        publicationSnapshot?.state === "failed" ||
+        publicationSnapshot?.state === "cancelled"
+      ) {
+        publicationGate = "failed";
+      }
+    }
     const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
       startMode: record.startMode,
       bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
       verificationException: exception !== null,
       durableApprovals: approvals,
-      publication: record.gates.publication,
+      publication: publicationGate,
     });
-    const evaluation = evaluateFactoryPolicy(evidence);
+    const evaluation = evaluateFactoryPolicy(evidence, {
+      requirePublicationForPushPr: record.supervisionPolicy === "factory_v1",
+    });
     const bootstrapGate: FactoryGateState["bootstrap"] =
       record.startMode !== "automatic"
         ? "not_required"
@@ -891,12 +1063,28 @@ export class OrchestrationService {
       } else if (
         latestState?.status === "ready" &&
         !latestState.agentActive &&
+        evaluation.allowed &&
         nextReadyForFinish(nonFinishReady, evaluation, gates)
       ) {
         factoryState = "ready_for_finish";
-        reason = evaluation.allowed
-          ? `finish_${gates.finishOption ?? "selected"}`
-          : "awaiting_finish_decision";
+        reason = `finish_${gates.finishOption ?? "selected"}`;
+      } else if (
+        latestState?.status === "ready" &&
+        !latestState.agentActive &&
+        nonFinishReady &&
+        gates.finishOption === "push_pr" &&
+        gates.publication !== "verified"
+      ) {
+        factoryState = "active";
+        reason = gates.publication === "failed" ? "publication_failed" : "publication_pending";
+      } else if (
+        latestState?.status === "ready" &&
+        !latestState.agentActive &&
+        nextReadyForFinish(nonFinishReady, evaluation, gates) &&
+        gates.finishOption !== "push_pr"
+      ) {
+        factoryState = "ready_for_finish";
+        reason = "awaiting_finish_decision";
       } else if (
         latestState?.status === "ready" &&
         !latestState.agentActive &&
@@ -952,6 +1140,28 @@ export class OrchestrationService {
     const projection = await this.deps.events.latestWorkflowProjection(runId);
     return this.candidateRevisionForProjection(projection);
   }
+}
+
+function verifiedReceiptFromRecord(receipt: PublicationReceiptRecord): NonNullable<
+  RunFinalizedPayload["publicationReceipt"]
+> {
+  return {
+    receiptId: receipt.receiptId,
+    requestId: receipt.requestId,
+    runId: receipt.runId,
+    repository: receipt.repository,
+    baseRef: receipt.baseRef,
+    baseSha: receipt.baseSha,
+    branch: receipt.branch,
+    headSha: receipt.headSha,
+    candidateHash: receipt.candidateHash,
+    idempotencyKey: receipt.idempotencyKey,
+    prNumber: receipt.prNumber,
+    prUrl: receipt.prUrl,
+    prState: receipt.prState,
+    verificationSource: receipt.verificationSource,
+    verifiedAt: receipt.verifiedAt,
+  };
 }
 
 function nextReadyForFinish(

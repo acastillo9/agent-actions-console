@@ -110,6 +110,26 @@ Runner-side restore errors also include `CHECKPOINT_INCOMPATIBLE`, `CHECKPOINT_C
 `CHECKPOINT_REPOSITORY_MISMATCH`, and `CHECKPOINT_LIMIT`; the run finalizes `failed` with reason
 `resume_failed` or the relevant checkpoint failure.
 
+## Publication errors and limits
+
+Hosted publication failures are persisted/typed as `PublicationFailure { code, message, retryable }`
+and surfaced in run detail/UI: `publication_disabled`, `publication_not_configured`,
+`candidate_invalid`, `candidate_dirty_tree`, `candidate_branch_invalid`, `candidate_base_invalid`,
+`candidate_base_ref_invalid`, `candidate_no_changes`, `candidate_too_large`, `candidate_limit`,
+`candidate_repository_mismatch`, `candidate_changed`, `candidate_superseded`,
+`candidate_unsafe_path`, `candidate_symlink`, `direct_base_push`, `protected_path`,
+`approval_missing`, `approval_mismatch`, `approval_consumed`, `non_approval`, `approval_declined`,
+`approval_cancelled`, `approval_expired`, `run_not_active`, `run_cancelled`, `bundle_missing`,
+`bundle_invalid`, `bundle_corrupt`, `bundle_too_large`, `bundle_conflict`, `base_unavailable`,
+`base_ancestry_failed`, `remote_conflict`, `remote_unavailable`, `push_failed`, `pr_conflict`,
+`pr_create_failed`, `pr_verification_failed`, `checkpoint_resume`, `lease_expired`, `timeout`,
+`internal_error`. Command binding rejection uses `PUBLICATION_UNAVAILABLE`.
+
+Publication bounds: max bundle 16 MiB (base64 upload body bounded ~1.5x), max 500 diff files, max
+20,000 tree entries, max 200 commits, max diff preview 24,000 chars, bounded PR template
+(title 200 / body 8,000 chars), publisher concurrency 1–4, attempts 1–20, bounded leases/timeouts,
+and bounded temporary workdirs cleaned per attempt.
+
 ## Protocol size and count limits
 
 | Limit | Value |

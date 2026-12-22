@@ -4,10 +4,13 @@ import {
   type BridgeEvent,
   type BridgeEventFor,
   type CheckpointSummary,
+  type FactoryPublicationState,
   type FactoryVerificationException,
   type RunFinalizedPayload,
+  type RunnerPublicationUpdate,
   type StartMode,
   type SupervisionPolicy,
+  type VerifiedPublicationReceipt,
 } from "@agent-actions-console/protocol";
 import { writeRunArtifacts } from "./artifacts.js";
 import { redactText } from "./redact.js";
@@ -27,6 +30,7 @@ export interface LifecycleOptions {
   startMode?: StartMode;
   supervisionPolicy?: SupervisionPolicy;
   verificationException?: FactoryVerificationException | null;
+  publicationWaitTimeoutMs?: number;
   onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
   onError?: (message: string) => void;
 }
@@ -40,6 +44,16 @@ export interface OutcomeWithoutArtifacts {
   pullRequest: RunFinalizedPayload["pullRequest"];
   error: string | null;
   finishOption?: RunFinalizedPayload["finishOption"];
+  publicationReceipt?: RunFinalizedPayload["publicationReceipt"];
+}
+
+function publicationGateFromUpdate(
+  update: RunnerPublicationUpdate | null,
+): FactoryPublicationState {
+  if (update === null || update.state === null) return "not_required";
+  if (update.state === "verified" && update.receipt !== null) return "verified";
+  if (update.state === "failed" || update.state === "cancelled") return "failed";
+  return "pending";
 }
 
 function boundedSummary(snapshot: FinalSnapshot | null): string | null {
@@ -110,9 +124,12 @@ export class LifecycleController {
   private readonly deadlineMs: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly settleTimeoutMs: number;
+  private readonly publicationWaitTimeoutMs: number;
   private startMode: StartMode;
   private supervisionPolicy: SupervisionPolicy;
   private verificationException: FactoryVerificationException | null;
+  private publication: RunnerPublicationUpdate | null = null;
+  private publicationWaiters = new Set<() => void>();
   private readonly onFinalized?: (event: BridgeEventFor<"run_finalized">) => void;
   private readonly onError?: (message: string) => void;
 
@@ -138,6 +155,7 @@ export class LifecycleController {
     this.deadlineMs = options.deadlineMs ?? 0;
     this.env = options.env ?? process.env;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 15_000;
+    this.publicationWaitTimeoutMs = options.publicationWaitTimeoutMs ?? 30_000;
     this.startMode = options.startMode ?? "manual";
     this.supervisionPolicy = options.supervisionPolicy ?? "legacy";
     this.verificationException = options.verificationException ?? null;
@@ -151,6 +169,77 @@ export class LifecycleController {
   }): void {
     this.supervisionPolicy = policy.supervisionPolicy;
     this.verificationException = policy.verificationException;
+  }
+
+  updatePublication(update: RunnerPublicationUpdate): void {
+    this.publication = update;
+    for (const waiter of [...this.publicationWaiters]) waiter();
+  }
+
+  private waitForPublicationChange(timeoutMs: number): Promise<void> {
+    if (timeoutMs <= 0) return Promise.resolve();
+    return new Promise<void>((resolveWait) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.publicationWaiters.delete(finish);
+        resolveWait();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      this.publicationWaiters.add(finish);
+    });
+  }
+
+  private async awaitFactoryPublication(
+    derivationOptions: Parameters<typeof evaluateFactoryCompletion>[1],
+  ): Promise<
+    | { kind: "not_required" }
+    | { kind: "verified"; receipt: VerifiedPublicationReceipt }
+    | { kind: "failed"; error: string }
+  > {
+    const pre = evaluateFactoryCompletion(this.run.eventsSnapshot(), derivationOptions, {
+      requirePublicationForPushPr: false,
+    });
+    if (pre.finishOption !== "push_pr" || this.supervisionPolicy !== "factory_v1") {
+      return { kind: "not_required" };
+    }
+    const deadline = Date.now() + this.publicationWaitTimeoutMs;
+    for (;;) {
+      const update = this.publication;
+      if (update?.state === "verified" && update.receipt !== null) {
+        if (update.receipt.runId !== this.run.runId) {
+          return {
+            kind: "failed",
+            error: "Verified publication receipt does not belong to this run",
+          };
+        }
+        return { kind: "verified", receipt: update.receipt };
+      }
+      if (update?.state === "failed" || update?.state === "cancelled") {
+        const failure = update.failure;
+        return {
+          kind: "failed",
+          error: redactText(
+            failure !== null
+              ? `Publication ${update.state}: ${failure.code}: ${failure.message}`
+              : `Publication ${update.state}`,
+            RELAY_LIMITS.maxErrorChars,
+            this.env,
+          ).text,
+        };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return {
+          kind: "failed",
+          error: `Publication was not verified before the wait timeout (${this.publicationWaitTimeoutMs}ms)`,
+        };
+      }
+      await this.waitForPublicationChange(Math.min(remaining, 250));
+    }
   }
 
   start(): void {
@@ -263,27 +352,74 @@ export class LifecycleController {
       if (this.finalized) return null;
       let outcome = classifyNormalOutcome(this.snapshot, this.settleFailed);
       if (outcome.status === "completed" && this.supervisionPolicy === "factory_v1") {
-        const evaluation = evaluateFactoryCompletion(this.run.eventsSnapshot(), {
+        const derivationOptions = {
           startMode: this.startMode,
           verificationException: this.verificationException !== null,
-        });
-        if (!evaluation.allowed) {
+          publication: publicationGateFromUpdate(this.publication),
+        };
+        const includePublication = await this.awaitFactoryPublication(derivationOptions);
+        if (includePublication.kind === "failed") {
+          const pre = evaluateFactoryCompletion(this.run.eventsSnapshot(), derivationOptions, {
+            requirePublicationForPushPr: false,
+          });
           outcome = {
             ...outcome,
             status: "failed",
-            reason: "workflow_incomplete",
+            reason: "publication_failed",
             error: redactText(
-              evaluation.summary,
+              includePublication.error,
               RELAY_LIMITS.maxErrorChars,
               this.env,
             ).text,
             branch: null,
             commit: null,
             pullRequest: null,
-            finishOption: evaluation.finishOption,
+            finishOption: pre.finishOption,
+            publicationReceipt: null,
           };
         } else {
-          outcome = { ...outcome, finishOption: evaluation.finishOption };
+          const publicationGate: FactoryPublicationState =
+            includePublication.kind === "verified" ? "verified" : "not_required";
+          const evaluation = evaluateFactoryCompletion(
+            this.run.eventsSnapshot(),
+            { ...derivationOptions, publication: publicationGate },
+            { requirePublicationForPushPr: true },
+          );
+          if (!evaluation.allowed) {
+            outcome = {
+              ...outcome,
+              status: "failed",
+              reason: "workflow_incomplete",
+              error: redactText(
+                evaluation.summary,
+                RELAY_LIMITS.maxErrorChars,
+                this.env,
+              ).text,
+              branch: null,
+              commit: null,
+              pullRequest: null,
+              finishOption: evaluation.finishOption,
+              publicationReceipt: null,
+            };
+          } else if (includePublication.kind === "verified") {
+            const receipt = includePublication.receipt;
+            outcome = {
+              ...outcome,
+              finishOption: evaluation.finishOption,
+              branch: receipt.branch,
+              commit: receipt.headSha,
+              pullRequest: {
+                url: receipt.prUrl,
+                number: receipt.prNumber,
+                verified: true,
+                source: "verified",
+                receiptId: receipt.receiptId,
+              },
+              publicationReceipt: receipt,
+            };
+          } else {
+            outcome = { ...outcome, finishOption: evaluation.finishOption };
+          }
         }
       }
       return this.emitOutcome(outcome);
@@ -515,6 +651,8 @@ export class LifecycleController {
       artifacts,
       error: effectiveOutcome.error,
       finishOption: outcome.status === "checkpointed" ? null : (effectiveOutcome.finishOption ?? null),
+      publicationReceipt:
+        outcome.status === "checkpointed" ? null : (effectiveOutcome.publicationReceipt ?? null),
       ...(this.snapshot !== null
         ? {
             messageCount: this.snapshot.messageCount,

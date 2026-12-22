@@ -12,6 +12,8 @@ import {
   CheckpointSummarySchema,
   LIMITS,
   PROTOCOL_VERSION,
+  PUBLICATION_LIMITS,
+  RunnerPublicationCandidateSubmissionSchema,
   SAFE_CHECKPOINT_ARTIFACT_NAME,
 } from "@agent-actions-console/protocol";
 import {
@@ -71,6 +73,8 @@ import {
 import { RunsRepository, toRunDetail, toRunSummary } from "./runs/repository.js";
 import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
+import { PublicationService } from "./publication/service.js";
+import { PublicationError } from "./publication/errors.js";
 
 export interface ControlPlaneServerOptions {
   config: ControlPlaneConfig;
@@ -78,6 +82,8 @@ export interface ControlPlaneServerOptions {
   skipMigrations?: boolean;
   githubClient?: GitHubClient;
   oidcVerifier?: GitHubOidcVerifier;
+  /** Test-only local bare remote override for Git publication transport. */
+  publisherRemoteUrlFor?: (repository: { owner: string; name: string; id: number }) => string;
   now?: () => number;
 }
 
@@ -125,6 +131,7 @@ export class ControlPlaneServer {
   readonly dispatchRepo: DispatchRepository;
   readonly orchestrationRepo: OrchestrationRepository;
   readonly orchestration: OrchestrationService;
+  readonly publications: PublicationService;
   readonly redactor: Redactor;
   readonly audit: AuditRepository;
   readonly metrics = new MetricsRegistry();
@@ -200,6 +207,22 @@ export class ControlPlaneServer {
     this.events = new EventsRepository(this.pool);
     this.commands = new CommandsRepository(this.pool);
     this.orchestrationRepo = new OrchestrationRepository(this.pool);
+    this.publications = new PublicationService({
+      config: this.config,
+      pool: this.pool,
+      runs: this.runs,
+      events: this.events,
+      orchestrationRepo: this.orchestrationRepo,
+      audit: this.audit,
+      redactor: this.redactor,
+      metrics: this.metrics,
+      artifactStore: this.artifactStore,
+      registry: this.registry,
+      ...(options.publisherRemoteUrlFor !== undefined
+        ? { publisherRemoteUrlFor: options.publisherRemoteUrlFor }
+        : {}),
+      now: this.now,
+    });
     this.orchestration = new OrchestrationService({
       runs: this.runs,
       events: this.events,
@@ -208,8 +231,10 @@ export class ControlPlaneServer {
       registry: this.registry,
       audit: this.audit,
       redactor: this.redactor,
+      publications: this.publications,
       now: this.now,
     });
+    this.publications.setOnRunChanged((runId) => this.orchestration.refreshRun(runId));
     this.dispatchService = new DispatchService({
       config: this.config,
       pool: this.pool,
@@ -222,6 +247,7 @@ export class ControlPlaneServer {
       github: this.githubClient,
       orchestration: this.orchestrationRepo,
       orchestrationService: this.orchestration,
+      publications: this.publications,
       now: this.now,
     });
     this.runnerManager = new RunnerSocketManager({
@@ -239,6 +265,7 @@ export class ControlPlaneServer {
       audit: this.audit,
       metrics: this.metrics,
       orchestration: this.orchestration,
+      publications: this.publications,
       now: this.now,
     });
     this.operatorManager = new OperatorSocketManager({
@@ -251,6 +278,7 @@ export class ControlPlaneServer {
       metrics: this.metrics,
       permissions: this.permissions,
       orchestration: this.orchestration,
+      publications: this.publications,
       now: this.now,
     });
 
@@ -388,6 +416,7 @@ export class ControlPlaneServer {
       }
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
+      await this.publications.close().catch(() => undefined);
       if (this.listening) {
         try {
           await this.app.close();
@@ -410,6 +439,7 @@ export class ControlPlaneServer {
     try {
       await this.dispatchService.sweepPendingDispatches().catch(() => 0);
       await this.orchestration.reconcileActiveAutomaticRuns().catch(() => 0);
+      await this.publications.reconcile().catch(() => undefined);
       const nowMs = this.now();
       if (nowMs - this.lastPruneAt >= 60_000) {
         this.lastPruneAt = nowMs;
@@ -541,6 +571,25 @@ export class ControlPlaneServer {
         message: error.message,
         ...(error.details !== undefined ? { details: error.details } : {}),
       });
+      return;
+    }
+    reply.code(500).send({ error: "INTERNAL_ERROR" });
+  }
+
+  private handlePublicationError(reply: FastifyReply, error: unknown): void {
+    if (error instanceof PublicationError) {
+      const status =
+        error.code === "internal_error"
+          ? 500
+          : error.code === "publication_disabled" || error.code === "publication_not_configured"
+            ? 409
+            : error.code === "candidate_invalid" ||
+                error.code === "candidate_repository_mismatch" ||
+                error.code === "bundle_invalid" ||
+                error.code === "bundle_corrupt"
+              ? 400
+              : 409;
+      reply.code(status).send({ error: error.code, message: error.message });
       return;
     }
     reply.code(500).send({ error: "INTERNAL_ERROR" });
@@ -969,10 +1018,12 @@ export class ControlPlaneServer {
         }
         const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id).catch(() => null);
         const orchestration = await this.orchestrationRepo.snapshot(run.id).catch(() => null);
+        const publication = await this.publications.snapshotForRun(run.id).catch(() => null);
         return {
           run: {
             ...toRunDetail(run),
             orchestration,
+            publication,
             checkpoint: checkpoint?.summary ?? null,
             checkpointStatus: checkpoint?.status ?? null,
           },
@@ -1260,6 +1311,100 @@ export class ControlPlaneServer {
           return reply.send(this.metrics.renderPrometheus());
         }
         return { metrics: this.metrics.snapshot() };
+      },
+    );
+
+    this.app.post(
+      "/api/runner/publication/candidates",
+      { bodyLimit: 512 * 1024 },
+      async (request, reply) => {
+        const auth = await this.authenticateRunnerSession(request, reply);
+        if (auth === null) return;
+        const run = await this.runs.findById(auth.session.runId);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.repositoryId !== auth.session.repositoryId) {
+          reply.code(403).send({ error: "FORBIDDEN" });
+          return;
+        }
+        const parsed = RunnerPublicationCandidateSubmissionSchema.safeParse(request.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "PUBLICATION_INVALID" });
+          return;
+        }
+        try {
+          const result = await this.publications.createCandidateForRun(run, parsed.data);
+          reply.code(result.created ? 201 : 200).send({ publication: result.snapshot });
+        } catch (error) {
+          this.handlePublicationError(reply, error);
+        }
+      },
+    );
+
+    this.app.put(
+      "/api/runner/publication-requests/:requestId/bundle",
+      { bodyLimit: Math.ceil(PUBLICATION_LIMITS.maxBundleBytes * 1.5) + 1_048_576 },
+      async (request, reply) => {
+        const { requestId } = request.params as { requestId?: string };
+        if (requestId === undefined || !UUID_PATTERN.test(requestId)) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const auth = await this.authenticateRunnerSession(request, reply);
+        if (auth === null) return;
+        const run = await this.runs.findById(auth.session.runId);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.repositoryId !== auth.session.repositoryId) {
+          reply.code(403).send({ error: "FORBIDDEN" });
+          return;
+        }
+        try {
+          const result = await this.publications.storeBundle(run, requestId, request.body);
+          reply.code(result.idempotent ? 200 : 201).send({
+            publication: result.snapshot,
+            idempotent: result.idempotent,
+          });
+        } catch (error) {
+          this.handlePublicationError(reply, error);
+        }
+      },
+    );
+
+    this.app.post(
+      "/api/runner/publication-requests/:requestId/failure",
+      { bodyLimit: 64 * 1024 },
+      async (request, reply) => {
+        const { requestId } = request.params as { requestId?: string };
+        if (requestId === undefined || !UUID_PATTERN.test(requestId)) {
+          reply.code(400).send({ error: "INVALID_REQUEST" });
+          return;
+        }
+        const auth = await this.authenticateRunnerSession(request, reply);
+        if (auth === null) return;
+        const run = await this.runs.findById(auth.session.runId);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (run.repositoryId !== auth.session.repositoryId) {
+          reply.code(403).send({ error: "FORBIDDEN" });
+          return;
+        }
+        try {
+          const snapshot = await this.publications.reportRunnerFailure(
+            run,
+            requestId,
+            request.body,
+          );
+          reply.code(200).send({ publication: snapshot });
+        } catch (error) {
+          this.handlePublicationError(reply, error);
+        }
       },
     );
 

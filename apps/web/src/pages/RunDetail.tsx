@@ -309,6 +309,7 @@ export function RunDetail({
         runnerConnected: runRecord?.runnerConnected ?? null,
       }}
       orchestration={runRecord?.orchestration ?? null}
+      publication={runRecord?.publication ?? null}
       connectionLabel="Control plane"
       shutdownLabel="Finish run"
       resultPanel={
@@ -321,7 +322,12 @@ export function RunDetail({
               onResume={handleResume}
             />
           ) : null}
-          <RunResult result={result} status={displayStatus} errorSummary={errorSummary} />
+          <RunResult
+            result={result}
+            status={displayStatus}
+            errorSummary={errorSummary}
+            publication={runRecord?.publication ?? null}
+          />
         </>
       }
     />

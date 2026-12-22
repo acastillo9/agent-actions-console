@@ -24,6 +24,7 @@ import {
 } from "../auth/policy.js";
 import type { RunRecord, RunsRepository } from "../runs/repository.js";
 import type { OrchestrationService } from "../orchestration/service.js";
+import type { PublicationService } from "../publication/service.js";
 import type { OperatorConnection, RunRegistry } from "./run-registry.js";
 
 export interface OperatorSocketDeps {
@@ -36,6 +37,7 @@ export interface OperatorSocketDeps {
   metrics: MetricsRegistry;
   permissions: PermissionService;
   orchestration?: OrchestrationService;
+  publications?: PublicationService;
   now?: () => number;
 }
 
@@ -583,6 +585,44 @@ export class OperatorSocketManager {
         `Run is already ${run.status}`,
       );
       return;
+    }
+
+    if (
+      command.type === "dialog_response" &&
+      approvalKind === "finish" &&
+      this.deps.publications !== undefined
+    ) {
+      const projection = await this.deps.events
+        .latestWorkflowProjection(record.runId)
+        .catch(() => null);
+      const check = await this.deps.publications.validateOperatorDialogBinding(
+        record.runId,
+        projection,
+        command,
+      );
+      if (!check.ok) {
+        await this.deps.audit.recordBestEffort({
+          actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+          runId: record.runId,
+          action: "command",
+          target: command.type,
+          result: "denied",
+          correlationId: command.commandId,
+          details: {
+            commandType: command.type,
+            approvalKind,
+            reason: check.code,
+          },
+        });
+        this.sendTransientCommandError(
+          record,
+          command.commandId,
+          command.type,
+          check.code,
+          check.message,
+        );
+        return;
+      }
     }
 
     const requestHash = stableCommandHash(command);

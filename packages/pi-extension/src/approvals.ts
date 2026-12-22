@@ -23,13 +23,47 @@ import {
   type NormalizedApprovalChoice,
 } from "./validation.ts";
 
+export type FinishPublishPolicy = "hosted" | "local_enabled" | "local_disabled";
+
 export interface ApprovalState {
   finishApproved: boolean;
   finishSelection: string | null;
+  finishPushPrApproved: boolean;
+  publicationPolicy: FinishPublishPolicy;
+  finishPublishEnabled: boolean;
 }
 
-export function createApprovalState(): ApprovalState {
-  return { finishApproved: false, finishSelection: null };
+export function parseFinishPublishPolicy(env: NodeJS.ProcessEnv = process.env): FinishPublishPolicy {
+  const raw = env.RUN_FINISH_PUBLISH_POLICY;
+  if (raw === "hosted" || raw === "local_enabled" || raw === "local_disabled") return raw;
+  return "local_disabled";
+}
+
+export function parseFinishPublishEnabled(
+  policy: FinishPublishPolicy,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.RUN_FINISH_PUBLISH_ENABLED === "true") return true;
+  if (env.RUN_FINISH_PUBLISH_ENABLED === "false") return false;
+  return policy === "local_enabled";
+}
+
+export function createApprovalState(env: NodeJS.ProcessEnv = process.env): ApprovalState {
+  const publicationPolicy = parseFinishPublishPolicy(env);
+  return {
+    finishApproved: false,
+    finishSelection: null,
+    finishPushPrApproved: false,
+    publicationPolicy,
+    finishPublishEnabled: parseFinishPublishEnabled(publicationPolicy, env),
+  };
+}
+
+export function finishChoiceIsPushPr(choice: string | null): boolean {
+  if (choice === null) return false;
+  if (/keep|as[- ]is|no push|branch only/i.test(choice)) return false;
+  if (/merge/i.test(choice)) return false;
+  return /push|pull\s*request|\bpr\b|publish|create\s+pr/i.test(choice);
 }
 
 const approvalToolParameters = {
@@ -299,6 +333,20 @@ export async function executeApprovalTool(
     result = cancelledResult(args, "cancelled", { cancelled: true, timedOut: false });
   }
 
+  if (
+    args.kind === "finish" &&
+    result.approved === true &&
+    finishChoiceIsPushPr(result.selectedChoice) &&
+    (!state.finishPublishEnabled || state.publicationPolicy === "local_disabled")
+  ) {
+    // Keep the UI finishPublishEnabled capability and extension approval result
+    // aligned: an unavailable push/PR choice must never report approved=true.
+    result = {
+      ...result,
+      outcome: "unknown",
+      approved: false,
+    };
+  }
   updateFinishState(state, args.kind, result);
   return approvalResult(result);
 }
@@ -311,6 +359,8 @@ function updateFinishState(
   if (kind !== "finish") return;
   state.finishApproved = result.approved === true;
   state.finishSelection = result.selectedChoice;
+  state.finishPushPrApproved =
+    result.approved === true && finishChoiceIsPushPr(result.selectedChoice);
 }
 
 function approvalResult(result: ApprovalResult): PiToolResult {
@@ -432,11 +482,39 @@ export function evaluateToolCallSafety(
         };
       }
       if (subcommand === "push") {
-        if (!state.finishApproved) {
+        if (state.publicationPolicy === "hosted") {
           return {
             block: true,
             reason:
-              "Blocked git push: finish/publish requires explicit operator approval via request_superpowers_approval(kind=finish).",
+              "Blocked git push: hosted publication is performed only by the fixed control-plane publisher after candidate-bound approval.",
+          };
+        }
+        if (!state.finishPublishEnabled || state.publicationPolicy === "local_disabled") {
+          return {
+            block: true,
+            reason:
+              "Blocked git push: finish publishing is disabled for this run (UI and host policy agree).",
+          };
+        }
+        if (!state.finishPushPrApproved) {
+          return {
+            block: true,
+            reason:
+              "Blocked git push: finish/publish requires explicit operator approval by selecting the push/PR choice via request_superpowers_approval(kind=finish).",
+          };
+        }
+        if (
+          /(?:^|\s)(?:--force(?:-with-lease)?|-f|--delete|-d|--tags|--all|--mirror|--prune)(?:\s|=|$)/.test(
+            rest,
+          ) ||
+          /(?:^|\s)\+/.test(rest) ||
+          /(?:^|\s):/.test(rest) ||
+          /refs\/tags\//.test(rest)
+        ) {
+          return {
+            block: true,
+            reason:
+              "Blocked destructive/forced/tag/deletion git push; only the selected feature branch may be pushed.",
           };
         }
       }
@@ -450,12 +528,27 @@ export function evaluateToolCallSafety(
     if (/\bgh\s+pr\s+merge\b/i.test(segment)) {
       return { block: true, reason: "Blocked automatic pull request merge." };
     }
-    if (/\bgh\s+pr\s+create\b/i.test(segment) && !state.finishApproved) {
-      return {
-        block: true,
-        reason:
-          "Blocked gh pr create: pull request creation requires explicit operator approval via request_superpowers_approval(kind=finish).",
-      };
+    if (/\bgh\s+pr\s+create\b/i.test(segment)) {
+      if (state.publicationPolicy === "hosted") {
+        return {
+          block: true,
+          reason:
+            "Blocked gh pr create: hosted publication creates the PR only through the fixed control-plane publisher.",
+        };
+      }
+      if (!state.finishPublishEnabled || state.publicationPolicy === "local_disabled") {
+        return {
+          block: true,
+          reason: "Blocked gh pr create: finish publishing is disabled for this run.",
+        };
+      }
+      if (!state.finishPushPrApproved) {
+        return {
+          block: true,
+          reason:
+            "Blocked gh pr create: pull request creation requires explicit operator approval by selecting the push/PR finish choice via request_superpowers_approval(kind=finish).",
+        };
+      }
     }
   }
   return undefined;

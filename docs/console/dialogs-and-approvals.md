@@ -70,6 +70,17 @@ The following are **not** approvals:
 Input and editor responses are labelled as feedback, not approval. The finish card similarly offers
 an explicit cancel option labelled **Cancel (no push/merge)**.
 
+For hosted publication, a finish approval is bound to the exact host-observed committed candidate:
+the finish card shows repository base ref/SHA, feature branch, head SHA, candidate hash, clean-tree
+status, protected-path warnings, bounded diff preview, and verification evidence. Selecting the
+push/PR option sends the displayed publication request ID and candidate hash with the dialog
+response; the server revalidates binding, role, candidate state, and one-shot approval rules.
+Generic confirm, design/plan approvals, free text, keep branch, cancellation, decline, timeout, or
+later non-approval never unlock publication, and any candidate change after approval requires a
+fresh candidate and approval. In hosted `factory_v1` publication mode the companion guard blocks
+agent-side `git push`/`gh pr create` even after approval because only the fixed control-plane
+publisher performs the write; legacy/manual runs keep their existing opt-in behavior.
+
 ## Companion extension tools
 
 Load `packages/pi-extension/src/index.ts` alongside Superpowers:

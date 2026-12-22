@@ -1,8 +1,15 @@
-import { describe, expect, it } from "vitest";
-import extension, { evaluateToolCallSafety } from "../src/index.js";
+import { afterEach, describe, expect, it } from "vitest";
+import extension, { createApprovalState, evaluateToolCallSafety } from "../src/index.js";
 import { createFakePi, mockContext } from "./helpers.js";
 
-function setup() {
+afterEach(() => {
+  delete process.env.RUN_FINISH_PUBLISH_POLICY;
+  delete process.env.RUN_FINISH_PUBLISH_ENABLED;
+});
+
+function setup(policy: "hosted" | "local_enabled" | "local_disabled" = "local_enabled", enabled = true) {
+  process.env.RUN_FINISH_PUBLISH_POLICY = policy;
+  process.env.RUN_FINISH_PUBLISH_ENABLED = enabled ? "true" : "false";
   const fake = createFakePi();
   extension(fake.api);
   return fake;
@@ -137,12 +144,90 @@ describe("companion tool-call safety guard", () => {
   });
 
   it("direct safety evaluation ignores non-shell tools and respects PowerShell commands", () => {
-    const state = { finishApproved: false, finishSelection: null };
+    const state = createApprovalState({
+      RUN_FINISH_PUBLISH_POLICY: "local_enabled",
+      RUN_FINISH_PUBLISH_ENABLED: "true",
+    } as NodeJS.ProcessEnv);
     expect(
       evaluateToolCallSafety({ toolName: "write", input: { path: "a", content: "git push" } }, state),
     ).toBeUndefined();
     expect(
       evaluateToolCallSafety({ toolName: "powershell", input: { command: "git reset --hard" } }, state),
     ).toMatchObject({ block: true });
+  });
+
+  it("blocks agent git push/PR in hosted mode even after push_pr approval, and in disabled local mode", async () => {
+    for (const [policy, enabled] of [
+      ["hosted", true],
+      ["local_disabled", false],
+    ] as const) {
+      const fake = setup(policy, enabled);
+      const approvedCtx = mockContext();
+      approvedCtx.ui.select.mockResolvedValueOnce("Push branch and create pull request");
+      const result = await fake.callTool(
+        "request_superpowers_approval",
+        {
+          kind: "finish",
+          summary: "Publish feature",
+          choices: [{ label: "Push branch and create pull request", approved: true }],
+        },
+        approvedCtx,
+      );
+      if (policy === "local_disabled") {
+        expect(result.content[0]?.text).toContain("not approved");
+      }
+      for (const command of [
+        "git push origin feature/x",
+        "gh pr create --title x --body y",
+      ]) {
+        const safety = await fake.callToolCall(
+          { type: "tool_call", toolCallId: "t", toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(safety, `${policy}:${command}`).toMatchObject({ block: true });
+      }
+    }
+  });
+
+  it("generic confirm approval or non-push_pr choice never unlocks local publishing and force pushes stay blocked", async () => {
+    const fake = setup("local_enabled", true);
+    const confirmCtx = mockContext();
+    confirmCtx.ui.confirm.mockResolvedValueOnce(true);
+    await fake.callTool(
+      "request_superpowers_approval",
+      { kind: "finish", summary: "Approve finish" },
+      confirmCtx,
+    );
+    expect(
+      await fake.callToolCall(
+        { type: "tool_call", toolCallId: "t", toolName: "bash", input: { command: "git push origin x" } },
+        ctx,
+      ),
+    ).toMatchObject({ block: true });
+
+    const approvedCtx = mockContext();
+    approvedCtx.ui.select.mockResolvedValueOnce("Push branch and create pull request");
+    await fake.callTool(
+      "request_superpowers_approval",
+      {
+        kind: "finish",
+        summary: "Push feature",
+        choices: [{ label: "Push branch and create pull request", approved: true }],
+      },
+      approvedCtx,
+    );
+    for (const command of [
+      "git push --force origin feature/x",
+      "git push origin :feature/x",
+      "git push --tags origin feature/x",
+    ]) {
+      expect(
+        await fake.callToolCall(
+          { type: "tool_call", toolCallId: "t", toolName: "bash", input: { command } },
+          ctx,
+        ),
+        command,
+      ).toMatchObject({ block: true });
+    }
   });
 });

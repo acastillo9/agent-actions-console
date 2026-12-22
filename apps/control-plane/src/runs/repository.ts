@@ -7,6 +7,7 @@ import {
   type RunFinalizedPayload,
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
+  type PublicationSnapshot,
   type StartMode,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
@@ -115,6 +116,7 @@ export interface RunDetail extends RunSummary {
   resumeAnswerDeliveredAt?: string | null;
   cancelRequestedAt?: string | null;
   orchestration?: RunOrchestrationSnapshot | null;
+  publication?: PublicationSnapshot | null;
 }
 
 export interface CreateRunInput {

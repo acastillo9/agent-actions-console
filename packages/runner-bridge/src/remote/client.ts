@@ -7,7 +7,9 @@ import {
   type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
   type FactoryVerificationException,
+  type PublicationPolicy,
   type RelayErrorCode,
+  type RunnerPublicationUpdate,
   type RunnerRegistration,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
@@ -21,12 +23,14 @@ export interface RemoteClientRegistrationInfo {
   firstRegistration: boolean;
   resume?: CheckpointResumeDescriptor;
   sessionToken?: string;
+  publicationPolicy?: PublicationPolicy;
 }
 
 export interface RunnerPolicyUpdate {
   supervisionPolicy: SupervisionPolicy;
   policyVersion: number;
   verificationException: FactoryVerificationException | null;
+  publicationPolicy?: PublicationPolicy;
 }
 
 export interface RemoteClientFatalError {
@@ -43,6 +47,7 @@ export interface RemoteClientOptions {
   onRegistered: (info: RemoteClientRegistrationInfo) => Promise<void> | void;
   onCommand: (command: BrowserCommand) => void | Promise<void>;
   onPolicy?: (policy: RunnerPolicyUpdate) => void | Promise<void>;
+  onPublication?: (publication: RunnerPublicationUpdate) => void | Promise<void>;
   onFatalError?: (error: RemoteClientFatalError) => void;
   onDisconnect?: () => void;
   onError?: (message: string) => void;
@@ -336,6 +341,9 @@ export class RemoteClient {
           firstRegistration,
           ...(frame.resume !== undefined ? { resume: frame.resume } : {}),
           ...(frame.sessionToken !== undefined ? { sessionToken: frame.sessionToken } : {}),
+          ...(frame.publicationPolicy !== undefined
+            ? { publicationPolicy: frame.publicationPolicy }
+            : {}),
         });
         this.everRegistered = true;
         this.flushOutbox();
@@ -359,7 +367,14 @@ export class RemoteClient {
           supervisionPolicy: frame.policy.supervisionPolicy,
           policyVersion: frame.policy.policyVersion,
           verificationException: frame.policy.verificationException,
+          ...(frame.policy.publicationPolicy !== undefined
+            ? { publicationPolicy: frame.policy.publicationPolicy }
+            : {}),
         });
+        return;
+      }
+      case "runner_publication": {
+        await this.options.onPublication?.(frame.publication);
         return;
       }
       case "runner_error": {

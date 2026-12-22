@@ -22,6 +22,7 @@ These decisions were confirmed by the project owner before Phase 4 infrastructur
 | Repository allowlist | **Configurable exact allowlist, fail-closed.** `ALLOWED_REPOSITORIES` contains exact `owner/name=repository_id` entries (no wildcards, empty denies all); `ALLOWED_WORKFLOW_REFS` contains exact trusted refs (for example `refs/heads/main`). The fixed workflow `.github/workflows/superpowers-agent.yml` and `workflow_dispatch` event are enforced. Repository owner/name and immutable numeric repository ID must match OIDC claims, registration, pending dispatch record, and GitHub API responses. Documentation/tests use the `acastillo9/...` example owner; deployment configuration is environment-specific. |
 | Operator roles | **GitHub permission + explicit approver/admin lists.** `read`/`triage` -> `viewer`; `write`/`maintain` -> `operator` (view runs/artifacts, prompt, steer, follow-up, dialog response, RPC abort); explicit `APPROVER_GITHUB_LOGINS` or repository admin -> `approver` (finish/publish/PR approvals); explicit `ADMIN_GITHUB_LOGINS` or repository admin -> `admin` (browser dispatch, run cancellation, checkpoint/resume dispatch, retention/operations). Explicit approver/admin logins must still have current repository access. Permissions are re-checked with a bounded cache (default 60s, maximum 300s) so access removal is denied within the cache bound. |
 | Retention | **30 days runs/artifacts, 365 days security audit.** Durable run history/events/previews/commands and checkpoint/private artifacts are deleted after 30 days (configurable, default 30; existing GitHub Actions artifact upload remains 7 days for the runner summary). Append-only security/decision audit metadata (actor/action/target/time/result/correlation, no secrets) is retained 365 days (configurable, default 365). Expired OAuth states, sessions, and OIDC replay records are pruned. |
+| Hosted publication | **Candidate-bound approval + separate fixed Publisher App, disabled by default.** The agent Actions job remains read-only (`contents: read` + `id-token: write`); only a separate least-privilege Publisher App (`contents: write` + `pull_requests: write` scoped to exact allowlisted repository IDs) used by the fixed control plane publisher may push an exact feature ref and create/reuse one PR after an authorized human approves the exact committed candidate. Approval is bound to repository/base/branch/head/candidate/request and consumed once; `.github/workflows/**` changes are default-denied; bundle bytes stay encrypted; PRs are independently GET-verified and receipts persisted. Auto-merge, PR approval, and branch-protection changes are forbidden. |
 | Cross-run resume | **Required at safe boundaries.** Old runs may end `checkpointed` only when Pi is idle after `agent_settled`, with no in-flight tool/subagent/RPC command and no blocking extension dialog. The checkpoint stores Git base/head/branch/committed/working/untracked state, session JSONL/leaf/messages metadata, protocol/package versions, model/execution mode, artifact metadata, and immutable lineage in the encrypted artifact store (the prior workflow projection remains rebuildable from immutable linked run history). A fresh fixed resume workflow restores Git first, verifies repository/version/hash/session/leaf/messages, and delivers an optional settled plain-text answer once after restoration. In-flight state is never restored; blocking dialogs must be answered or expire first; nothing auto-approves, auto-merges, discards uncommitted files, or repeats a prior push/PR side effect. |
 
 ## System and trust boundaries
@@ -133,6 +134,21 @@ flowchart LR
   runner registration via the control-plane run ID input plus OIDC/repository metadata (never
   guessing from timing), and times out missing runners to a failed state. Cancellation via GitHub is
   separately authorized/audited and distinct from RPC `abort`. Auto-merge is never implemented.
+- **Hosted publication uses a separate Publisher App only in the control plane.** `PUBLISHING_ENABLED`
+  is false by default; production fails closed without a complete separate
+  `GITHUB_PUBLISHER_APP_ID`/`GITHUB_PUBLISHER_APP_PRIVATE_KEY` (distinct from dispatch App),
+  allowlist, and encrypted artifact store/key. Installation tokens are repository-scoped and
+  permission-downscoped to `contents: write` + `pull_requests: write` only, requested per attempt
+  and never logged/stored in DB plaintext/URLs/argv; Git HTTPS auth uses a temporary askpass script
+  + child environment. The fixed publisher validates the stored encrypted committed bundle without
+  executing repository code/hooks (isolated config/home/empty hooks, fixed argv `shell:false`,
+  base fetched from configured remote, exact single feature ref, no force/tags/deletion/base push),
+  creates/reuses one exact PR through fixed endpoints with a bounded redacted template, independently
+  GETs and validates repository/state/base/head/number/HTTPS URL before persisting an immutable
+  receipt, and never merges/enables auto-merge/approves/modifies protections. Durable leases/
+  attempts/state recover uncertain push/PR create/restart/runner disconnect idempotently; conflicting
+  remote branches/PRs fail visibly; protected `.github/workflows/**` changes are default-denied and
+  require manual handling.
 - The trusted Actions workflow remains `workflow_dispatch`-only on a trusted same-repository ref,
   pinned actions/Node/pnpm/Pi/Superpowers, minimal permissions (`contents: read`, `id-token: write`),
   no static runner token secret, no input/secret interpolation into run scripts, bounded redacted
@@ -160,8 +176,15 @@ flowchart LR
   and free text are never approval. `factory_v1` completion requires host gates and clean shutdown
   with unmet gates yields typed `failed/workflow_incomplete`; authorization exceptions require an
   approver/admin with append-only audit/durable record and are visibly distinct from green tests.
-  Plan 1 does not implement publication; `push_pr` publication receipts are a Plan 2 extension
-  point.
+  Plan 2 makes finish host-candidate-bound and one-shot: the runner captures a committed clean
+  candidate from Git rather than agent-proposed branch/head text, the UI response carries the
+  displayed request/candidate binding (server revalidates), only explicit authorized `push_pr`
+  approval unlocks upload, and candidate changes/non-approval/decline/cancel/timeout/later
+  non-approval/run cancel/checkpoint resume revoke or block it. Hosted-mode agent `git push`/`gh pr
+  create` remains blocked even after approval because only the fixed publisher performs side
+  effects; UI capability and companion guard share host policy. `factory_v1` `push_pr` completion
+  requires a persisted host/GitHub-verified receipt; agent-reported PR metadata is presented as
+  reported/unverified and never satisfies completion or Jira sync.
 - Checkpoint capture is allowed only at a settled safe boundary: Pi ready/idle, `agent_active`
   false, `agent_settled` observed, no pending dialogs, no active tool/subagent calls, no queued
   work, and no pending Pi RPC requests. Active work is aborted/waited on request/deadline; blocking
@@ -184,7 +207,10 @@ flowchart LR
 - PostgreSQL stores validated bounded event payloads/previews, command metadata (including sender
   actor type/id/role for durable approvals), one-to-one run orchestration state, durable approval
   decisions and authorized verification exceptions, operator/runner sessions (tokens hashed),
-  checkpoints metadata, dispatch requests, and append-only audit rows.
+  checkpoints metadata, dispatch requests, publication candidate/request/artifact metadata/PR
+  receipts/leases, and append-only audit rows. Publication bundle bytes live only in the encrypted
+  artifact store (deleted with run/artifact retention); temporary publisher work directories are
+  isolated, bounded, cleaned per attempt, and bounded by concurrency/attempt/timeout policy.
   `audit_log` has a database trigger rejecting UPDATE/DELETE; audit details omit secrets/raw model
   output. Retention removes runs/events/commands/checkpoints/artifacts after 30 days by default and
   audit rows after 365 days by default via an authenticated/maintenance cleanup path. Backups cover
@@ -224,9 +250,10 @@ flowchart LR
 | Replayed OIDC / attempt takeover | `jti`/hash replay store, exp/nbf/audience/issuer checks, repo ID/owner/run ID/attempt/event/ref/SHA/workflow claims, allowlist, session binding, active writer, mismatch rejection | OIDC fixtures per claim substitution, repository A token registering B, wrong attempt/takeover tests |
 | Cross-run commands/subscriptions | Operator WS run binding checked against repo authorization; events validated against registered run ID; commands run-scoped/deduped; runner registered run ID binding; no cross-run broadcast | Cross-repo denial tests, runner A/B routing tests, WS event mismatch tests |
 | Malicious repository instructions/output/Markdown/paths | Text-only rendering/no raw HTML/remote images/https links; Zod schemas; safe repo-relative paths (traversal/absolute/backslash/NUL/symlink rejection); artifact/checkpoint bounds; agent text cannot authorize; trusted workflow/ref only; untrusted PR code out of scope | XSS/URL/remote-image tests, artifact/symlink/traversal tests, authorization tests, static workflow checks |
-| Untrusted PR code / repo mutation | Trusted `workflow_dispatch` same-repo ref; read-only contents; no `pull_request_target`; explicit finish/publish opt-in; checkpoint fail-closed/restore no conflict overwrite; no auto-merge/auto-delete | Static workflow tests, companion guard tests, resume conflict/malicious/corrupt restore tests |
+| Untrusted PR code / repo mutation | Trusted `workflow_dispatch` same-repo ref; agent job read-only (`contents: read`, no write credentials/agent push/PR); no `pull_request_target`; separate fixed publisher only after candidate-bound approval; protected workflow paths denied; checkpoint fail-closed/restore no conflict overwrite; no auto-merge/auto-delete | Static workflow tests, companion guard tests, publication capture/publisher/integration tests, resume conflict/malicious/corrupt restore tests |
 | WebSocket/storage flooding | Frame/event/command/artifact/session caps; token-bucket message rate limits; bounded queues/buffers/outbox; slow-consumer 1013; event-per-run cap; dispatch concurrency/rate limits; bounded checkpoint/artifact store | Flood/oversize isolation tests, bounded memory/slow consumer tests, load test sized to intended concurrency |
 | Unauthorized push/PR/cancel/resume/checkpoint | Role hierarchy per action per repo; approver required for finish/publish and verification-exception actions; admin for dispatch/cancel/checkpoint/resume; append-only audit actor/action/target/result/correlation; no secrets in audit | Viewer read-only tests, cross-repo denial, removed-access cache-bound test, approval audit actor test, cancel-vs-abort tests, resume authorization tests |
+| Unauthorized or wrong-target publication | Candidate captured by host from Git; UI binding to request/candidate revalidated by server; durable one-shot approval record bound to repo/base/branch/head/candidate/actor/role; hosted agent push/PR/gh blocked by shared host/extension policy; bundle encrypted + bounded + runner-session authenticated; fixed publisher separate Publisher App minimal permissions, isolated temp Git/no candidate code exec, exact feature ref (no force/tags/delete/base), protected `.github/workflows/**` deny, exact PR identity/reuse checks, independent GET receipt, no merge/auto-merge; restart/lease recovery idempotent; tokens redacted/never DB/urls/argv/logs | Composition/binding/one-shot/non-approval tests, capture malicious/dirty/protected/oversize/corrupt tests, fake Publisher App permission/PR conflict/recovery/finalization tests, integration end-to-end push/verify/keep/changed-candidate tests, extension guard tests, static workflow read-only checks |
 | Spoofed automatic bootstrap or false factory completion | Control-plane-owned orchestration/policy forbids browser/Jira identity injection; bootstrap only after correlation/registration with deterministic idempotent commands; structured approval records tied to actor/role and observed dialogs; failed/cancelled/timeout/free-text/ack reports never approve; host evaluates `factory_v1` gates on shutdown/finalization; clean unmet shutdown is `failed/workflow_incomplete`; authorized exception is audited/typed | Bootstrap ordering/no-prompt-before-ready/rejection/reconnect/restart tests, policy unit tests, factory lifecycle/finalization and UI tests, fake Pi end-to-end integration |
 | Leaked secrets in logs/history/artifacts | Runner + control-plane redaction of configured values and patterns; bounded previews; encrypted checkpoint/session artifacts; no env streaming; redacted audit; no OIDC/session/cookie values in responses | Canary tests across event/tool/error/output/artifact paths, checkpoint encryption-at-rest test, log audit |
 | Long waits / deadline / GitHub termination | Deadline below 6h with reserve, inactivity and awaiting-human timeouts, non-approval timeout, safe-boundary checkpoint at agent_settled, no auto-approve, destructive failure if unsafe | Deterministic deadline/timeout tests, active tool/dialog/unsettled cannot checkpoint, cleanup/no orphan tests |
@@ -255,11 +282,15 @@ flowchart LR
 - **GitHub-hosted job lifetime** remains bounded by Actions limits; the runner enforces a shorter
   deadline with finalization reserve. A human wait beyond the deadline is checkpointed (if safe) or
   fails closed, not kept alive by suspending a process.
-- **Factory gates are host policy, not a sandbox or publication proof.** `factory_v1` enforces
-  structured decisions and verification evidence at lifecycle/finalization, but a trusted operator
-  can still record an authorized verification exception, and agent/companion code runs with job OS
-  permissions. Plan 1 does not implement Jira integration or push/PR publication receipts; Plan 2
-  must add verified publication evidence before `push_pr` can be treated as published.
+- **Factory gates are host policy, not a sandbox; publication is not repository-code safe.**
+  `factory_v1` enforces structured decisions and verification evidence at lifecycle/finalization,
+  but a trusted operator can still record an authorized verification exception, and agent/companion
+  code runs with job OS permissions. Plan 2 adds a fixed control-plane publisher using a separate
+  Publisher App and persists independently verified PR receipts before `push_pr` can be treated as
+  published; the publisher validates bundle ancestry/diff/tree without executing repository code,
+  requires a branch-like base ref, and default-denies only `.github/workflows/**` (other sensitive
+  paths need operator policy/manual handling). Control-plane/Publisher App credential compromise
+  remains critical. Jira ingress/status mapping remains for Plans 3–4.
 - **Local development/test mode** retains Phase 1/2 shared-token/loopback behavior for the existing
   local bridge and automated fixtures. Production configuration rejects shared tokens and insecure
   URLs; tests that use dev tokens explicitly run in non-production mode and are not a production

@@ -1,5 +1,6 @@
 import {
   CHECKPOINT_LIMITS,
+  PUBLICATION_LIMITS,
   RELAY_LIMITS,
   type BridgeEventFor,
   type BrowserCommand,
@@ -7,6 +8,9 @@ import {
   type CheckpointSummary,
   type CheckpointVersions,
   type FactoryVerificationException,
+  type PublicationFailure,
+  type PublicationPolicy,
+  type RunnerPublicationUpdate,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 
@@ -14,6 +18,12 @@ import { createRunnerOidcAuthProvider } from "../auth/oidc.js";
 import { BRIDGE_VERSION, decodeCheckpointArtifacts } from "../checkpoint.js";
 import type { BridgeConfig } from "../config.js";
 import { LifecycleController } from "../lifecycle.js";
+import {
+  PublicationCaptureError,
+  capturePublicationCandidate,
+  createPublicationBundle,
+  publicationCandidateHash,
+} from "../publication.js";
 import { redactError } from "../redact.js";
 import { LocalRun, type CheckpointContext } from "../run.js";
 import { RemoteClient, type RemoteClientRegistrationInfo } from "./client.js";
@@ -62,6 +72,10 @@ export class RemoteRunner {
   private lifecycle: LifecycleController | null = null;
   private supervisionPolicy: SupervisionPolicy;
   private verificationException: FactoryVerificationException | null = null;
+  private publicationPolicy: PublicationPolicy | null = null;
+  private publicationUpdate: RunnerPublicationUpdate | null = null;
+  private readonly uploadedPublicationRequests = new Set<string>();
+  private readonly pendingPublicationUploads = new Set<string>();
   private runId: string | undefined;
   private finalSequence: number | undefined;
   private finishedResult: RemoteRunnerResult | null = null;
@@ -118,7 +132,13 @@ export class RemoteRunner {
       onPolicy: (policy) => {
         this.supervisionPolicy = policy.supervisionPolicy;
         this.verificationException = policy.verificationException;
+        if (policy.publicationPolicy !== undefined) {
+          this.publicationPolicy = policy.publicationPolicy;
+        }
         this.lifecycle?.updateRunnerPolicy(policy);
+      },
+      onPublication: (update) => {
+        this.handlePublicationUpdate(update);
       },
       onFatalError: (error) => {
         this.log(`Runner connection rejected (${error.code}): ${error.message}`);
@@ -193,18 +213,27 @@ export class RemoteRunner {
       return;
     }
     this.runId = info.runId;
+    if (info.publicationPolicy !== undefined) {
+      this.publicationPolicy = info.publicationPolicy;
+    }
     if (!info.firstRegistration && this.localRun) return;
     if (this.localRun) return;
 
     const resume = info.firstRegistration ? info.resume : undefined;
+    const publishSettings = this.effectivePublishSettings();
+    const piEnv = {
+      ...this.env,
+      RUN_FINISH_PUBLISH_POLICY: publishSettings.envPolicy,
+      RUN_FINISH_PUBLISH_ENABLED: publishSettings.enabled ? "true" : "false",
+    };
     const run = new LocalRun({
       config: this.bridgeConfig,
       runId: info.runId,
-      env: this.env,
+      env: piEnv,
       workflow: {
         detachedCi: true,
         executionMode: this.remoteConfig.registration.executionMode ?? "inline",
-        finishPublishEnabled: this.remoteConfig.finishPublishEnabled,
+        finishPublishEnabled: publishSettings.enabled,
         companionConfigured: this.bridgeConfig.companionExtensionConfigured,
       },
       checkpointContext: this.checkpointContext(resume),
@@ -219,6 +248,11 @@ export class RemoteRunner {
           this.log(`Checkpoint finalization error: ${redactError(error, 500, this.env)}`);
         });
       },
+      onFinishApprovalRequested: ({ toolCallId }) => {
+        if (publishSettings.hosted && publishSettings.enabled) {
+          void this.captureAndSubmitPublicationCandidate(toolCallId);
+        }
+      },
       beforeShutdown: async (activeRun) => {
         await this.lifecycle?.prepareNormalShutdown(activeRun);
       },
@@ -231,10 +265,11 @@ export class RemoteRunner {
       awaitingHumanTimeoutMs: this.remoteConfig.awaitingHumanTimeoutMs,
       deadlineMs: this.remoteConfig.deadlineMs,
       settleTimeoutMs: this.remoteConfig.settleTimeoutMs,
+      publicationWaitTimeoutMs: this.remoteConfig.publicationWaitTimeoutMs,
       startMode: this.remoteConfig.registration.startMode ?? "manual",
       supervisionPolicy: this.supervisionPolicy,
       verificationException: this.verificationException,
-      env: this.env,
+      env: piEnv,
       onFinalized: (event) => this.handleFinalized(event),
       onError: (message) => this.log(message),
     });
@@ -265,6 +300,198 @@ export class RemoteRunner {
     });
   }
 
+  private effectivePublishSettings(): {
+    hosted: boolean;
+    enabled: boolean;
+    envPolicy: "hosted" | "local_enabled" | "local_disabled";
+  } {
+    if (this.publicationPolicy?.hosted === true) {
+      return {
+        hosted: true,
+        enabled: this.publicationPolicy.publishAvailable,
+        envPolicy: "hosted",
+      };
+    }
+    const enabled = this.remoteConfig.finishPublishEnabled;
+    return {
+      hosted: false,
+      enabled,
+      envPolicy: enabled ? "local_enabled" : "local_disabled",
+    };
+  }
+
+  private handlePublicationUpdate(update: RunnerPublicationUpdate): void {
+    this.publicationUpdate = update;
+    this.lifecycle?.updatePublication(update);
+    if (
+      update.action === "upload_bundle" &&
+      update.requestId !== null &&
+      update.candidateHash !== null &&
+      !this.uploadedPublicationRequests.has(update.requestId) &&
+      !this.pendingPublicationUploads.has(update.requestId)
+    ) {
+      void this.uploadPublicationBundle(update.requestId, update.candidateHash);
+    }
+  }
+
+  private publicationCaptureInput(): {
+    cwd: string;
+    runId: string;
+    repository: { owner: string; name: string; id: number };
+    baseRef: string;
+    baseSha: string;
+  } {
+    const registration = this.remoteConfig.registration;
+    return {
+      cwd: this.bridgeConfig.cwd,
+      runId: this.runId ?? "",
+      repository: registration.repository,
+      baseRef: registration.ref,
+      baseSha: registration.sha,
+    };
+  }
+
+  private async captureAndSubmitPublicationCandidate(toolCallId: string): Promise<void> {
+    if (this.runId === undefined) return;
+    try {
+      const candidate = await capturePublicationCandidate({
+        ...this.publicationCaptureInput(),
+        runId: this.runId,
+      });
+      await this.runnerFetch(
+        "/api/runner/publication/candidates",
+        {
+          method: "POST",
+          body: JSON.stringify({ toolCallId, candidate }),
+        },
+        30_000,
+      );
+    } catch (error) {
+      if (error instanceof PublicationCaptureError) {
+        const failure: PublicationFailure = {
+          code: error.code,
+          message: redactError(error.message, 1_000, this.env),
+          retryable:
+            error.code === "candidate_dirty_tree" ||
+            error.code === "candidate_limit" ||
+            error.code === "candidate_too_large",
+        };
+        await this.runnerFetch(
+          "/api/runner/publication/candidates",
+          {
+            method: "POST",
+            body: JSON.stringify({ toolCallId, failure }),
+          },
+          30_000,
+        ).catch((submitError: unknown) => {
+          this.log(
+            `Publication candidate failure submit error: ${redactError(submitError, 300, this.env)}`,
+          );
+        });
+        return;
+      }
+      this.log(
+        `Publication candidate capture error: ${redactError(error, 300, this.env)}`,
+      );
+    }
+  }
+
+  private async reportPublicationFailure(
+    requestId: string,
+    failure: PublicationFailure,
+  ): Promise<void> {
+    await this.runnerFetch(
+      `/api/runner/publication-requests/${encodeURIComponent(requestId)}/failure`,
+      {
+        method: "POST",
+        body: JSON.stringify(failure),
+      },
+      30_000,
+    );
+  }
+
+  private async uploadPublicationBundle(
+    requestId: string,
+    expectedCandidateHash: string,
+  ): Promise<void> {
+    this.pendingPublicationUploads.add(requestId);
+    try {
+      const input = this.publicationCaptureInput();
+      const candidate = await capturePublicationCandidate(input);
+      const actualHash = publicationCandidateHash(candidate);
+      if (actualHash !== expectedCandidateHash) {
+        await this.reportPublicationFailure(requestId, {
+          code: "candidate_changed",
+          message: "Candidate changed after approval; a fresh approval is required",
+          retryable: false,
+        });
+        this.uploadedPublicationRequests.add(requestId);
+        return;
+      }
+      if (!candidate.cleanTree) {
+        await this.reportPublicationFailure(requestId, {
+          code: "candidate_changed",
+          message: "Worktree is no longer clean after approval; a fresh approval is required",
+          retryable: false,
+        });
+        this.uploadedPublicationRequests.add(requestId);
+        return;
+      }
+      if (candidate.protectedPaths.length > 0) {
+        await this.reportPublicationFailure(requestId, {
+          code: "protected_path",
+          message: "Candidate modifies protected workflow paths; manual handling is required",
+          retryable: false,
+        });
+        this.uploadedPublicationRequests.add(requestId);
+        return;
+      }
+      const bundle = await createPublicationBundle({
+        cwd: input.cwd,
+        candidate,
+      });
+      if (bundle.bytes > PUBLICATION_LIMITS.maxBundleBytes) {
+        throw new PublicationCaptureError(
+          "bundle_too_large",
+          `Candidate bundle exceeds the ${PUBLICATION_LIMITS.maxBundleBytes}-byte limit`,
+        );
+      }
+      const body = JSON.stringify({
+        candidate,
+        bundle: {
+          bytes: bundle.bytes,
+          sha256: bundle.sha256,
+          data: bundle.data.toString("base64"),
+        },
+      });
+      await this.runnerFetch(
+        `/api/runner/publication-requests/${encodeURIComponent(requestId)}/bundle`,
+        { method: "PUT", body },
+        120_000,
+      );
+      this.uploadedPublicationRequests.add(requestId);
+      this.log(`Publication bundle uploaded (requestId=${requestId})`);
+    } catch (error) {
+      if (error instanceof PublicationCaptureError) {
+        await this.reportPublicationFailure(requestId, {
+          code: error.code,
+          message: redactError(error.message, 1_000, this.env),
+          retryable: false,
+        })
+          .then(() => {
+            this.uploadedPublicationRequests.add(requestId);
+          })
+          .catch(() => undefined);
+        return;
+      }
+      this.log(
+        `Publication bundle upload error: ${redactError(error, 300, this.env)}`,
+      );
+    } finally {
+      this.pendingPublicationUploads.delete(requestId);
+    }
+  }
+
   private async runnerFetch(path: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
     const token = this.client.getSessionToken();
     if (token === undefined || token.length === 0) {
@@ -286,7 +513,7 @@ export class RemoteRunner {
         signal: controller.signal,
       });
     } catch {
-      throw new Error("Control-plane checkpoint request failed");
+      throw new Error("Control-plane request failed");
     } finally {
       clearTimeout(timer);
     }
@@ -298,12 +525,12 @@ export class RemoteRunner {
       } catch {
         // Ignore error body.
       }
-      throw new Error(`Control-plane checkpoint request failed (HTTP ${response.status}${code})`);
+      throw new Error(`Control-plane request failed (HTTP ${response.status}${code})`);
     }
     try {
       return await response.json();
     } catch {
-      throw new Error("Control-plane checkpoint response was invalid JSON");
+      throw new Error("Control-plane response was invalid JSON");
     }
   }
 

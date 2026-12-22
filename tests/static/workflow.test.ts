@@ -127,6 +127,11 @@ describe("trusted GitHub Actions workflow and installer", () => {
     // Finish publishing stays disabled by default in the trusted read-only workflow.
     expect(workflow).not.toContain("--allow-finish-publish");
     expect(workflow).not.toContain("RUN_FINISH_PUBLISH_ENABLED");
+    // Plan 2: the agent job stays read-only; only the separate fixed publisher writes.
+    expect(workflow).not.toMatch(/contents:\s*write/);
+    expect(workflow).not.toMatch(/pull-requests:\s*write/);
+    expect(workflow).not.toMatch(/\bGH_TOKEN\b|PUBLISHER_APP|GITHUB_PUBLISHER|PUBLISHING_ENABLED/);
+    expect(workflow).not.toMatch(/secrets\.GITHUB_PUBLISHER|secrets\.GH_TOKEN/);
   });
 });
 

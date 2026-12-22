@@ -145,6 +145,9 @@ export const FactoryApprovalRecordSchema = z
     actorRole: actorRoleSchema.nullable(),
     timedOut: z.boolean(),
     recordedAt: timestampSchema,
+    publicationRequestId: z.string().uuid().nullable().optional(),
+    candidateHash: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+    approvalConsumedAt: timestampSchema.nullable().optional(),
   })
   .strict();
 export interface FactoryApprovalRecord {
@@ -166,6 +169,9 @@ export interface FactoryApprovalRecord {
   actorRole: "viewer" | "operator" | "approver" | "admin" | null;
   timedOut: boolean;
   recordedAt: string;
+  publicationRequestId?: string | null;
+  candidateHash?: string | null;
+  approvalConsumedAt?: string | null;
 }
 
 export const FactoryVerificationExceptionSchema = z

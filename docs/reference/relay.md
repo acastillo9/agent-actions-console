@@ -67,16 +67,19 @@ Registration is rejected when:
 
 | Frame | Payload |
 |---|---|
-| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor. |
+| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, reason). |
 | `runner_event_ack` | Durable `sequence` acknowledged. |
 | `runner_command` | Run-scoped validated browser `command`. |
-| `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, and nullable bounded `verificationException` record. |
+| `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, nullable bounded `verificationException` record, and optional `publicationPolicy`. |
+| `runner_publication` | Bounded publication update: `requestId`, `candidateHash`, state, `action` (`none`/`upload_bundle`), failure, and verified receipt (no bundle bytes/tokens). |
 | `runner_heartbeat_ack` | No additional fields. |
 | `runner_error` | `code`, bounded `message`, `fatal` flag. |
 
 All relay frames carry `protocolVersion: 1` and are strict discriminated unions. The optional
 `resume` descriptor contains the bounded checkpoint summary plus a nullable pending answer string;
-it is delivered only to the bound resumed run.
+it is delivered only to the bound resumed run. `publicationPolicy.hosted` is `true` only for
+`factory_v1` runs enrolled in hosted publication; legacy/manual runs receive `hosted: false` and
+keep their runner-configured (or default-disabled) opt-in finish behavior.
 
 ## Persistence and acknowledgement order
 
@@ -152,3 +155,14 @@ authenticated HTTPS endpoints:
 The control plane checks safe-boundary state, repository/run identity, manifest names, SHA-256,
 sizes, idempotent retries, expiry, and restore binding. See [HTTP API](/reference/http-api#runner-checkpoint-transfer)
 and [Checkpoints and resume](/console/checkpoints-and-resume).
+
+## Publication transfer
+
+Hosted publication also uses runner-session-authenticated HTTPS endpoints instead of relay frames:
+`POST /api/runner/publication/candidates` submits the host-observed committed candidate/failure,
+`PUT /api/runner/publication-requests/:requestId/bundle` uploads the bounded committed feature
+bundle after candidate-bound approval, and `POST /api/runner/publication-requests/:requestId/failure`
+reports pre-publisher candidate failure. `runner_publication` frames tell the runner to upload and
+deliver publication state/failure/verified receipt; the control-plane worker completes publication
+independently if the runner disconnects after bundle handoff. See [HTTP API](/reference/http-api)
+and [Secure publication verification](/verification/secure-publication).

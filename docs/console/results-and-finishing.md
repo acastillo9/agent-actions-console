@@ -9,7 +9,10 @@ outline: deep
 > Factory note: for `factory_v1` runs, a clean Finish run with unmet required gates produces the
 > typed `failed/workflow_incomplete` result instead of `completed/normal_completion`. A non-publishing
 > finish decision selecting "Keep branch (no push)" can complete successfully and is retained in
-> `run_finalized.finishOption` plus durable orchestration/approval records for later mapping.
+> `run_finalized.finishOption` plus durable orchestration/approval records for later mapping. A
+> `push_pr` decision completes only after the fixed publisher's PR is independently verified and a
+> matching verified receipt is persisted; pushed-but-unverified/PR-less/failed publication fails
+> with `publication_failed` or `workflow_incomplete` and never counts as normal completion.
 
 A run is complete only when it has a terminal outcome and a finalized record. The console shows a
 result panel with the status, reason, summary, error, branch, commit, pull-request reference when
@@ -61,7 +64,9 @@ There are two different artifact mechanisms:
 
 Artifact paths in finalization payloads must be safe relative paths. Pull-request URLs must use
 `https://`. A reported branch, commit, or PR link is an observation, not proof that this run
-performed a push or merge.
+performed a push or merge. The result panel labels agent-reported PR links as reported/unverified
+and renders a separate **verified publication receipt** (request/candidate/base/head/PR number,
+`github_api` source, timestamp) only from the control plane's persisted host/GitHub verification.
 
 ## Finish decisions
 
@@ -78,8 +83,12 @@ Availability depends on environment and policy:
 
 - **Local bridge:** finish publishing options are disabled by default. The operator must start the
   bridge with `--allow-finish-publish` to make push/PR choices available.
-- **Detached CI / trusted Actions workflow:** local merge is never offered, and finish publishing
-  remains disabled because the reviewed workflow has read-only repository permission.
+- **Hosted control plane (detached CI / trusted Actions workflow):** local merge is never offered.
+  The agent Actions workflow stays `contents: read`; when `PUBLISHING_ENABLED=true` and a separate
+  Publisher App is configured, hosted `push_pr` approval is offered for the exact host-observed
+  committed candidate (base/branch/head/diff preview in the finish card). After approval the runner
+  uploads an encrypted bundle and waits for the fixed publisher's verified PR receipt. Without
+  publishing configured, `push_pr` is unavailable in the UI and companion guard.
 
 Unavailable options are shown disabled with their reason. If Pi requested a finish decision but has
 not presented a dialog, the card waits and offers no response. If no dialog is pending during

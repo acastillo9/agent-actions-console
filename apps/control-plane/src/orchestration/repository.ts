@@ -100,6 +100,9 @@ interface ApprovalRow {
   actor_role: FactoryApprovalRecord["actorRole"];
   timed_out: boolean;
   recorded_at: Date | string;
+  publication_request_id?: string | null;
+  candidate_hash?: string | null;
+  approval_consumed_at?: Date | string | null;
 }
 
 interface ExceptionRow {
@@ -189,6 +192,9 @@ function mapApprovalRow(row: ApprovalRow): FactoryApprovalRecord {
     actorRole: row.actor_role,
     timedOut: row.timed_out,
     recordedAt: iso(row.recorded_at),
+    publicationRequestId: row.publication_request_id ?? null,
+    candidateHash: row.candidate_hash ?? null,
+    approvalConsumedAt: row.approval_consumed_at ? iso(row.approval_consumed_at) : null,
   };
 }
 
@@ -230,6 +236,9 @@ export interface ApprovalUpsertInput {
   actorRole?: FactoryApprovalRecord["actorRole"];
   timedOut?: boolean;
   recordedAt?: string;
+  publicationRequestId?: string | null;
+  candidateHash?: string | null;
+  approvalConsumedAt?: string | null;
 }
 
 export interface VerificationExceptionInput {
@@ -407,6 +416,9 @@ export class OrchestrationRepository {
            actor_role = $15,
            timed_out = $16,
            recorded_at = COALESCE($17::timestamptz, recorded_at),
+           publication_request_id = COALESCE($18, publication_request_id),
+           candidate_hash = COALESCE($19, candidate_hash),
+           approval_consumed_at = COALESCE($20::timestamptz, approval_consumed_at),
            updated_at = now()
          WHERE id = $1
          RETURNING *`,
@@ -428,6 +440,9 @@ export class OrchestrationRepository {
           actorRole,
           input.timedOut === true,
           input.recordedAt ?? null,
+          input.publicationRequestId ?? null,
+          input.candidateHash ?? null,
+          input.approvalConsumedAt ?? null,
         ],
       );
       const row = result.rows[0];
@@ -438,8 +453,9 @@ export class OrchestrationRepository {
       `INSERT INTO run_approval_records
          (id, run_id, kind, outcome, approved, selected_choice, structured_approval_id,
           dialog_request_id, tool_call_id, summary, artifact_path, candidate_revision,
-          actor_type, actor_id, actor_login, actor_role, timed_out, recorded_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::timestamptz, now()))
+          actor_type, actor_id, actor_login, actor_role, timed_out, recorded_at,
+          publication_request_id, candidate_hash, approval_consumed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::timestamptz, now()),$19,$20,$21::timestamptz)
        RETURNING *`,
       [
         randomUUID(),
@@ -460,6 +476,9 @@ export class OrchestrationRepository {
         input.actorRole ?? null,
         input.timedOut === true,
         input.recordedAt ?? null,
+        input.publicationRequestId ?? null,
+        input.candidateHash ?? null,
+        input.approvalConsumedAt ?? null,
       ],
     );
     const row = result.rows[0];

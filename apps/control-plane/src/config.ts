@@ -64,6 +64,15 @@ export interface ControlPlaneConfig {
   githubOAuth?: GitHubOAuthConfig;
   githubOidc?: GitHubOidcConfig;
   githubApp?: GitHubAppConfig;
+  /** Secure hosted publication is disabled by default. */
+  publishingEnabled: boolean;
+  /** Separate least-privilege Publisher App (contents/pull-requests write). */
+  githubPublisher?: GitHubAppConfig;
+  publisherConcurrency: number;
+  publisherLeaseMs: number;
+  publisherTimeoutMs: number;
+  publisherMaxAttempts: number;
+  publisherTempDir?: string;
   allowedRepositories: AllowedRepository[];
   allowedWorkflowRefs: string[];
   workflowFile: string;
@@ -110,6 +119,13 @@ export interface ControlPlaneConfigInput {
   githubOAuth?: Partial<GitHubOAuthConfig> | null;
   githubOidc?: Partial<GitHubOidcConfig> | null;
   githubApp?: Partial<GitHubAppConfig> | null;
+  publishingEnabled?: boolean;
+  githubPublisher?: Partial<GitHubAppConfig> | null;
+  publisherConcurrency?: number;
+  publisherLeaseMs?: number;
+  publisherTimeoutMs?: number;
+  publisherMaxAttempts?: number;
+  publisherTempDir?: string;
   allowedRepositories?: Array<string | AllowedRepository>;
   allowedWorkflowRefs?: string[];
   workflowFile?: string;
@@ -159,6 +175,10 @@ const DEFAULTS = {
   runnerSessionTtlMs: 15 * 60 * 1_000,
   runnerSessionReconnectGraceMs: 60_000,
   dispatchTimeoutMs: 120_000,
+  publisherConcurrency: 1,
+  publisherLeaseMs: 60_000,
+  publisherTimeoutMs: 60_000,
+  publisherMaxAttempts: 5,
   maxRunsPerRepository: 3,
   maxDispatchesPerUserPerHour: 10,
   maxOperatorMessagesPerWindow: 120,
@@ -368,6 +388,12 @@ export function parseAllowedRepositoryEntry(
   return { owner, name, ...(id !== undefined ? { id } : {}) };
 }
 
+function allowedRepositoriesInputMissing(
+  entries: Array<string | AllowedRepository> | undefined,
+): boolean {
+  return entries === undefined || entries.length === 0;
+}
+
 function normalizeAllowedRepositories(
   entries: Array<string | AllowedRepository> | undefined,
   requireId: boolean,
@@ -457,15 +483,18 @@ function normalizeAllowedModels(models: string[] | undefined): string[] {
   return result;
 }
 
-function validatePrivateKeyPem(value: string): string {
+function validatePrivateKeyPem(
+  value: string,
+  name: string = "GITHUB_APP_PRIVATE_KEY",
+): string {
   const normalized = value.replace(/\\n/g, "\n");
   if (!/-----BEGIN (?:RSA )?PRIVATE KEY-----/.test(normalized)) {
-    throw new ControlPlaneConfigError("GITHUB_APP_PRIVATE_KEY must be a PEM private key");
+    throw new ControlPlaneConfigError(`${name} must be a PEM private key`);
   }
   try {
     createPrivateKey(normalized);
   } catch {
-    throw new ControlPlaneConfigError("GITHUB_APP_PRIVATE_KEY is not a valid private key");
+    throw new ControlPlaneConfigError(`${name} is not a valid private key`);
   }
   return normalized;
 }
@@ -624,6 +653,91 @@ export function createControlPlaneConfig(
     );
   }
 
+  const publishingEnabled = input.publishingEnabled === true;
+  let githubPublisher: GitHubAppConfig | undefined;
+  if (input.githubPublisher !== undefined && input.githubPublisher !== null) {
+    const publisher = input.githubPublisher;
+    if (!publisher.appId || !/^\d{1,32}$/.test(publisher.appId)) {
+      throw new ControlPlaneConfigError(
+        "GITHUB_PUBLISHER_APP_ID must be a numeric GitHub App id",
+      );
+    }
+    if (!publisher.privateKeyPem) {
+      throw new ControlPlaneConfigError("GITHUB_PUBLISHER_APP_PRIVATE_KEY is required");
+    }
+    if (githubApp !== undefined && githubApp.appId === publisher.appId) {
+      throw new ControlPlaneConfigError(
+        "GITHUB_PUBLISHER_APP_ID must be a separate GitHub App from GITHUB_APP_ID",
+      );
+    }
+    const apiBaseUrl = validateHttpBaseUrl(
+      "GITHUB_PUBLISHER_API_BASE_URL",
+      publisher.apiBaseUrl ??
+        (input.githubOAuth?.apiBaseUrl ?? githubApp?.apiBaseUrl ?? "https://api.github.com"),
+      true,
+    );
+    githubPublisher = {
+      appId: publisher.appId,
+      privateKeyPem: validatePrivateKeyPem(
+        publisher.privateKeyPem,
+        "GITHUB_PUBLISHER_APP_PRIVATE_KEY",
+      ),
+      apiBaseUrl,
+    };
+  } else if (publishingEnabled) {
+    throw new ControlPlaneConfigError(
+      "GITHUB_PUBLISHER_APP_ID and GITHUB_PUBLISHER_APP_PRIVATE_KEY are required when publishing is enabled",
+    );
+  }
+
+  if (publishingEnabled) {
+    if (allowedRepositoriesInputMissing(input.allowedRepositories)) {
+      throw new ControlPlaneConfigError(
+        "ALLOWED_REPOSITORIES must be configured before publishing can be enabled",
+      );
+    }
+    if (production && (input.artifactStoreDir === undefined || input.artifactEncryptionKey === undefined)) {
+      throw new ControlPlaneConfigError(
+        "ARTIFACT_STORE_DIR and ARTIFACT_ENCRYPTION_KEY are required when publishing is enabled in production",
+      );
+    }
+  }
+
+  const publisherConcurrency = requireInteger(
+    "publisherConcurrency",
+    input.publisherConcurrency ?? DEFAULTS.publisherConcurrency,
+    1,
+    4,
+  );
+  const publisherLeaseMs = requireInteger(
+    "publisherLeaseMs",
+    input.publisherLeaseMs ?? DEFAULTS.publisherLeaseMs,
+    100,
+    600_000,
+  );
+  const publisherTimeoutMs = requireInteger(
+    "publisherTimeoutMs",
+    input.publisherTimeoutMs ?? DEFAULTS.publisherTimeoutMs,
+    100,
+    600_000,
+  );
+  const publisherMaxAttempts = requireInteger(
+    "publisherMaxAttempts",
+    input.publisherMaxAttempts ?? DEFAULTS.publisherMaxAttempts,
+    1,
+    20,
+  );
+  let publisherTempDir: string | undefined;
+  if (input.publisherTempDir !== undefined && input.publisherTempDir.length > 0) {
+    const resolved = isAbsolute(input.publisherTempDir)
+      ? input.publisherTempDir
+      : resolve(baseDir, input.publisherTempDir);
+    if (resolved.length > 4_096 || /[\0\r\n]/.test(resolved)) {
+      throw new ControlPlaneConfigError("PUBLISHER_TEMP_DIR must be a valid path");
+    }
+    publisherTempDir = resolved;
+  }
+
   const allowedRepositories = normalizeAllowedRepositories(input.allowedRepositories, production);
   if (production && allowedRepositories.length === 0) {
     throw new ControlPlaneConfigError("ALLOWED_REPOSITORIES must contain at least one repository in production");
@@ -731,6 +845,13 @@ export function createControlPlaneConfig(
     ...(githubOAuth !== undefined ? { githubOAuth } : {}),
     ...(githubOidc !== undefined ? { githubOidc } : {}),
     ...(githubApp !== undefined ? { githubApp } : {}),
+    publishingEnabled,
+    ...(githubPublisher !== undefined ? { githubPublisher } : {}),
+    publisherConcurrency,
+    publisherLeaseMs,
+    publisherTimeoutMs,
+    publisherMaxAttempts,
+    ...(publisherTempDir !== undefined ? { publisherTempDir } : {}),
     allowedRepositories,
     allowedWorkflowRefs,
     workflowFile: DEFAULT_WORKFLOW_FILE,
@@ -941,6 +1062,46 @@ export function loadControlPlaneConfigFromEnv(
       ...(env.GITHUB_API_BASE_URL !== undefined ? { apiBaseUrl: env.GITHUB_API_BASE_URL } : {}),
     };
   }
+  if (env.PUBLISHING_ENABLED !== undefined && env.PUBLISHING_ENABLED !== "") {
+    input.publishingEnabled = parseBoolean("PUBLISHING_ENABLED", env.PUBLISHING_ENABLED, false);
+  }
+  if (
+    env.GITHUB_PUBLISHER_APP_ID !== undefined ||
+    env.GITHUB_PUBLISHER_APP_PRIVATE_KEY !== undefined
+  ) {
+    input.githubPublisher = {
+      appId: env.GITHUB_PUBLISHER_APP_ID ?? "",
+      privateKeyPem: env.GITHUB_PUBLISHER_APP_PRIVATE_KEY ?? "",
+      ...(env.GITHUB_PUBLISHER_API_BASE_URL !== undefined
+        ? { apiBaseUrl: env.GITHUB_PUBLISHER_API_BASE_URL }
+        : env.GITHUB_API_BASE_URL !== undefined
+          ? { apiBaseUrl: env.GITHUB_API_BASE_URL }
+          : {}),
+    };
+  }
+  input.publisherConcurrency = parseIntegerEnv(
+    "PUBLISHER_CONCURRENCY",
+    env.PUBLISHER_CONCURRENCY,
+    DEFAULTS.publisherConcurrency,
+  );
+  input.publisherLeaseMs = parseIntegerEnv(
+    "PUBLISHER_LEASE_MS",
+    env.PUBLISHER_LEASE_MS,
+    DEFAULTS.publisherLeaseMs,
+  );
+  input.publisherTimeoutMs = parseIntegerEnv(
+    "PUBLISHER_TIMEOUT_MS",
+    env.PUBLISHER_TIMEOUT_MS,
+    DEFAULTS.publisherTimeoutMs,
+  );
+  input.publisherMaxAttempts = parseIntegerEnv(
+    "PUBLISHER_MAX_ATTEMPTS",
+    env.PUBLISHER_MAX_ATTEMPTS,
+    DEFAULTS.publisherMaxAttempts,
+  );
+  if (env.PUBLISHER_TEMP_DIR !== undefined && env.PUBLISHER_TEMP_DIR !== "") {
+    input.publisherTempDir = env.PUBLISHER_TEMP_DIR;
+  }
   if (env.ARTIFACT_STORE_DIR !== undefined && env.ARTIFACT_STORE_DIR !== "") {
     input.artifactStoreDir = env.ARTIFACT_STORE_DIR;
   }
@@ -1027,6 +1188,7 @@ export function describeConfig(config: ControlPlaneConfig): string {
     `publicUrl=${config.publicUrl}`,
     `auth=${config.production ? "github-oidc-oauth" : "dev-token"}`,
     `allowedRepositories=${config.allowedRepositories.length}`,
+    `publishingEnabled=${config.publishingEnabled}`,
     `heartbeatIntervalMs=${config.heartbeatIntervalMs}`,
     `runnerOfflineTimeoutMs=${config.runnerOfflineTimeoutMs}`,
     `runRetentionDays=${config.runRetentionDays}`,

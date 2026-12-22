@@ -17,7 +17,13 @@ export const COMPANION_TOOL_NAMES = [
 ] as const;
 
 export { COMPANION_INSTRUCTIONS_MARKER, COMPANION_INSTRUCTIONS } from "./context.ts";
-export { createApprovalState, evaluateToolCallSafety } from "./approvals.ts";
+export {
+  createApprovalState,
+  evaluateToolCallSafety,
+  parseFinishPublishPolicy,
+  parseFinishPublishEnabled,
+  finishChoiceIsPushPr,
+} from "./approvals.ts";
 export { parseApprovalArgs, executeApprovalTool } from "./approvals.ts";
 export { parsePhaseReportArgs, parseVerificationReportArgs } from "./reporting.ts";
 export { applyCompanionContext } from "./context.ts";

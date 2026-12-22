@@ -9,7 +9,11 @@ extension for reporting/approvals, and safe explicit execution-mode/finish contr
 production hardening: GitHub OIDC runner identity, GitHub OAuth operator sessions/roles,
 least-privilege GitHub App browser dispatch/cancel, per-action authorization, append-only audit,
 centralized limits/redaction, content-free metrics, retention with an encrypted local artifact
-store, and safe-boundary cross-run checkpoint/resume. Production is a containerized single-node
+store, and safe-boundary cross-run checkpoint/resume. Plan 1 adds automatic factory bootstrap and
+`factory_v1` completion policy; Plan 2 adds secure hosted GitHub PR publication through a separate
+fixed control-plane Publisher App after candidate-bound one-shot approval, with independent GitHub
+PR verification and verified receipts (the agent Actions job stays read-only; auto-merge remains
+forbidden). Production is a containerized single-node
 deployment behind TLS; multi-instance HA is out of scope. See
 [docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md),
 [docs/operations.md](docs/operations.md), and
@@ -94,7 +98,8 @@ What the suites cover:
 - `apps/control-plane/test/`: strict config/auth/migrations/repositories/relay; Phase 4 security
   tests for production fail-closed config, OIDC signature/claims/substitution/replay/session
   revocation, OAuth session/state/rotation/permission cache, encrypted artifact store/key rotation,
-  central redaction, append-only audit/retention purge.
+  central redaction, append-only audit/retention purge; publication candidate/approval/upload/
+  fixed-publisher/PR recovery/conflict/redaction/finalization tests.
 - `apps/web/src/**/*.test.ts(x)`: reducer idempotence/delta/replay, dialogs, composer, text-only
   render safety, workflow/approval/finish/task/review/verification/diff views, XSS/remote image
   safety, CheckpointCard/NewRun/Login UI.
@@ -107,11 +112,14 @@ What the suites cover:
   deletion, flooding isolation, bounded-memory load/reconnect replay, and `pg_dump`/`pg_restore` +
   artifact backup/key-rotation/session-revocation drills; `resume.test.ts` covering real
   checkpoint/resume workflow dispatch, encrypted artifact storage, Git/session verification,
-  once-only answer delivery, lineage/immutable history, no repeated side effects, and end-to-end
-  deadline/awaiting-human timeouts.
+  once-only answer delivery, lineage/immutable history, no repeated side effects or publication
+  replay, and end-to-end deadline/awaiting-human timeouts; `publication.test.ts` covering
+  candidate-bound approval, fixed publisher push/PR verification, keep-branch non-publishing,
+  changed-candidate failure, and token/bundle non-leak boundaries.
 - `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/
   Superpowers, contents read + id-token write only, no static runner token, no input/secret shell
-  interpolation, bounded artifact upload, no automatic push/PR.
+  interpolation, bounded artifact upload, no agent-side push/PR or publisher credentials
+  (only the separate fixed control-plane publisher may publish after approval).
 - `apps/web/e2e/`: Phase 1 loopback console, Phase 2 control plane login/run list/detail/replay/
   completion/logout, Phase 3 dashboard full workflow.
 
@@ -139,8 +147,13 @@ Configure:
   claims are verified against GitHub JWKS/issuer/audience/expiry/replay and bound to repository
   id/owner/run/attempt/ref/SHA/workflow; valid OIDC is exchanged for a short-lived bound session
   token.
-- **Least-privilege GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) with `actions: write`
-  (metadata read as needed) for fixed workflow dispatch/cancel only.
+- **Least-privilege dispatch GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) with
+  `actions: write` (metadata read as needed) for fixed workflow dispatch/cancel only.
+- **Separate least-privilege Publisher App** (`PUBLISHING_ENABLED=true`,
+  `GITHUB_PUBLISHER_APP_ID`, `GITHUB_PUBLISHER_APP_PRIVATE_KEY`, installed only on exact
+  allowlisted repositories with `contents: write` + `pull_requests: write`) used only by the fixed
+  control-plane publisher after candidate-bound approval; disabled by default and fail-closed in
+  production. Agent jobs never receive publisher credentials or write permissions.
 - **Exact allowlist:** `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id` (no wildcards),
   `ALLOWED_WORKFLOW_REFS=refs/heads/main`, `ALLOWED_MODELS=kimi-k3.1-pro`.
 - **Encrypted artifact store:** `ARTIFACT_ENCRYPTION_KEY` (32-byte base64/hex), optional previous
@@ -155,9 +168,12 @@ on a trusted same-repository ref with pinned actions/Node/pnpm/Pi/Superpowers, `
 `id-token: write`, validated inputs (`target_ref`, bounded objective, allowlisted model, execution
 mode, optional `control_plane_run_id`/`resume_from_run_id` UUIDs), `PI_AUTH_JSON` secret written
 mode 0600 ephemerally, 330-minute job timeout (runner deadline default 325 minutes with
-inactivity/awaiting-human defaults 30 minutes), no automatic push/PR/merge, and bounded redacted
-7-day artifact upload. Detached CI never offers local merge; finish publishing stays disabled in
-the read-only trusted workflow.
+inactivity/awaiting-human defaults 30 minutes), and bounded redacted 7-day artifact upload. The
+agent job never receives repository-write credentials and blocks agent-side push/PR/merge. Detached
+CI never offers local merge. Hosted publication is performed only by the separate fixed
+control-plane publisher after an authorized human approves the exact committed candidate; it
+creates at most one verified open PR and never auto-merges. See
+[docs/verification/secure-publication.md](docs/verification/secure-publication.md).
 
 ## Local Phase 1 bridge
 

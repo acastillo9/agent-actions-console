@@ -115,6 +115,11 @@ export interface RunOptions {
   checkpointDownloader?: (checkpoint: CheckpointSummary) => Promise<Record<string, Buffer>>;
   resume?: CheckpointResumeDescriptor;
   onCheckpointRequested?: (summary: CheckpointSummary) => void;
+  /**
+   * Hosted publication hook: fired once when Pi begins a finish approval
+   * request so the host can capture a committed candidate from Git state.
+   */
+  onFinishApprovalRequested?: (input: { toolCallId: string }) => void;
 }
 
 export interface FinalSnapshot {
@@ -186,6 +191,8 @@ export class LocalRun implements CommandHost {
     checkpoint: CheckpointSummary,
   ) => Promise<Record<string, Buffer>>;
   private readonly onCheckpointRequested?: (summary: CheckpointSummary) => void;
+  private readonly onFinishApprovalRequested?: (input: { toolCallId: string }) => void;
+  private readonly requestedFinishCandidates = new Set<string>();
   private readonly activeToolCalls = new Set<string>();
   private readonly activeCommands = new Map<string, CommandType>();
   private pendingResume: CheckpointResumeDescriptor | null;
@@ -243,6 +250,9 @@ export class LocalRun implements CommandHost {
     if (options.onCheckpointRequested !== undefined) {
       this.onCheckpointRequested = options.onCheckpointRequested;
     }
+    if (options.onFinishApprovalRequested !== undefined) {
+      this.onFinishApprovalRequested = options.onFinishApprovalRequested;
+    }
     this.pendingResume = options.resume ?? null;
     this.workflowCapabilities = defaultWorkflowCapabilities({
       detachedCi: options.workflow?.detachedCi ?? false,
@@ -274,9 +284,21 @@ export class LocalRun implements CommandHost {
       lastError: null,
     };
 
+    const finishPublishEnabled = this.workflowCapabilities.finishPublishEnabled;
+    const policyEnv =
+      typeof this.env.RUN_FINISH_PUBLISH_POLICY === "string" &&
+      this.env.RUN_FINISH_PUBLISH_POLICY.length > 0
+        ? this.env.RUN_FINISH_PUBLISH_POLICY
+        : finishPublishEnabled
+          ? "local_enabled"
+          : "local_disabled";
     this.session = new PiSession({
       config: this.config,
-      env: this.env,
+      env: {
+        ...this.env,
+        RUN_FINISH_PUBLISH_POLICY: policyEnv,
+        RUN_FINISH_PUBLISH_ENABLED: finishPublishEnabled ? "true" : "false",
+      },
     });
     this.session.onEvent((event) => this.onPiEvent(event));
     this.session.onUiRequest((request) => this.onPiUiRequest(request));
@@ -1464,6 +1486,22 @@ export class LocalRun implements CommandHost {
       this.pendingCompanionCalls.set(toolCallId, companion);
       if (companion.tool === "request_superpowers_approval") {
         this.emitWorkflowReport(companion.pendingReport);
+        if (
+          companion.args.kind === "finish" &&
+          this.onFinishApprovalRequested !== undefined &&
+          !this.requestedFinishCandidates.has(toolCallId)
+        ) {
+          this.requestedFinishCandidates.add(toolCallId);
+          if (this.requestedFinishCandidates.size > 128) {
+            const oldest = this.requestedFinishCandidates.values().next();
+            if (!oldest.done) this.requestedFinishCandidates.delete(oldest.value);
+          }
+          try {
+            this.onFinishApprovalRequested({ toolCallId });
+          } catch {
+            // Candidate capture hooks are bounded and must never break Pi.
+          }
+        }
       }
     }
   }

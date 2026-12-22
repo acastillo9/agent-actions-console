@@ -583,6 +583,19 @@ describe("Phase 4 safe-boundary checkpoint and cross-run resume", () => {
       [run1Id],
     );
     expect(run1EventsAfter.rows[0]?.count).toBe(run1EventsBeforeResume.rows[0]?.count);
+    // Checkpoint/resume never creates or replays a hosted publication/receipt.
+    expect(await harness.server.publications.snapshotForRun(run1Id)).toBeNull();
+    expect(await harness.server.publications.snapshotForRun(pendingRunId)).toBeNull();
+    const publicationRows = await harness.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM publication_requests WHERE run_id = ANY($1::uuid[])",
+      [[run1Id, pendingRunId]],
+    );
+    expect(publicationRows.rows[0]?.count).toBe("0");
+    const receiptRows = await harness.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM publication_receipts WHERE run_id = ANY($1::uuid[])",
+      [[run1Id, pendingRunId]],
+    );
+    expect(receiptRows.rows[0]?.count).toBe("0");
     const run2Events = await harness.db.pool.query<{ row: string }>(
       "SELECT row_to_json(e)::text AS row FROM run_events e WHERE run_id = $1",
       [pendingRunId],

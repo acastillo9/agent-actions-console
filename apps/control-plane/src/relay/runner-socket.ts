@@ -41,6 +41,7 @@ import type { RunnerAuthContext, RunnerSessionStore } from "../auth/run-session.
 import { sha256Hex } from "../auth/crypto.js";
 import { findAllowedRepository } from "../auth/policy.js";
 import type { OrchestrationService } from "../orchestration/service.js";
+import type { PublicationService } from "../publication/service.js";
 import type { RunnerConnection, RunRegistry } from "./run-registry.js";
 
 export interface RunnerSocketDeps {
@@ -58,6 +59,7 @@ export interface RunnerSocketDeps {
   audit: AuditRepository;
   metrics: MetricsRegistry;
   orchestration: OrchestrationService;
+  publications?: PublicationService;
   now?: () => number;
 }
 
@@ -771,6 +773,7 @@ export class RunnerSocketManager {
         .catch(() => undefined);
     }
 
+    const publicationPolicy = await this.deps.publications?.policyForRun(run.id);
     const sent = sendFrame(
       record.socket,
       {
@@ -781,6 +784,7 @@ export class RunnerSocketManager {
         heartbeatIntervalMs: config.heartbeatIntervalMs,
         sessionToken: session.token,
         ...(resume !== undefined ? { resume } : {}),
+        ...(publicationPolicy !== undefined ? { publicationPolicy } : {}),
       } satisfies ControlToRunnerFrame,
       config.maxOperatorBufferBytes,
     );
@@ -793,7 +797,10 @@ export class RunnerSocketManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           type: "runner_policy",
-          policy,
+          policy: {
+            ...policy,
+            ...(publicationPolicy !== undefined ? { publicationPolicy } : {}),
+          },
         } satisfies ControlToRunnerFrame,
         config.maxOperatorBufferBytes,
       );
@@ -824,6 +831,7 @@ export class RunnerSocketManager {
     // holding the per-run orchestration lock so maintenance/reconnect cannot
     // interleave a second send.
     await this.deps.orchestration.onRunnerRegistered(run.id, record).catch(() => undefined);
+    await this.deps.publications?.onRunnerRegistered(run.id).catch(() => undefined);
   }
 
   private async handleEvent(record: RunnerRecord, runId: string, event: BridgeEvent): Promise<void> {

@@ -211,6 +211,78 @@ describe("control plane production config fail-closed boundaries", () => {
     expect(description).not.toContain("session-secret");
   });
 
+
+  it("fails closed for publishing configuration and requires a separate Publisher App", () => {
+    const publisherKeys = generateTestRsaKeyPair("publisher-app-key");
+    expect(() =>
+      createControlPlaneConfig(productionInput({ publishingEnabled: true })),
+    ).toThrow(/GITHUB_PUBLISHER_APP_ID/);
+    expect(() =>
+      createControlPlaneConfig(
+        productionInput({
+          publishingEnabled: true,
+          githubPublisher: {
+            appId: "12345",
+            privateKeyPem: publisherKeys.privateKeyPem,
+          },
+        }),
+      ),
+    ).toThrow(/separate GitHub App/i);
+    expect(() =>
+      createControlPlaneConfig(
+        productionInput({
+          publishingEnabled: true,
+          githubPublisher: {
+            appId: "54321",
+            privateKeyPem: publisherKeys.privateKeyPem,
+          },
+          artifactEncryptionKey: undefined,
+        }),
+      ),
+    ).toThrow(/ARTIFACT_ENCRYPTION_KEY/);
+    const valid = createControlPlaneConfig(
+      productionInput({
+        publishingEnabled: true,
+        githubPublisher: {
+          appId: "54321",
+          privateKeyPem: publisherKeys.privateKeyPem,
+        },
+      }),
+    );
+    expect(valid.publishingEnabled).toBe(true);
+    expect(valid.githubPublisher?.appId).toBe("54321");
+    expect(describeConfig(valid)).toContain("publishingEnabled=true");
+    expect(describeConfig(valid)).not.toContain(publisherKeys.privateKeyPem);
+    const envConfig = loadControlPlaneConfigFromEnv({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgres://user:supersecret@127.0.0.1:5432/aac",
+      PUBLIC_URL: "https://console.example.com",
+      SESSION_SECRET: "session-secret-0123456789abcdef0123456789",
+      GITHUB_OAUTH_CLIENT_ID: "client-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret-0123456789",
+      GITHUB_OIDC_AUDIENCE: "agent-actions-console",
+      ALLOWED_REPOSITORIES: "acastillo9/demo=12345",
+      ALLOWED_WORKFLOW_REFS: "refs/heads/main",
+      GITHUB_APP_ID: "12345",
+      GITHUB_APP_PRIVATE_KEY: appKeys.privateKeyPem,
+      PUBLISHING_ENABLED: "true",
+      GITHUB_PUBLISHER_APP_ID: "54321",
+      GITHUB_PUBLISHER_APP_PRIVATE_KEY: publisherKeys.privateKeyPem,
+      ARTIFACT_STORE_DIR: tempDir(),
+      ARTIFACT_ENCRYPTION_KEY: artifactKey,
+      PUBLISHER_CONCURRENCY: "2",
+      PUBLISHER_LEASE_MS: "5000",
+      PUBLISHER_TIMEOUT_MS: "20000",
+      PUBLISHER_MAX_ATTEMPTS: "4",
+    });
+    expect(envConfig.publishingEnabled).toBe(true);
+    expect(envConfig.githubPublisher?.appId).toBe("54321");
+    expect(envConfig.publisherConcurrency).toBe(2);
+    expect(envConfig.publisherLeaseMs).toBe(5_000);
+    expect(envConfig.publisherTimeoutMs).toBe(20_000);
+    expect(envConfig.publisherMaxAttempts).toBe(4);
+  });
+
   it("keeps non-production shared tokens for local/test use only and parses key rotation", () => {
     const config = createControlPlaneConfig({
       databaseUrl: "postgres://user:pass@127.0.0.1:5432/aac",

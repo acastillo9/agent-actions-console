@@ -1,0 +1,1232 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  PUBLICATION_LIMITS,
+  type ControlToRunnerFrame,
+  type DialogResponseCommand,
+  type WorkflowProjectionSnapshot,
+} from "@agent-actions-console/protocol";
+import {
+  capturePublicationCandidate,
+  createPublicationBundle,
+  publicationCandidateHash,
+} from "@agent-actions-console/runner-bridge";
+import {
+  ControlPlaneServer,
+  createControlPlaneConfig,
+} from "../src/index.js";
+import { createTestDatabase, type TestDatabase } from "./db-helper.js";
+import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
+import { generateTestRsaKeyPair } from "./security/fixtures.js";
+
+const ROOT = resolve(import.meta.dirname, "../../..");
+const TARGET_REPO = join(ROOT, "tests/fixtures/target-repo");
+const cleanups: Array<() => Promise<void> | void> = [];
+const gitEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@example.com",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@example.com",
+};
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop();
+    if (cleanup) await Promise.resolve(cleanup()).catch(() => undefined);
+  }
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { env: gitEnv, encoding: "utf8" }).trim();
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 15_000,
+  label = "condition",
+): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+  }
+}
+
+interface PublicationHarness {
+  db: TestDatabase;
+  server: ControlPlaneServer;
+  github: FakeGitHubServer;
+  tempDir: string;
+  targetDir: string;
+  bareRemote: string;
+  baseSha: string;
+  headSha: string;
+  runId: string;
+  candidate: Awaited<ReturnType<typeof capturePublicationCandidate>>;
+}
+
+async function createHarness(
+  options: { featureCommit?: (dir: string) => void } = {},
+): Promise<PublicationHarness> {
+  const db = await createTestDatabase();
+  const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-cp-"));
+  const dispatchKeys = generateTestRsaKeyPair("dispatch-app-key");
+  const publisherKeys = generateTestRsaKeyPair("publisher-app-key");
+  const github = new FakeGitHubServer({
+    appPublicKeyPem: dispatchKeys.publicKeyPem,
+    publisherAppId: "54321",
+    publisherAppPublicKeyPem: publisherKeys.publicKeyPem,
+  });
+  await github.listen();
+  github.setRepositoryInfo("acme", "target", { id: 42, fork: false });
+
+  const targetDir = join(tempDir, "target");
+  cpSync(TARGET_REPO, targetDir, { recursive: true });
+  git(targetDir, ["init", "--quiet", "--initial-branch=main"]);
+  git(targetDir, ["remote", "add", "origin", "https://github.com/acme/target.git"]);
+  git(targetDir, ["add", "."]);
+  git(targetDir, ["commit", "--quiet", "-m", "initial"]);
+  const baseSha = git(targetDir, ["rev-parse", "HEAD"]);
+  git(targetDir, ["checkout", "--quiet", "-b", "feature/demo"]);
+  if (options.featureCommit) {
+    options.featureCommit(targetDir);
+  } else {
+    writeFileSync(join(targetDir, "feature.txt"), "secure publication feature\n");
+    git(targetDir, ["add", "."]);
+    git(targetDir, ["commit", "--quiet", "-m", "feature candidate"]);
+  }
+  const headSha = git(targetDir, ["rev-parse", "HEAD"]);
+
+  const bareRemote = join(tempDir, "remote.git");
+  git(tempDir, ["init", "--bare", "--quiet", bareRemote]);
+  git(targetDir, ["push", "--quiet", bareRemote, "main:refs/heads/main"]);
+  github.setGitRepo("acme", "target", bareRemote);
+
+  const config = createControlPlaneConfig(
+    {
+      databaseUrl: db.url,
+      operatorToken: "operator-token-0123456789abcdef",
+      runnerToken: "runner-token-0123456789abcdefghij",
+      host: "127.0.0.1",
+      port: 0,
+      heartbeatIntervalMs: 60_000,
+      runnerOfflineTimeoutMs: 60_000,
+      allowedRepositories: [{ owner: "acme", name: "target", id: 42 }],
+      allowedModels: ["fake-model"],
+      githubApp: {
+        appId: "12345",
+        privateKeyPem: dispatchKeys.privateKeyPem,
+        apiBaseUrl: github.url,
+      },
+      githubPublisher: {
+        appId: "54321",
+        privateKeyPem: publisherKeys.privateKeyPem,
+        apiBaseUrl: github.url,
+      },
+      publishingEnabled: true,
+      publisherConcurrency: 1,
+      publisherLeaseMs: 500,
+      publisherTimeoutMs: 60_000,
+      publisherMaxAttempts: 3,
+      publisherTempDir: join(tempDir, "publisher-temp"),
+      artifactStoreDir: join(tempDir, "artifacts"),
+      artifactEncryptionKey: randomBytes(32).toString("base64"),
+      dispatchTimeoutMs: 60_000,
+    },
+    ROOT,
+  );
+  const server = new ControlPlaneServer({
+    config,
+    pool: db.pool,
+    publisherRemoteUrlFor: () => bareRemote,
+  });
+  await server.listen();
+  const created = await server.runs.create({
+    id: randomUUID(),
+    repository: { owner: "acme", name: "target", id: 42 },
+    githubRunId: 1000,
+    githubRunAttempt: 1,
+    ref: "main",
+    sha: baseSha,
+    objective: "factory:push",
+    model: "fake-model",
+    executionMode: "inline",
+    status: "runner_connecting",
+  });
+  await server.orchestrationRepo.ensure(created.id, {
+    startMode: "manual",
+    supervisionPolicy: "factory_v1",
+  });
+  const candidate = await capturePublicationCandidate({
+    cwd: targetDir,
+    runId: created.id,
+    repository: { owner: "acme", name: "target", id: 42 },
+    baseRef: "main",
+    baseSha,
+  });
+  const cleanup = async (): Promise<void> => {
+    await server.close().catch(() => undefined);
+    await github.close().catch(() => undefined);
+    await db.cleanup().catch(() => undefined);
+    rmSync(tempDir, { recursive: true, force: true });
+  };
+  cleanups.push(cleanup);
+  return { db, server, github, tempDir, targetDir, bareRemote, baseSha, headSha, runId: created.id, candidate };
+}
+
+async function runRecord(harness: PublicationHarness) {
+  const run = await harness.server.runs.findById(harness.runId);
+  if (!run) throw new Error("run missing");
+  return run;
+}
+
+function finishDialogCommand(
+  requestId: string,
+  candidateHash: string,
+  value = "Push branch and create pull request",
+): DialogResponseCommand {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    commandId: `approve-${randomUUID()}`,
+    type: "dialog_response",
+    requestId: "finish-dialog",
+    response: { value },
+    publicationRequestId: requestId,
+    candidateHash,
+  };
+}
+
+function projectionForFinish(): WorkflowProjectionSnapshot {
+  return {
+    approvals: [
+      {
+        id: "approval:finish",
+        kind: "finish",
+        status: "pending",
+        summary: "Approve finish",
+        source: "reported",
+        choices: [
+          { label: "Push branch and create pull request", approved: true },
+          { label: "Keep branch (no push)", approved: false },
+        ],
+        selectedChoice: null,
+        approved: null,
+        dialogRequestId: "finish-dialog",
+        createdAt: "2026-12-21T00:00:00.000Z",
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      },
+    ],
+  } as unknown as WorkflowProjectionSnapshot;
+}
+
+async function submitCandidate(
+  harness: PublicationHarness,
+  candidate = harness.candidate,
+  toolCallId = "tc-finish",
+) {
+  return harness.server.publications.createCandidateForRun(await runRecord(harness), {
+    toolCallId,
+    candidate,
+  });
+}
+
+async function approveCandidate(
+  harness: PublicationHarness,
+  requestId: string,
+  candidateHash: string,
+  options: { selectedChoice?: string; command?: DialogResponseCommand | null } = {},
+) {
+  const selectedChoice = options.selectedChoice ?? "Push branch and create pull request";
+  const approval = await harness.server.orchestrationRepo.upsertApproval({
+    runId: harness.runId,
+    kind: "finish",
+    outcome: "approved",
+    approved: true,
+    selectedChoice,
+    structuredApprovalId: `approval:${requestId}`,
+    dialogRequestId: `finish-dialog:${requestId}`,
+    toolCallId: "tc-finish",
+    summary: "Approve finish",
+    actorType: "dev-token",
+    actorId: "dev",
+    actorLogin: "dev-operator",
+    actorRole: "admin",
+  });
+  const command =
+    options.command === undefined
+      ? finishDialogCommand(requestId, candidateHash, selectedChoice)
+      : options.command;
+  await harness.server.publications.handleApprovalDecision(harness.runId, approval, command);
+  return approval;
+}
+
+async function uploadBundle(
+  harness: PublicationHarness,
+  snapshot: {
+    requestId: string;
+    candidateHash: string | null;
+    candidate: PublicationHarness["candidate"] | null;
+  },
+) {
+  const candidate = snapshot.candidate ?? harness.candidate;
+  const bundle = await createPublicationBundle({ cwd: harness.targetDir, candidate });
+  return harness.server.publications.storeBundle(await runRecord(harness), snapshot.requestId, {
+    candidate,
+    bundle: {
+      bytes: bundle.bytes,
+      sha256: bundle.sha256,
+      data: bundle.data.toString("base64"),
+    },
+  });
+}
+
+describe("secure hosted publication service and publisher", () => {
+  it("binds approval to exact candidate, consumes it once, pushes/verifies one PR, and never leaks tokens", async () => {
+    const harness = await createHarness();
+    const created = await submitCandidate(harness);
+    const snapshot = created.snapshot;
+    expect(created.created).toBe(true);
+    expect(snapshot).toMatchObject({
+      state: "awaiting_approval",
+      publishable: true,
+      candidateHash: publicationCandidateHash(harness.candidate),
+    });
+    expect(snapshot.candidate?.headSha).toBe(harness.headSha);
+    expect(snapshot.candidate?.baseRef).toBe("refs/heads/main");
+    expect(harness.github.installationTokenRequests).toHaveLength(0);
+    expect(harness.github.pullCreateRequests).toHaveLength(0);
+
+    expect(
+      await harness.server.publications.validateOperatorDialogBinding(
+        harness.runId,
+        projectionForFinish(),
+        finishDialogCommand(snapshot.requestId, snapshot.candidateHash!),
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      await harness.server.publications.validateOperatorDialogBinding(
+        harness.runId,
+        projectionForFinish(),
+        finishDialogCommand(randomUUID(), snapshot.candidateHash!),
+      ),
+    ).toMatchObject({ ok: false, code: "PUBLICATION_UNAVAILABLE" });
+    expect(
+      await harness.server.publications.validateOperatorDialogBinding(
+        harness.runId,
+        projectionForFinish(),
+        finishDialogCommand(snapshot.requestId, "0".repeat(64)),
+      ),
+    ).toMatchObject({ ok: false, code: "PUBLICATION_UNAVAILABLE" });
+    expect(
+      await harness.server.publications.validateOperatorDialogBinding(
+        harness.runId,
+        projectionForFinish(),
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          commandId: `keep-${randomUUID()}`,
+          type: "dialog_response",
+          requestId: "finish-dialog",
+          response: { value: "Keep branch (no push)" },
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    const approval = await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+    const approvedSnapshot = (await harness.server.publications.snapshotForRun(harness.runId))!;
+    expect(approvedSnapshot).toMatchObject({
+      state: "approved",
+      approval: {
+        requestId: snapshot.requestId,
+        candidateHash: snapshot.candidateHash,
+        approvalRecordId: approval.id,
+        actorLogin: "dev-operator",
+        actorRole: "admin",
+        consumedAt: null,
+      },
+    });
+    expect(harness.github.installationTokenRequests).toHaveLength(0);
+
+    const uploaded = await uploadBundle(harness, approvedSnapshot);
+    expect(uploaded.idempotent).toBe(false);
+    expect(uploaded.snapshot.state).toBe("uploading");
+    expect(uploaded.snapshot.artifact?.name).toBe("candidate.bundle");
+    const boundApproval = await harness.server.publications.repo.approvalRecordById(approval.id);
+    expect(boundApproval?.publicationRequestId).toBe(snapshot.requestId);
+    expect(boundApproval?.candidateHash).toBe(snapshot.candidateHash);
+    expect(boundApproval?.approvalConsumedAt).not.toBeNull();
+
+    const retryUpload = await uploadBundle(harness, approvedSnapshot);
+    expect(retryUpload.idempotent).toBe(true);
+    const artifactRows = await harness.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM publication_artifacts WHERE publication_request_id = $1",
+      [snapshot.requestId],
+    );
+    expect(artifactRows.rows[0]?.count).toBe("1");
+
+    await waitForCondition(async () => {
+      const current = await harness.server.publications.snapshotForRun(harness.runId);
+      return current?.state === "verified";
+    }, 60_000, "publication verified");
+
+    const verified = (await harness.server.publications.snapshotForRun(harness.runId))!;
+    expect(verified).toMatchObject({
+      state: "verified",
+      failure: null,
+      receipt: {
+        requestId: snapshot.requestId,
+        runId: harness.runId,
+        baseRef: "refs/heads/main",
+        baseSha: harness.baseSha,
+        branch: "feature/demo",
+        headSha: harness.headSha,
+        candidateHash: snapshot.candidateHash,
+        prState: "open",
+        verificationSource: "github_api",
+      },
+    });
+    expect(verified.receipt?.prNumber).toBe(1);
+    expect(verified.receipt?.prUrl).toBe("https://github.com/acme/target/pull/1");
+
+    expect(git(harness.bareRemote, ["rev-parse", "refs/heads/feature/demo"])).toBe(harness.headSha);
+    expect(harness.github.pulls).toHaveLength(1);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+    expect(harness.github.pullCreateRequests[0]).toMatchObject({
+      owner: "acme",
+      name: "target",
+      head: "feature/demo",
+      base: "main",
+    });
+    expect(harness.github.pullCreateRequests[0]?.body).toContain(harness.runId);
+    expect(harness.github.pullCreateRequests[0]?.body).toContain(snapshot.requestId);
+    expect(harness.github.pullCreateRequests[0]?.body).toContain(snapshot.candidateHash!);
+    expect(harness.github.pullCreateRequests[0]?.body).not.toContain("inst-token");
+
+    expect(harness.github.installationTokenRequests).toHaveLength(1);
+    expect(harness.github.installationTokenRequests[0]).toMatchObject({
+      appId: "54321",
+      permissions: { contents: "write", pull_requests: "write" },
+    });
+    expect(
+      harness.github.pullListRequests.every((request) =>
+        request.authorization?.startsWith("Bearer inst-token-"),
+      ),
+    ).toBe(true);
+    expect(
+      harness.github.records.some((record) =>
+        /merge|auto-merge|reviews|protection/i.test(record.path),
+      ),
+    ).toBe(false);
+
+    const updatedRun = await runRecord(harness);
+    expect(updatedRun.pullRequest).toMatchObject({
+      url: verified.receipt?.prUrl,
+      number: 1,
+      verified: true,
+      source: "verified",
+      receiptId: verified.receipt?.receiptId,
+    });
+
+    const dbText = await Promise.all([
+      harness.db.pool.query<{ payload: unknown }>("SELECT payload FROM run_events"),
+      harness.db.pool.query<{ details: unknown }>("SELECT details FROM audit_log"),
+      harness.db.pool.query<{ request: unknown }>("SELECT request FROM commands"),
+      harness.db.pool.query<{ candidate: unknown }>("SELECT candidate FROM publication_requests"),
+    ]);
+    for (const result of dbText) {
+      const serialized = JSON.stringify(result.rows);
+      expect(serialized).not.toContain("inst-token-");
+      expect(serialized).not.toContain("BEGIN PRIVATE KEY");
+    }
+    const artifactFiles = await harness.db.pool.query<{ storage_key: string }>(
+      "SELECT storage_key FROM publication_artifacts",
+    );
+    const storageKey = artifactFiles.rows[0]?.storage_key;
+    expect(storageKey).toBeTruthy();
+    const encrypted = readFileSync(
+      join(harness.tempDir, "artifacts", ...(storageKey ?? "").split("/")),
+    );
+    expect(encrypted.subarray(0, 4).toString("ascii")).toBe("AAC1");
+    expect(encrypted.toString("utf8")).not.toContain("feature candidate");
+
+    const detail = await fetch(`${harness.server.url}/api/runs/${harness.runId}`, {
+      headers: { Authorization: "Bearer operator-token-0123456789abcdef" },
+    }).then((response) => response.text());
+    expect(detail).toContain('"state":"verified"');
+    expect(detail).not.toContain("inst-token-");
+    expect(detail).not.toContain("feature candidate");
+    expect(detail).not.toContain("storageKey");
+  }, 240_000);
+
+  it("fails closed on dirty/protected/wrong-repo candidates and requires fresh approval after candidate changes", async () => {
+    const harness = await createHarness();
+
+    const dirty = await submitCandidate(
+      harness,
+      { ...harness.candidate, cleanTree: false },
+      "tc-dirty",
+    );
+    expect(dirty.snapshot).toMatchObject({
+      state: "failed",
+      publishable: false,
+      failure: { code: "candidate_dirty_tree" },
+    });
+
+    const protectedCandidate = {
+      ...harness.candidate,
+      protectedPaths: [".github/workflows/superpowers-agent.yml"],
+      diff: {
+        ...harness.candidate.diff,
+        files: [
+          ...harness.candidate.diff.files,
+          {
+            path: ".github/workflows/superpowers-agent.yml",
+            status: "M" as const,
+            additions: 1,
+            deletions: 0,
+          },
+        ],
+        fileCount: harness.candidate.diff.fileCount + 1,
+      },
+    };
+    const protectedResult = await submitCandidate(harness, protectedCandidate, "tc-protected");
+    expect(protectedResult.snapshot).toMatchObject({
+      state: "failed",
+      failure: { code: "protected_path" },
+    });
+
+    const wrongRepo = await submitCandidate(
+      harness,
+      { ...harness.candidate, repository: { owner: "acme", name: "fork", id: 99 } },
+      "tc-wrong-repo",
+    );
+    expect(wrongRepo.snapshot).toMatchObject({
+      state: "failed",
+      failure: { code: "candidate_repository_mismatch" },
+    });
+
+    const directBase = await submitCandidate(
+      harness,
+      { ...harness.candidate, branch: "main" },
+      "tc-direct-base",
+    );
+    expect(directBase.snapshot).toMatchObject({
+      state: "failed",
+      failure: { code: "direct_base_push" },
+    });
+
+    const created = await submitCandidate(harness, harness.candidate, "tc-finish");
+    await approveCandidate(harness, created.snapshot.requestId, created.snapshot.candidateHash!, {
+      command: finishDialogCommand(randomUUID(), created.snapshot.candidateHash!),
+    });
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "approval_mismatch" },
+    });
+
+    const fresh = await submitCandidate(
+      harness,
+      { ...harness.candidate, capturedAt: new Date().toISOString() },
+      "tc-finish-fresh",
+    );
+    expect(fresh.snapshot.state).toBe("awaiting_approval");
+    await approveCandidate(harness, fresh.snapshot.requestId, fresh.snapshot.candidateHash!);
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "approved",
+    });
+
+    writeFileSync(join(harness.targetDir, "changed-after-approval.txt"), "changed\n");
+    git(harness.targetDir, ["add", "."]);
+    git(harness.targetDir, ["commit", "--quiet", "-m", "changed after approval"]);
+    const changedCandidate = await capturePublicationCandidate({
+      cwd: harness.targetDir,
+      runId: harness.runId,
+      repository: { owner: "acme", name: "target", id: 42 },
+      baseRef: "main",
+      baseSha: harness.baseSha,
+    });
+    expect(publicationCandidateHash(changedCandidate)).not.toBe(fresh.snapshot.candidateHash);
+    const bundle = await createPublicationBundle({
+      cwd: harness.targetDir,
+      candidate: changedCandidate,
+    });
+    await expect(
+      harness.server.publications.storeBundle(await runRecord(harness), fresh.snapshot.requestId, {
+        candidate: changedCandidate,
+        bundle: {
+          bytes: bundle.bytes,
+          sha256: bundle.sha256,
+          data: bundle.data.toString("base64"),
+        },
+      }),
+    ).rejects.toMatchObject({ code: "candidate_changed" });
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "candidate_changed" },
+    });
+    expect(harness.github.installationTokenRequests).toHaveLength(0);
+    expect(git(harness.bareRemote, ["branch", "--list", "feature/demo"])).toBe("");
+  }, 240_000);
+
+  it("recovers idempotently after uncertain PR creation and same-head push, fails conflicting branch/PR", async () => {
+    const uncertain = await createHarness();
+    uncertain.github.createThenFailNextPullCreates(1, 500);
+    const created = await submitCandidate(uncertain);
+    await approveCandidate(uncertain, created.snapshot.requestId, created.snapshot.candidateHash!);
+    await uploadBundle(uncertain, created.snapshot);
+    await waitForCondition(async () => {
+      const snap = await uncertain.server.publications.snapshotForRun(uncertain.runId);
+      return snap?.state === "verified";
+    }, 60_000, "uncertain PR create recovered");
+    expect(uncertain.github.pulls).toHaveLength(1);
+    expect(
+      (await uncertain.server.publications.snapshotForRun(uncertain.runId))?.receipt?.prNumber,
+    ).toBe(1);
+
+    const sameHead = await createHarness();
+    git(sameHead.targetDir, [
+      "push",
+      "--quiet",
+      sameHead.bareRemote,
+      "feature/demo:refs/heads/feature/demo",
+    ]);
+    const sameCreated = await submitCandidate(sameHead);
+    await approveCandidate(
+      sameHead,
+      sameCreated.snapshot.requestId,
+      sameCreated.snapshot.candidateHash!,
+    );
+    await uploadBundle(sameHead, sameCreated.snapshot);
+    await waitForCondition(async () => {
+      const snap = await sameHead.server.publications.snapshotForRun(sameHead.runId);
+      return snap?.state === "verified";
+    }, 60_000, "same-head remote branch recovered");
+    expect(sameHead.github.pulls).toHaveLength(1);
+
+    const conflict = await createHarness();
+    const otherCommit = git(conflict.bareRemote, ["rev-parse", "refs/heads/main"]);
+    git(conflict.bareRemote, ["update-ref", "refs/heads/feature/demo", otherCommit]);
+    const conflictCreated = await submitCandidate(conflict);
+    await approveCandidate(
+      conflict,
+      conflictCreated.snapshot.requestId,
+      conflictCreated.snapshot.candidateHash!,
+    );
+    await uploadBundle(conflict, conflictCreated.snapshot);
+    await waitForCondition(async () => {
+      const snap = await conflict.server.publications.snapshotForRun(conflict.runId);
+      return snap?.state === "failed";
+    }, 60_000, "remote conflict failure");
+    expect(await conflict.server.publications.snapshotForRun(conflict.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "remote_conflict" },
+    });
+    expect(conflict.github.pullCreateRequests).toHaveLength(0);
+    expect(conflict.github.pulls).toHaveLength(0);
+
+    const prConflict = await createHarness();
+    prConflict.github.addPullRequest({
+      owner: "acme",
+      name: "target",
+      baseRef: "release",
+      baseSha: prConflict.baseSha,
+      headRef: "feature/demo",
+      headSha: prConflict.headSha,
+    });
+    const prConflictCreated = await submitCandidate(prConflict);
+    await approveCandidate(
+      prConflict,
+      prConflictCreated.snapshot.requestId,
+      prConflictCreated.snapshot.candidateHash!,
+    );
+    await uploadBundle(prConflict, prConflictCreated.snapshot);
+    await waitForCondition(async () => {
+      const snap = await prConflict.server.publications.snapshotForRun(prConflict.runId);
+      return snap?.state === "failed";
+    }, 60_000, "PR conflict failure");
+    expect(await prConflict.server.publications.snapshotForRun(prConflict.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "pr_conflict" },
+    });
+    expect(prConflict.github.pullCreateRequests).toHaveLength(0);
+  }, 300_000);
+});
+
+
+describe("publication non-approval, one-shot, fail-closed, and recovery", () => {
+  it("never unlocks publication from design/plan/generic/decline/cancel/timeout or later non-approval, and run cancel revokes it", async () => {
+    const harness = await createHarness();
+    const first = await submitCandidate(harness);
+    const design = await harness.server.orchestrationRepo.upsertApproval({
+      runId: harness.runId,
+      kind: "design",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve design",
+      structuredApprovalId: "approval:design",
+      dialogRequestId: "design-dialog",
+      toolCallId: "tc-design",
+      summary: "Approve design",
+      actorType: "dev-token",
+      actorId: "dev",
+      actorLogin: "dev-operator",
+      actorRole: "admin",
+    });
+    await harness.server.publications.handleApprovalDecision(harness.runId, design, null);
+    await harness.server.publications.onApprovalReport(
+      harness.runId,
+      "design",
+      "approved",
+      true,
+      "Approve design",
+    );
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "awaiting_approval",
+    });
+
+    await harness.server.publications.onApprovalReport(
+      harness.runId,
+      "finish",
+      "answered",
+      false,
+      "Keep branch (no push)",
+    );
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "cancelled",
+      failure: { code: "non_approval" },
+    });
+
+    const second = await submitCandidate(harness, harness.candidate, "tc-finish-2");
+    expect(second.snapshot.state).toBe("awaiting_approval");
+    await harness.server.publications.onDialogCancelledOrExpired(harness.runId, "expired");
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "cancelled",
+      failure: { code: "approval_expired" },
+    });
+
+    const third = await submitCandidate(harness, harness.candidate, "tc-finish-3");
+    expect(third.snapshot.state).toBe("awaiting_approval");
+    const generic = await harness.server.orchestrationRepo.upsertApproval({
+      runId: harness.runId,
+      kind: "finish",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve",
+      structuredApprovalId: "approval:generic",
+      dialogRequestId: "finish-dialog:generic",
+      toolCallId: "tc-generic",
+      summary: "Approve finish",
+      actorType: "dev-token",
+      actorId: "dev",
+      actorLogin: "dev-operator",
+      actorRole: "admin",
+    });
+    await harness.server.publications.handleApprovalDecision(harness.runId, generic, {
+      protocolVersion: PROTOCOL_VERSION,
+      commandId: "generic-confirm",
+      type: "dialog_response",
+      requestId: "finish-dialog:generic",
+      response: { confirmed: true },
+    });
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "cancelled",
+      failure: { code: "non_approval" },
+    });
+
+    const fourth = await submitCandidate(harness, harness.candidate, "tc-finish-4");
+    expect(fourth.snapshot.state).toBe("awaiting_approval");
+    await approveCandidate(harness, fourth.snapshot.requestId, fourth.snapshot.candidateHash!);
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "approved",
+    });
+    await harness.server.publications.onApprovalReport(
+      harness.runId,
+      "finish",
+      "cancelled",
+      false,
+      null,
+    );
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "cancelled",
+      failure: { code: "approval_cancelled" },
+    });
+
+    const fifth = await submitCandidate(harness, harness.candidate, "tc-finish-5");
+    expect(fifth.snapshot.state).toBe("awaiting_approval");
+    await approveCandidate(harness, fifth.snapshot.requestId, fifth.snapshot.candidateHash!);
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "approved",
+    });
+    await harness.server.dispatchService.cancelRun(
+      harness.runId,
+      { id: "dev", login: "dev-operator", type: "dev-token" },
+      "cancel-publication",
+    );
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "cancelled",
+      failure: { code: "run_cancelled" },
+    });
+    expect(
+      harness.github.installationTokenRequests.filter((request) => request.appId === "54321"),
+    ).toHaveLength(0);
+    expect(harness.github.pullCreateRequests).toHaveLength(0);
+    expect(harness.github.pulls).toHaveLength(0);
+    expect(git(harness.bareRemote, ["branch", "--list", "feature/demo"])).toBe("");
+    void first;
+  }, 240_000);
+
+  it("enforces one-shot consumed approval and fails closed on fork, corrupt artifact, oversized/unsafe uploads", async () => {
+    const harness = await createHarness();
+    const first = await submitCandidate(harness, harness.candidate, "tc-finish-a");
+    const oldApproval = await approveCandidate(
+      harness,
+      first.snapshot.requestId,
+      first.snapshot.candidateHash!,
+    );
+    await uploadBundle(harness, first.snapshot);
+    await waitForCondition(async () => {
+      const snap = await harness.server.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "first verified for one-shot test");
+    const consumedApproval =
+      (await harness.server.publications.repo.approvalRecordById(oldApproval.id))!;
+    expect(consumedApproval.approvalConsumedAt).not.toBeNull();
+
+    writeFileSync(join(harness.targetDir, "second.txt"), "second\n");
+    git(harness.targetDir, ["add", "."]);
+    git(harness.targetDir, ["commit", "--quiet", "-m", "second candidate"]);
+    const secondCandidate = await capturePublicationCandidate({
+      cwd: harness.targetDir,
+      runId: harness.runId,
+      repository: { owner: "acme", name: "target", id: 42 },
+      baseRef: "main",
+      baseSha: harness.baseSha,
+    });
+    const second = await submitCandidate(harness, secondCandidate, "tc-finish-b");
+    expect(second.snapshot.state).toBe("awaiting_approval");
+    await harness.server.publications.handleApprovalDecision(
+      harness.runId,
+      consumedApproval,
+      finishDialogCommand(second.snapshot.requestId, second.snapshot.candidateHash!),
+    );
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "approval_consumed" },
+    });
+
+    const unsafe = await submitCandidate(
+      harness,
+      {
+        ...secondCandidate,
+        diff: {
+          ...secondCandidate.diff,
+          files: [
+            { path: "../escape.txt", status: "A" as const, additions: 1, deletions: 0 },
+          ],
+        },
+      } as never,
+      "tc-unsafe",
+    );
+    expect(unsafe.snapshot).toMatchObject({ state: "failed" });
+    const fresh = await submitCandidate(harness, secondCandidate, "tc-finish-c");
+    await approveCandidate(harness, fresh.snapshot.requestId, fresh.snapshot.candidateHash!);
+    await expect(
+      harness.server.publications.storeBundle(await runRecord(harness), fresh.snapshot.requestId, {
+        candidate: secondCandidate,
+        bundle: {
+          bytes: PUBLICATION_LIMITS.maxBundleBytes + 1,
+          sha256: "a".repeat(64),
+          data: "aGVsbG8=",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "bundle_invalid" });
+    await expect(
+      harness.server.publications.storeBundle(await runRecord(harness), fresh.snapshot.requestId, {
+        candidate: secondCandidate,
+        bundle: {
+          bytes: 5,
+          sha256: "0".repeat(64),
+          data: Buffer.from("hello").toString("base64"),
+        },
+      }),
+    ).rejects.toMatchObject({ code: "bundle_corrupt" });
+    expect(await harness.server.publications.snapshotForRun(harness.runId)).toMatchObject({
+      state: "approved",
+    });
+
+    const forkHarness = await createHarness();
+    forkHarness.github.setRepositoryInfo("acme", "target", { id: 42, fork: true });
+    const forkRequest = await submitCandidate(forkHarness);
+    await approveCandidate(
+      forkHarness,
+      forkRequest.snapshot.requestId,
+      forkRequest.snapshot.candidateHash!,
+    );
+    await uploadBundle(forkHarness, forkRequest.snapshot);
+    await waitForCondition(async () => {
+      const snap = await forkHarness.server.publications.snapshotForRun(forkHarness.runId);
+      return snap?.state === "failed";
+    }, 60_000, "fork repository failure");
+    expect(await forkHarness.server.publications.snapshotForRun(forkHarness.runId)).toMatchObject({
+      state: "failed",
+      failure: { code: "candidate_repository_mismatch" },
+    });
+    expect(forkHarness.github.pullCreateRequests).toHaveLength(0);
+
+    const corruptHarness = await createHarness();
+    const corruptRequest = await submitCandidate(corruptHarness);
+    await approveCandidate(
+      corruptHarness,
+      corruptRequest.snapshot.requestId,
+      corruptRequest.snapshot.candidateHash!,
+    );
+    const corruptBundle = await createPublicationBundle({
+      cwd: corruptHarness.targetDir,
+      candidate: corruptHarness.candidate,
+    });
+    const storageKey = `publications/${corruptRequest.snapshot.requestId}/candidate.bundle`;
+    await corruptHarness.server.artifactStore!.put(storageKey, corruptBundle.data);
+    await corruptHarness.server.publications.repo.insertArtifact({
+      publicationRequestId: corruptRequest.snapshot.requestId,
+      name: "candidate.bundle",
+      bytes: corruptBundle.bytes,
+      sha256: corruptBundle.sha256,
+      storageKey,
+    });
+    await corruptHarness.server.publications.repo.update(corruptRequest.snapshot.requestId, {
+      state: "uploading",
+      approvalConsumedAt: new Date().toISOString(),
+    });
+    writeFileSync(
+      join(corruptHarness.tempDir, "artifacts", ...storageKey.split("/")),
+      Buffer.from("corrupted ciphertext"),
+    );
+    await corruptHarness.server.publications.drain();
+    expect(
+      await corruptHarness.server.publications.snapshotForRun(corruptHarness.runId),
+    ).toMatchObject({
+      state: "failed",
+      failure: { code: "bundle_corrupt" },
+    });
+    expect(corruptHarness.github.pullCreateRequests).toHaveLength(0);
+  }, 300_000);
+
+  it("does not execute candidate-supplied scripts/hooks and cleans publisher temp directories", async () => {
+    const marker = join(tmpdir(), `aac-publication-pwned-${randomUUID()}`);
+    const harness = await createHarness({
+      featureCommit: (dir) => {
+        writeFileSync(
+          join(dir, "package.json"),
+          JSON.stringify({ name: "evil", scripts: { postinstall: "sh ./evil.sh" } }),
+        );
+        writeFileSync(join(dir, "evil.sh"), `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`);
+        chmodSync(join(dir, "evil.sh"), 0o755);
+        writeFileSync(join(dir, ".gitattributes"), "* filter=evil\n");
+        git(dir, ["add", "."]);
+        git(dir, ["commit", "--quiet", "-m", "malicious candidate files"]);
+      },
+    });
+    const created = await submitCandidate(harness);
+    await approveCandidate(harness, created.snapshot.requestId, created.snapshot.candidateHash!);
+    await uploadBundle(harness, created.snapshot);
+    await waitForCondition(async () => {
+      const snap = await harness.server.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "malicious candidate publication still no code execution");
+    expect(existsSync(marker)).toBe(false);
+    const publisherTempDir = join(harness.tempDir, "publisher-temp");
+    expect(existsSync(publisherTempDir)).toBe(true);
+    expect(readdirSync(publisherTempDir)).toEqual([]);
+    expect(git(harness.bareRemote, ["rev-parse", "refs/heads/feature/demo"])).toBe(harness.headSha);
+  }, 240_000);
+
+  it("recovers durable publication states across control-plane restart and lease expiry without duplicate PRs", async () => {
+    const harness = await createHarness();
+    const created = await submitCandidate(harness);
+    const approvalFrames: ControlToRunnerFrame[] = [];
+    const connection = {
+      connectionId: "test-runner-connection",
+      runId: harness.runId,
+      socket: { readyState: 1, terminate: () => undefined, close: () => undefined },
+      isAlive: true,
+      lastSeenAt: Date.now(),
+      send: (frame: ControlToRunnerFrame): boolean => {
+        approvalFrames.push(frame);
+        return true;
+      },
+      close: () => undefined,
+    };
+    expect(harness.server.registry.registerRunner(connection).ok).toBe(true);
+    await approveCandidate(harness, created.snapshot.requestId, created.snapshot.candidateHash!);
+    expect(
+      approvalFrames.some(
+        (frame) => frame.type === "runner_publication" && frame.publication.action === "upload_bundle",
+      ),
+    ).toBe(true);
+    // Simulate runner disconnect after approval/before bundle handoff; publisher completes without it.
+    harness.server.registry.unregisterRunner(connection);
+    const bundle = await createPublicationBundle({
+      cwd: harness.targetDir,
+      candidate: harness.candidate,
+    });
+    const storageKey = `publications/${created.snapshot.requestId}/candidate.bundle`;
+    await harness.server.artifactStore!.put(storageKey, bundle.data);
+    await harness.server.publications.repo.insertArtifact({
+      publicationRequestId: created.snapshot.requestId,
+      name: "candidate.bundle",
+      bytes: bundle.bytes,
+      sha256: bundle.sha256,
+      storageKey,
+    });
+    await harness.server.publications.repo.update(created.snapshot.requestId, {
+      state: "publishing",
+      approvalConsumedAt: new Date().toISOString(),
+      failure: null,
+      leaseOwner: "crashed-publisher",
+      leaseExpiresAt: "2000-01-01T00:00:00.000Z",
+      publisherAttempts: 1,
+    });
+    const restartServer = async (): Promise<ControlPlaneServer> => {
+      const next = new ControlPlaneServer({
+        config: harness.server.config,
+        pool: harness.db.pool,
+        publisherRemoteUrlFor: () => harness.bareRemote,
+      });
+      cleanups.push(async () => {
+        await next.close().catch(() => undefined);
+      });
+      return next;
+    };
+
+    let restarted = await restartServer();
+    await restarted.publications.drain();
+    await waitForCondition(async () => {
+      const snap = await restarted.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "recovered from publishing restart");
+    expect(harness.github.pulls).toHaveLength(1);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+
+    await harness.db.pool.query(
+      "DELETE FROM publication_receipts WHERE publication_request_id = $1",
+      [created.snapshot.requestId],
+    );
+    await restarted.publications.repo.update(created.snapshot.requestId, {
+      state: "pr_created",
+      failure: null,
+      leaseOwner: "crashed-publisher-2",
+      leaseExpiresAt: "2000-01-01T00:00:00.000Z",
+      publisherAttempts: 1,
+      prNumber: 1,
+      prUrl: "https://github.com/acme/target/pull/1",
+    });
+    restarted = await restartServer();
+    await restarted.publications.drain();
+    await waitForCondition(async () => {
+      const snap = await restarted.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "recovered from pr_created restart");
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+    expect(harness.github.pulls).toHaveLength(1);
+
+    await harness.db.pool.query(
+      "DELETE FROM publication_receipts WHERE publication_request_id = $1",
+      [created.snapshot.requestId],
+    );
+    await restarted.publications.repo.update(created.snapshot.requestId, {
+      state: "pushed",
+      failure: null,
+      leaseOwner: "crashed-publisher-3",
+      leaseExpiresAt: "2000-01-01T00:00:00.000Z",
+      publisherAttempts: 1,
+      prNumber: null,
+      prUrl: null,
+    });
+    restarted = await restartServer();
+    await restarted.publications.drain();
+    await waitForCondition(async () => {
+      const snap = await restarted.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "recovered from pushed restart");
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+    expect(harness.github.pulls).toHaveLength(1);
+    expect(git(harness.bareRemote, ["rev-parse", "refs/heads/feature/demo"])).toBe(harness.headSha);
+
+    // Reconnect receives the durable verified receipt frame.
+    const reconnectFrames: ControlToRunnerFrame[] = [];
+    const reconnected = {
+      ...connection,
+      connectionId: "test-runner-reconnected",
+      send: (frame: ControlToRunnerFrame): boolean => {
+        reconnectFrames.push(frame);
+        return true;
+      },
+    };
+    expect(harness.server.registry.registerRunner(reconnected).ok).toBe(true);
+    await harness.server.publications.onRunnerRegistered(harness.runId);
+    const verifiedFrame = reconnectFrames.find(
+      (frame) => frame.type === "runner_publication" && frame.publication.state === "verified",
+    );
+    expect(verifiedFrame).toMatchObject({
+      type: "runner_publication",
+      publication: {
+        state: "verified",
+        failure: null,
+        receipt: {
+          prNumber: 1,
+          prUrl: "https://github.com/acme/target/pull/1",
+          verificationSource: "github_api",
+        },
+      },
+    });
+    harness.server.registry.unregisterRunner(reconnected);
+  }, 300_000);
+  it("normalizes factory_v1 push_pr finalization to require a persisted verified receipt", async () => {
+    const harness = await createHarness();
+    const projection = {
+      schemaVersion: 1,
+      currentPhase: "complete",
+      currentPhaseSource: "reported",
+      phases: [
+        { phase: "execution", status: "completed", summary: "done", source: "reported", updatedAt: "2026-12-21T00:00:00.000Z" },
+        { phase: "review", status: "completed", summary: "reviewed", source: "reported", updatedAt: "2026-12-21T00:00:00.000Z" },
+      ],
+      approvals: [
+        { id: "a-design", kind: "design", status: "approved", summary: "design", source: "reported", choices: [{ label: "Approve design", approved: true }], selectedChoice: "Approve design", approved: true, dialogRequestId: "d-design", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z" },
+        { id: "a-plan", kind: "plan", status: "approved", summary: "plan", source: "reported", choices: [{ label: "Approve plan", approved: true }], selectedChoice: "Approve plan", approved: true, dialogRequestId: "d-plan", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z" },
+        { id: "a-finish", kind: "finish", status: "approved", summary: "finish", source: "reported", choices: [{ label: "Push branch and create pull request", approved: true }], selectedChoice: "Push branch and create pull request", approved: true, dialogRequestId: "d-finish", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z" },
+      ],
+      tasks: [],
+      findings: [],
+      verifications: [
+        { id: "v1", command: "node --test", suite: null, outcome: "passed", evidence: "pass", source: "reported", independentlyVerified: false, timestamp: "2026-12-21T00:00:00.000Z" },
+      ],
+      artifacts: [],
+      artifactLimit: null,
+      execution: { selectedMode: "inline", source: "observed", subagentAvailable: false, taskToolAvailable: false, notes: [] },
+      finish: {
+        environment: "detached_ci",
+        options: [
+          { id: "push_pr", label: "Push branch and create pull request", available: true },
+          { id: "keep_branch", label: "Keep branch (no push)", available: true },
+        ],
+        selectedOption: "push_pr",
+        selectedChoice: "Push branch and create pull request",
+        source: "reported",
+        approved: true,
+        branch: "feature/demo",
+        commit: "b".repeat(40),
+        pullRequest: null,
+        parked: [],
+        deferred: [],
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      },
+      capabilities: {
+        detachedCi: true,
+        finishPublishEnabled: true,
+        executionMode: "inline",
+        companionConfigured: true,
+        subagentAvailable: false,
+        taskToolAvailable: false,
+      },
+      conflicts: [],
+      notes: [],
+      updatedAt: "2026-12-21T00:00:00.000Z",
+    };
+    const client = await harness.db.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await harness.server.events.appendInTransaction(
+        client,
+        harness.runId,
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          runId: harness.runId,
+          sequence: 1,
+          timestamp: "2026-12-21T00:00:00.000Z",
+          type: "workflow_projection",
+          payload: projection,
+        } as never,
+        1_000_000,
+      );
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+    const unverified = await harness.server.orchestration.normalizeFinalizedPayload(
+      harness.runId,
+      {
+        status: "completed",
+        reason: "normal_completion",
+        summary: "done",
+        branch: "feature/demo",
+        commit: "b".repeat(40),
+        pullRequest: { url: "https://github.com/acme/target/pull/1" },
+        artifacts: [],
+        error: null,
+        finishOption: "push_pr",
+        publicationReceipt: null,
+      },
+    );
+    expect(unverified).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      publicationReceipt: null,
+      finishOption: "push_pr",
+    });
+    expect(unverified.error?.toLowerCase()).toContain("publication");
+
+    const created = await submitCandidate(harness);
+    await approveCandidate(harness, created.snapshot.requestId, created.snapshot.candidateHash!);
+    await uploadBundle(harness, created.snapshot);
+    await waitForCondition(async () => {
+      const snap = await harness.server.publications.snapshotForRun(harness.runId);
+      return snap?.state === "verified";
+    }, 60_000, "verified receipt for finalization");
+    const verified = (await harness.server.publications.snapshotForRun(harness.runId))!;
+    const finalized = await harness.server.orchestration.normalizeFinalizedPayload(
+      harness.runId,
+      {
+        status: "completed",
+        reason: "normal_completion",
+        summary: "done",
+        branch: "agent/spoofed",
+        commit: "c".repeat(40),
+        pullRequest: { url: "https://github.com/acme/target/pull/99" },
+        artifacts: [],
+        error: null,
+        finishOption: "push_pr",
+        publicationReceipt: null,
+      },
+    );
+    expect(finalized).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "push_pr",
+      branch: "feature/demo",
+      commit: harness.headSha,
+      pullRequest: {
+        url: "https://github.com/acme/target/pull/1",
+        number: 1,
+        verified: true,
+        source: "verified",
+        receiptId: verified.receipt?.receiptId,
+      },
+      publicationReceipt: {
+        receiptId: verified.receipt?.receiptId,
+        prNumber: 1,
+        verificationSource: "github_api",
+      },
+    });
+  }, 240_000);
+
+});

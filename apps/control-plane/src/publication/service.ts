@@ -1,0 +1,1589 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  PROTOCOL_VERSION,
+  PUBLICATION_LIMITS,
+  PublicationBundleUploadSchema,
+  PublicationCandidateSchema,
+  PublicationFailureSchema,
+  PublicationRunnerFailureSchema,
+  inferFinishOptionIdFromChoice,
+  isProtectedPublicationBranch,
+  isProtectedPublicationPath,
+  isValidPublicationBranchName,
+  normalizePublicationBaseRef,
+  publicationBaseBranchName,
+  publicationCandidateCanonicalString,
+  type DialogResponseCommand,
+  type FactoryApprovalRecord,
+  type FactoryPublicationState,
+  type PublicationCandidate,
+  type PublicationFailure,
+  type PublicationFailureCode,
+  type PublicationIssue,
+  type PublicationPolicy,
+  type PublicationSnapshot,
+  type PublicationState,
+  type RunnerPublicationUpdate,
+  type RunPullRequestRef,
+  type WorkflowProjectionSnapshot,
+} from "@agent-actions-console/protocol";
+import type { Pool } from "pg";
+import type { EncryptedArtifactStore } from "../artifacts/store.js";
+import type { AuditRepository } from "../audit.js";
+import type { ControlPlaneConfig } from "../config.js";
+import { withTransaction } from "../db/migrations.js";
+import type { EventsRepository } from "../events/repository.js";
+import type { MetricsRegistry } from "../metrics.js";
+import type { OrchestrationRepository } from "../orchestration/repository.js";
+import type { Redactor } from "../redaction.js";
+import type { RunnerConnection, RunRegistry } from "../relay/run-registry.js";
+import type { RunRecord, RunsRepository } from "../runs/repository.js";
+import { publicationError, toPublicationFailure, type PublicationError } from "./errors.js";
+import { PublisherGitHubClient } from "./github.js";
+import { FixedPublisher } from "./publisher.js";
+import {
+  PublicationRepository,
+  toPublicationSnapshot,
+  type PublicationArtifactRecord,
+  type PublicationReceiptRecord,
+  type PublicationRequestRecord,
+} from "./repository.js";
+
+function hashHex(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function candidateHashOf(candidate: PublicationCandidate): string {
+  return hashHex(publicationCandidateCanonicalString(candidate));
+}
+
+function isoNow(now: () => number): string {
+  return new Date(now()).toISOString();
+}
+
+function redactFailure(
+  redactor: Redactor,
+  failure: PublicationFailure,
+): PublicationFailure {
+  return {
+    code: failure.code,
+    message: redactor.redactText(failure.message, PUBLICATION_LIMITS.maxErrorMessageChars),
+    retryable: failure.retryable,
+  };
+}
+
+export interface PublicationServiceDeps {
+  config: ControlPlaneConfig;
+  pool: Pool;
+  runs: RunsRepository;
+  events: EventsRepository;
+  orchestrationRepo: OrchestrationRepository;
+  audit: AuditRepository;
+  redactor: Redactor;
+  metrics: MetricsRegistry;
+  artifactStore: EncryptedArtifactStore | null;
+  registry: RunRegistry;
+  publisherRemoteUrlFor?: (repository: { owner: string; name: string; id: number }) => string;
+  now?: () => number;
+}
+
+export type PublicationBindingCheck =
+  | { ok: true }
+  | { ok: false; code: "PUBLICATION_UNAVAILABLE"; message: string };
+
+export class PublicationService {
+  readonly repo: PublicationRepository;
+  private readonly now: () => number;
+  private readonly publisher: FixedPublisher | null;
+  private readonly workerOwner = `publisher-${randomUUID()}`;
+  private drainPromise: Promise<void> | null = null;
+  private closing = false;
+  private onRunChanged: ((runId: string) => void | Promise<void>) | null = null;
+  private readonly activeJobs = new Set<Promise<void>>();
+
+  constructor(private readonly deps: PublicationServiceDeps) {
+    this.now = deps.now ?? Date.now;
+    this.repo = new PublicationRepository(deps.pool);
+    if (
+      deps.config.publishingEnabled &&
+      deps.config.githubPublisher !== undefined &&
+      deps.artifactStore !== null
+    ) {
+      const github = new PublisherGitHubClient(deps.config.githubPublisher, { now: this.now });
+      this.publisher = new FixedPublisher({
+        config: deps.config,
+        store: deps.artifactStore,
+        github,
+        redactor: deps.redactor,
+        ...(deps.publisherRemoteUrlFor !== undefined
+          ? { remoteUrlFor: deps.publisherRemoteUrlFor }
+          : {}),
+        now: this.now,
+      });
+    } else {
+      this.publisher = null;
+    }
+  }
+
+  get enabled(): boolean {
+    return (
+      this.deps.config.publishingEnabled &&
+      this.deps.config.githubPublisher !== undefined &&
+      this.deps.artifactStore !== null &&
+      this.publisher !== null
+    );
+  }
+
+  setOnRunChanged(callback: (runId: string) => void | Promise<void>): void {
+    this.onRunChanged = callback;
+  }
+
+  private notifyRunChanged(runId: string): void {
+    const callback = this.onRunChanged;
+    if (callback === null) return;
+    void Promise.resolve()
+      .then(() => callback(runId))
+      .catch(() => undefined);
+  }
+
+  async policyForRun(runId: string): Promise<PublicationPolicy> {
+    const record = await this.deps.orchestrationRepo.findByRunId(runId);
+    const supervised = record?.supervisionPolicy === "factory_v1";
+    if (!supervised) {
+      // Legacy/manual runs are not enrolled in hosted secure publication and keep
+      // their existing opt-in finish behavior from the runner configuration.
+      return {
+        hosted: false,
+        publishAvailable: false,
+        completionRequiresPublication: false,
+        reason: "Hosted publication applies only to supervisionPolicy=factory_v1 runs",
+      };
+    }
+    if (!this.deps.config.publishingEnabled) {
+      return {
+        hosted: true,
+        publishAvailable: false,
+        completionRequiresPublication: true,
+        reason: "Secure publication is disabled on this control plane",
+      };
+    }
+    if (this.publisher === null) {
+      return {
+        hosted: true,
+        publishAvailable: false,
+        completionRequiresPublication: true,
+        reason: "Publisher App or encrypted artifact store is not configured",
+      };
+    }
+    return {
+      hosted: true,
+      publishAvailable: true,
+      completionRequiresPublication: true,
+      reason: null,
+    };
+  }
+
+  async snapshotForRun(runId: string): Promise<PublicationSnapshot | null> {
+    return this.repo.snapshotForRun(runId).catch(() => null);
+  }
+
+  async receiptForRun(runId: string): Promise<PublicationReceiptRecord | null> {
+    return this.repo.findReceiptByRunId(runId).catch(() => null);
+  }
+
+  async publicationGateForRun(runId: string): Promise<FactoryPublicationState> {
+    const record = await this.repo.findLatestByRunId(runId).catch(() => null);
+    if (record === null) return "not_required";
+    if (record.state === "verified") {
+      const receipt = await this.repo.findReceiptByRequestId(record.id).catch(() => null);
+      return receipt !== null ? "verified" : "pending";
+    }
+    if (record.state === "failed" || record.state === "cancelled") return "failed";
+    return "pending";
+  }
+
+  async createCandidateForRun(
+    run: RunRecord,
+    submission: {
+      toolCallId?: string | null;
+      candidate?: PublicationCandidate;
+      failure?: PublicationFailure;
+    },
+  ): Promise<{ snapshot: PublicationSnapshot; created: boolean }> {
+    if (!this.enabled) {
+      throw publicationError(
+        "publication_disabled",
+        "Secure publication is disabled or Publisher App is not configured",
+        false,
+      );
+    }
+    const policy = await this.policyForRun(run.id);
+    if (!policy.publishAvailable) {
+      throw publicationError(
+        "publication_disabled",
+        policy.reason ?? "Publication is not available for this run",
+        false,
+      );
+    }
+    let candidate: PublicationCandidate | null = null;
+    let candidateHash: string | null = null;
+    const issues: PublicationIssue[] = [];
+    let protectedPaths: string[] = [];
+    let publishable = false;
+    let failure: PublicationFailure | null = null;
+    if (submission.candidate !== undefined) {
+      const parsed = PublicationCandidateSchema.safeParse(submission.candidate);
+      if (!parsed.success) {
+        failure = {
+          code: "candidate_invalid",
+          message: "Publication candidate metadata failed validation",
+          retryable: true,
+        };
+      } else {
+        const raw = parsed.data as PublicationCandidate;
+        if (
+          raw.runId !== run.id ||
+          raw.repository.id !== run.repositoryId ||
+          raw.repository.owner.toLowerCase() !== run.repositoryOwner.toLowerCase() ||
+          raw.repository.name.toLowerCase() !== run.repositoryName.toLowerCase()
+        ) {
+          failure = {
+            code: "candidate_repository_mismatch",
+            message: "Candidate run/repository identity does not match the registered run",
+            retryable: false,
+          };
+        } else {
+          const normalizedBaseRef = normalizePublicationBaseRef(raw.baseRef);
+          const baseBranch = publicationBaseBranchName(raw.baseRef);
+          const computedProtected = raw.diff.files
+            .map((file) => file.path)
+            .filter((path) => isProtectedPublicationPath(path))
+            .sort();
+          const normalizedCandidate: PublicationCandidate = {
+            ...raw,
+            protectedPaths: computedProtected,
+            diff: {
+              ...raw.diff,
+              preview: this.deps.redactor
+                .redactText(raw.diff.preview, PUBLICATION_LIMITS.maxDiffPreviewChars)
+                .slice(0, PUBLICATION_LIMITS.maxDiffPreviewChars),
+            },
+          };
+          candidate = normalizedCandidate;
+          protectedPaths = computedProtected;
+          candidateHash = candidateHashOf(normalizedCandidate);
+          if (normalizedBaseRef === null || baseBranch === null) {
+            issues.push({
+              code: "candidate_base_ref_invalid",
+              message: "Publication requires a branch base ref",
+            });
+          }
+          if (!isValidPublicationBranchName(normalizedCandidate.branch)) {
+            issues.push({
+              code: "candidate_branch_invalid",
+              message: "Candidate branch name is not a valid feature branch",
+            });
+          } else if (isProtectedPublicationBranch(normalizedCandidate.branch, baseBranch)) {
+            issues.push({
+              code: "direct_base_push",
+              message: "Direct publication from a base/protected branch is forbidden",
+            });
+          }
+          if (normalizedCandidate.headSha === normalizedCandidate.baseSha) {
+            issues.push({
+              code: "candidate_no_changes",
+              message: "Candidate has no committed changes relative to the base SHA",
+            });
+          }
+          if (!normalizedCandidate.cleanTree) {
+            issues.push({
+              code: "candidate_dirty_tree",
+              message:
+                "Publication requires a clean worktree; uncommitted/untracked leftovers are not committed",
+            });
+          }
+          if (computedProtected.length > 0 || raw.protectedPaths.length > 0) {
+            issues.push({
+              code: "protected_path",
+              message:
+                "Candidate modifies protected .github/workflows paths; manual handling is required",
+            });
+          }
+          if (normalizedCandidate.diff.fileCount === 0) {
+            issues.push({
+              code: "candidate_no_changes",
+              message: "Candidate diff manifest is empty",
+            });
+          }
+          if (issues.length === 0) {
+            publishable = true;
+          } else {
+            failure = {
+              code: issues[0]?.code ?? "candidate_invalid",
+              message: issues[0]?.message ?? "Candidate is not publishable",
+              retryable:
+                issues[0]?.code === "candidate_dirty_tree" ||
+                issues[0]?.code === "candidate_no_changes",
+            };
+          }
+        }
+      }
+    } else if (submission.failure !== undefined) {
+      const parsedFailure = PublicationFailureSchema.safeParse(submission.failure);
+      failure = redactFailure(
+        this.deps.redactor,
+        parsedFailure.success
+          ? (parsedFailure.data as PublicationFailure)
+          : {
+              code: "candidate_invalid",
+              message: "Candidate capture failed",
+              retryable: true,
+            },
+      );
+    } else {
+      failure = {
+        code: "candidate_invalid",
+        message: "Candidate submission is missing",
+        retryable: false,
+      };
+    }
+
+    const toolCallId =
+      submission.toolCallId === undefined || submission.toolCallId === null
+        ? null
+        : submission.toolCallId.slice(0, 256);
+    let idempotentExisting: PublicationRequestRecord | null = null;
+    let createdId: string | null = null;
+    try {
+      await withTransaction(this.deps.pool, async (client) => {
+        const runLock = await client.query<{
+          ended_at: Date | string | null;
+          result: unknown;
+          status: string;
+        }>("SELECT ended_at, result, status FROM runs WHERE id = $1 FOR UPDATE", [run.id]);
+        const lockedRun = runLock.rows[0];
+        if (
+          !lockedRun ||
+          lockedRun.ended_at !== null ||
+          lockedRun.result !== null ||
+          ["completed", "failed", "cancelled", "checkpointed"].includes(lockedRun.status)
+        ) {
+          throw publicationError("run_not_active", "Run is not active", false);
+        }
+        const existing = await this.repo.lockActiveByRunId(client, run.id);
+        if (existing !== null) {
+          if (
+            existing.toolCallId === toolCallId &&
+            existing.candidateHash === candidateHash &&
+            (candidateHash !== null ||
+              (existing.failure?.code ?? null) === (failure?.code ?? null))
+          ) {
+            idempotentExisting = existing;
+            return;
+          }
+          if (
+            existing.state === "uploading" ||
+            existing.state === "publishing" ||
+            existing.state === "pushed" ||
+            existing.state === "pr_created"
+          ) {
+            throw publicationError(
+              "candidate_superseded",
+              "A publication request is already in progress and cannot be superseded",
+              false,
+            );
+          }
+          const supersededFailure: PublicationFailure = {
+            code: existing.state === "approved" ? "candidate_changed" : "candidate_superseded",
+            message:
+              existing.state === "approved"
+                ? "Candidate changed after approval; fresh approval is required"
+                : "Candidate was superseded by a newer finish request",
+            retryable: true,
+          };
+          const updatedExisting = await this.repo.update(
+            existing.id,
+            {
+              state: existing.state === "approved" ? "failed" : "cancelled",
+              failure: supersededFailure,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+            },
+            client,
+          );
+          await this.deps.audit.record(
+            {
+              actor: { type: "system", login: "publication" },
+              runId: run.id,
+              action: "publication_candidate_superseded",
+              target: existing.id,
+              result: "failure",
+              details: { code: supersededFailure.code },
+            },
+            client,
+          );
+          if (updatedExisting !== null) {
+            await this.sendRunnerUpdate(updatedExisting);
+          }
+        }
+        const id = randomUUID();
+        const idempotencyKey = hashHex(
+          `publication:${run.id}:${candidateHash ?? `failure:${failure?.code ?? "invalid"}`}:${id}`,
+        );
+        const baseInput = {
+          id,
+          runId: run.id,
+          repository: {
+            owner: run.repositoryOwner,
+            name: run.repositoryName,
+            id: run.repositoryId,
+          },
+          toolCallId,
+          candidate,
+          candidateHash,
+          baseRef: candidate?.baseRef ?? null,
+          baseSha: candidate?.baseSha ?? null,
+          branch: candidate?.branch ?? null,
+          headSha: candidate?.headSha ?? null,
+          idempotencyKey,
+          publishable,
+          issues,
+          protectedPaths,
+          failure,
+          now: isoNow(this.now),
+        };
+        let record = await this.repo.create({ ...baseInput, state: "requested" }, client);
+        record =
+          (await this.repo.update(id, { state: "candidate_pending" }, client)) ?? record;
+        if (candidate !== null && publishable) {
+          record =
+            (await this.repo.update(id, { state: "awaiting_approval", failure: null }, client)) ??
+            record;
+          await this.deps.audit.record(
+            {
+              actor: { type: "runner", login: `${run.repositoryOwner}/${run.repositoryName}` },
+              runId: run.id,
+              action: "publication_candidate_created",
+              target: id,
+              result: "success",
+              details: {
+                requestId: id,
+                candidateHash,
+                branch: candidate.branch,
+                headSha: candidate.headSha,
+                baseSha: candidate.baseSha,
+                fileCount: candidate.diff.fileCount,
+                additions: candidate.diff.additions,
+                deletions: candidate.diff.deletions,
+              },
+            },
+            client,
+          );
+          this.deps.metrics.inc("publication_candidates_total");
+        } else {
+          const effectiveFailure: PublicationFailure =
+            failure ?? {
+              code: "candidate_invalid",
+              message: "Candidate is not publishable",
+              retryable: false,
+            };
+          record =
+            (await this.repo.update(
+              id,
+              { state: "failed", failure: effectiveFailure },
+              client,
+            )) ?? record;
+          await this.deps.audit.record(
+            {
+              actor: { type: "runner", login: `${run.repositoryOwner}/${run.repositoryName}` },
+              runId: run.id,
+              action: "publication_candidate_failed",
+              target: id,
+              result: "failure",
+              details: {
+                requestId: id,
+                code: effectiveFailure.code,
+                ...(candidateHash !== null ? { candidateHash } : {}),
+              },
+            },
+            client,
+          );
+          this.deps.metrics.inc("publication_failures_total");
+        }
+        createdId = record.id;
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error as { code?: unknown }).code === "23505"
+      ) {
+        throw publicationError(
+          "candidate_superseded",
+          "An active publication already exists for this repository/branch/head",
+          false,
+        );
+      }
+      throw error;
+    }
+    const existingOutcome = idempotentExisting as PublicationRequestRecord | null;
+    if (existingOutcome !== null) {
+      const snapshot = await this.repo.snapshotForRequest(existingOutcome.id);
+      if (snapshot === null) throw publicationError("internal_error", "Publication snapshot missing");
+      return { snapshot, created: false };
+    }
+    const newOutcomeId = createdId as string | null;
+    if (newOutcomeId !== null) {
+      this.notifyRunChanged(run.id);
+      const snapshot = await this.repo.snapshotForRequest(newOutcomeId);
+      if (snapshot === null) throw publicationError("internal_error", "Publication snapshot missing");
+      return { snapshot, created: true };
+    }
+    throw publicationError("internal_error", "Publication candidate was not created");
+  }
+
+  async validateOperatorDialogBinding(
+    runId: string,
+    projection: WorkflowProjectionSnapshot | null,
+    command: DialogResponseCommand,
+  ): Promise<PublicationBindingCheck> {
+    const approval = projection?.approvals.find(
+      (candidate) => candidate.dialogRequestId === command.requestId,
+    );
+    if (!approval || approval.kind !== "finish") return { ok: true };
+    const response = command.response;
+    if (!("value" in response)) return { ok: true };
+    const choice = approval.choices.find((candidate) => candidate.label === response.value);
+    const pushPrSelected =
+      choice?.approved === true &&
+      inferFinishOptionIdFromChoice(response.value) === "push_pr";
+    const hasBinding =
+      command.publicationRequestId !== undefined || command.candidateHash !== undefined;
+    if (!pushPrSelected) {
+      if (hasBinding) {
+        return {
+          ok: false,
+          code: "PUBLICATION_UNAVAILABLE",
+          message: "Publication binding is only valid for an explicit push_pr finish selection",
+        };
+      }
+      return { ok: true };
+    }
+    const policy = await this.policyForRun(runId);
+    if (!policy.hosted) {
+      // Legacy/manual runs are not enrolled in hosted publication and keep the
+      // pre-Plan-2 unbound finish flow.
+      if (hasBinding) {
+        return {
+          ok: false,
+          code: "PUBLICATION_UNAVAILABLE",
+          message: "Hosted publication candidate binding is not available for this run",
+        };
+      }
+      return { ok: true };
+    }
+    if (!policy.publishAvailable) {
+      return {
+        ok: false,
+        code: "PUBLICATION_UNAVAILABLE",
+        message: policy.reason ?? "Publishing is not available for this run",
+      };
+    }
+    const active = await this.repo.findActiveByRunId(runId);
+    if (
+      active === null ||
+      active.state !== "awaiting_approval" ||
+      !active.publishable ||
+      active.candidateHash === null
+    ) {
+      return {
+        ok: false,
+        code: "PUBLICATION_UNAVAILABLE",
+        message: "No publishable candidate is awaiting candidate-bound approval",
+      };
+    }
+    if (
+      command.publicationRequestId !== active.id ||
+      command.candidateHash !== active.candidateHash
+    ) {
+      return {
+        ok: false,
+        code: "PUBLICATION_UNAVAILABLE",
+        message:
+          "Displayed publication candidate no longer matches the active candidate; refresh and re-approve",
+      };
+    }
+    return { ok: true };
+  }
+
+  async handleApprovalDecision(
+    runId: string,
+    approval: FactoryApprovalRecord,
+    command: DialogResponseCommand | null,
+  ): Promise<void> {
+    if (approval.kind !== "finish") return;
+    const pushPrApproved =
+      approval.outcome === "approved" &&
+      approval.approved &&
+      inferFinishOptionIdFromChoice(approval.selectedChoice) === "push_pr";
+    if (!pushPrApproved) {
+      const code: PublicationFailureCode =
+        approval.outcome === "cancelled"
+          ? "approval_cancelled"
+          : approval.outcome === "expired"
+            ? "approval_expired"
+            : approval.outcome === "declined"
+              ? "approval_declined"
+              : "non_approval";
+      await this.revokeActiveForNonApproval(
+        runId,
+        code,
+        "Finish approval did not explicitly select push_pr for the exact candidate",
+      );
+      return;
+    }
+    const now = isoNow(this.now);
+    let updatedRecord: PublicationRequestRecord | null = null;
+    await withTransaction(this.deps.pool, async (client) => {
+      const active = await this.repo.lockActiveByRunId(client, runId);
+      if (active === null) return;
+      if (active.state === "approved" || active.state === "uploading") {
+        if (
+          active.approvalRecordId === approval.id &&
+          active.candidateHash !== null &&
+          command?.publicationRequestId === active.id &&
+          command?.candidateHash === active.candidateHash
+        ) {
+          updatedRecord = active;
+          return;
+        }
+      }
+      const approvalReused =
+        (approval.approvalConsumedAt !== undefined &&
+          approval.approvalConsumedAt !== null) ||
+        (approval.publicationRequestId !== undefined &&
+          approval.publicationRequestId !== null &&
+          approval.publicationRequestId !== active.id) ||
+        (approval.candidateHash !== undefined &&
+          approval.candidateHash !== null &&
+          approval.candidateHash !== active.candidateHash);
+      const bindingMatches =
+        command !== null &&
+        command.publicationRequestId === active.id &&
+        active.candidateHash !== null &&
+        command.candidateHash === active.candidateHash;
+      const roleAllowed = approval.actorRole === "approver" || approval.actorRole === "admin";
+      if (
+        active.state !== "awaiting_approval" ||
+        !active.publishable ||
+        !bindingMatches ||
+        !roleAllowed ||
+        approvalReused
+      ) {
+        const failure: PublicationFailure = {
+          code: approvalReused ? "approval_consumed" : "approval_mismatch",
+          message: approvalReused
+            ? "Finish approval was already consumed or bound to a different publication request/candidate"
+            : "Finish push_pr approval was not bound to the exact awaiting candidate/request or an authorized approver",
+          retryable: false,
+        };
+        const failed = await this.repo.update(
+          active.id,
+          { state: "failed", failure, leaseOwner: null, leaseExpiresAt: null },
+          client,
+        );
+        await this.deps.audit.record(
+          {
+            actor: { type: "system", login: "publication" },
+            runId,
+            action: "publication_approval_rejected",
+            target: active.id,
+            result: "denied",
+            details: { code: failure.code, approvalRecordId: approval.id },
+          },
+          client,
+        );
+        this.deps.metrics.inc("publication_failures_total");
+        updatedRecord = failed;
+        return;
+      }
+      const approved = await this.repo.update(
+        active.id,
+        {
+          state: "approved",
+          failure: null,
+          approvalRecordId: approval.id,
+          approvalActorType: approval.actorType,
+          approvalActorId: approval.actorId,
+          approvalActorLogin: approval.actorLogin,
+          approvalActorRole: approval.actorRole,
+          approvalSelectedChoice: approval.selectedChoice,
+          approvedAt: now,
+          approvalConsumedAt: null,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+        client,
+      );
+      if (active.candidateHash !== null) {
+        await this.repo.bindApprovalRecord(
+          approval.id,
+          active.id,
+          active.candidateHash,
+          client,
+        );
+      }
+      await this.deps.audit.record(
+        {
+          actor: {
+            type: approval.actorType === "dev-token" ? "operator" : (approval.actorType ?? "operator"),
+            id: approval.actorId,
+            login: approval.actorLogin,
+          },
+          runId,
+          action: "publication_approved",
+          target: active.id,
+          result: "success",
+          details: {
+            requestId: active.id,
+            candidateHash: active.candidateHash,
+            approvalRecordId: approval.id,
+            actorRole: approval.actorRole,
+            selectedChoice: approval.selectedChoice,
+          },
+        },
+        client,
+      );
+      this.deps.metrics.inc("publication_approvals_total");
+      updatedRecord = approved;
+    });
+    if (updatedRecord !== null) {
+      await this.sendRunnerUpdate(updatedRecord);
+      this.notifyRunChanged(runId);
+    }
+  }
+
+  async onApprovalReport(
+    runId: string,
+    kind: "design" | "plan" | "finish" | "security_sensitive",
+    outcome: string,
+    _approved: boolean,
+    _selectedChoice: string | null,
+  ): Promise<void> {
+    if (kind !== "finish") return;
+    if (outcome === "pending") return;
+    if (outcome === "approved") {
+      // Agent-reported approval is never approval by itself; publication approval is
+      // only granted from an observed host-recorded dialog response decision.
+      return;
+    }
+    const code: PublicationFailureCode =
+      outcome === "cancelled"
+        ? "approval_cancelled"
+        : outcome === "expired"
+          ? "approval_expired"
+          : outcome === "declined"
+            ? "approval_declined"
+            : "non_approval";
+    await this.revokeActiveForNonApproval(
+      runId,
+      code,
+      "Finish approval resolved without an explicit push_pr approval for the candidate",
+    );
+  }
+
+  async onDialogCancelledOrExpired(
+    runId: string,
+    resolution: "cancelled" | "expired",
+  ): Promise<void> {
+    await this.revokeActiveForNonApproval(
+      runId,
+      resolution === "expired" ? "approval_expired" : "approval_cancelled",
+      `Finish approval dialog ${resolution}; publication candidate was not approved`,
+    );
+  }
+
+  async revokeActiveForNonApproval(
+    runId: string,
+    code: PublicationFailureCode,
+    message: string,
+  ): Promise<void> {
+    const failure: PublicationFailure = {
+      code,
+      message: this.deps.redactor.redactText(message, PUBLICATION_LIMITS.maxErrorMessageChars),
+      retryable: false,
+    };
+    let updated: PublicationRequestRecord | null = null;
+    await withTransaction(this.deps.pool, async (client) => {
+      const active = await this.repo.lockActiveByRunId(client, runId);
+      if (active === null) return;
+      if (active.state === "verified") return;
+      updated = await this.repo.update(
+        active.id,
+        { state: "cancelled", failure, leaseOwner: null, leaseExpiresAt: null },
+        client,
+      );
+      await this.deps.audit.record(
+        {
+          actor: { type: "system", login: "publication" },
+          runId,
+          action: "publication_cancelled",
+          target: active.id,
+          result: "failure",
+          details: { requestId: active.id, code, state: active.state },
+        },
+        client,
+      );
+      this.deps.metrics.inc("publication_cancellations_total");
+    });
+    const cancelledOutcome = updated as PublicationRequestRecord | null;
+    if (cancelledOutcome !== null) {
+      await this.sendRunnerUpdate(cancelledOutcome);
+      this.notifyRunChanged(cancelledOutcome.runId);
+    }
+  }
+
+  async cancelActiveForRun(
+    runId: string,
+    code: PublicationFailureCode,
+    message: string,
+  ): Promise<void> {
+    await this.revokeActiveForNonApproval(runId, code, message);
+  }
+
+  async storeBundle(
+    run: RunRecord,
+    requestId: string,
+    rawUpload: unknown,
+  ): Promise<{ snapshot: PublicationSnapshot; idempotent: boolean }> {
+    if (this.deps.artifactStore === null) {
+      throw publicationError(
+        "publication_not_configured",
+        "Encrypted artifact store is not configured",
+        false,
+      );
+    }
+    const parsedUpload = PublicationBundleUploadSchema.safeParse(rawUpload);
+    if (!parsedUpload.success) {
+      throw publicationError("bundle_invalid", "Publication bundle upload is invalid", false);
+    }
+    const upload = parsedUpload.data;
+    if (
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(upload.bundle.data) ||
+      upload.bundle.bytes <= 0 ||
+      upload.bundle.bytes > PUBLICATION_LIMITS.maxBundleBytes
+    ) {
+      throw publicationError("bundle_invalid", "Publication bundle payload is invalid or too large", false);
+    }
+    let decoded: Buffer;
+    try {
+      decoded = Buffer.from(upload.bundle.data, "base64");
+    } catch {
+      throw publicationError("bundle_invalid", "Publication bundle payload is not valid base64", false);
+    }
+    if (
+      decoded.byteLength !== upload.bundle.bytes ||
+      decoded.byteLength > PUBLICATION_LIMITS.maxBundleBytes ||
+      hashHex(decoded) !== upload.bundle.sha256
+    ) {
+      throw publicationError("bundle_corrupt", "Publication bundle bytes do not match its manifest", false);
+    }
+    const uploadCandidate = upload.candidate;
+    const uploadCandidateHash = candidateHashOf(uploadCandidate);
+    const storageKey = `publications/${requestId}/candidate.bundle`;
+    let storedBlob = false;
+    let toThrow: PublicationError | null = null;
+    let result: { snapshot: PublicationSnapshot; idempotent: boolean } | null = null;
+    let updatedRecord: PublicationRequestRecord | null = null;
+    await withTransaction(this.deps.pool, async (client) => {
+      const record = await this.repo.lockById(client, requestId);
+      if (record === null) {
+        toThrow = publicationError("bundle_invalid", "Publication request was not found", false);
+        return;
+      }
+      if (record.runId !== run.id) {
+        toThrow = publicationError("bundle_conflict", "Publication request belongs to another run", false);
+        return;
+      }
+      const runCheck = await client.query<{ ended_at: Date | string | null; status: string }>(
+        "SELECT ended_at, status FROM runs WHERE id = $1",
+        [run.id],
+      );
+      const runRow = runCheck.rows[0];
+      if (
+        !runRow ||
+        runRow.ended_at !== null ||
+        ["completed", "failed", "cancelled", "checkpointed"].includes(runRow.status)
+      ) {
+        toThrow = publicationError("run_not_active", "Run is not active", false);
+        return;
+      }
+      if (
+        run.resumeFromCheckpointId !== null &&
+        record.state === "verified"
+      ) {
+        toThrow = publicationError(
+          "checkpoint_resume",
+          "Checkpoint resume never replays publication",
+          false,
+        );
+        return;
+      }
+      const existingArtifact = await this.repo.findArtifact(record.id, "candidate.bundle", client);
+      if (existingArtifact !== null) {
+        if (
+          record.candidateHash === uploadCandidateHash &&
+          existingArtifact.bytes === decoded.byteLength &&
+          existingArtifact.sha256 === upload.bundle.sha256
+        ) {
+          const receipt = await this.repo.findReceiptByRequestId(record.id, client);
+          result = {
+            snapshot: toPublicationSnapshot(record, existingArtifact, receipt),
+            idempotent: true,
+          };
+          return;
+        }
+        toThrow = publicationError(
+          "bundle_conflict",
+          "A different publication bundle was already stored for this request",
+          false,
+        );
+        return;
+      }
+      if (record.candidateHash === null || record.candidate === null) {
+        toThrow = publicationError("approval_missing", "Publication request has no approved candidate", false);
+        return;
+      }
+      if (uploadCandidateHash !== record.candidateHash) {
+        const failure: PublicationFailure = {
+          code: "candidate_changed",
+          message: "Uploaded candidate no longer matches the approved candidate hash",
+          retryable: false,
+        };
+        if (
+          record.state === "approved" ||
+          record.state === "awaiting_approval" ||
+          record.state === "uploading"
+        ) {
+          updatedRecord = await this.repo.update(
+            record.id,
+            { state: "failed", failure, leaseOwner: null, leaseExpiresAt: null },
+            client,
+          );
+          await this.deps.audit.record(
+            {
+              actor: { type: "system", login: "publication" },
+              runId: run.id,
+              action: "publication_failed",
+              target: record.id,
+              result: "failure",
+              details: { requestId: record.id, code: failure.code },
+            },
+            client,
+          );
+        }
+        toThrow = publicationError("candidate_changed", failure.message, false);
+        return;
+      }
+      if (record.state === "awaiting_approval" || record.state === "candidate_pending" || record.state === "requested") {
+        toThrow = publicationError(
+          "approval_missing",
+          "Publication bundle cannot be uploaded before candidate-bound approval",
+          false,
+        );
+        return;
+      }
+      if (record.state !== "approved") {
+        toThrow = publicationError(
+          "bundle_conflict",
+          `Publication request is not awaiting a bundle in state ${record.state}`,
+          false,
+        );
+        return;
+      }
+      if (!record.publishable || record.protectedPaths.length > 0 || uploadCandidate.cleanTree !== true) {
+        toThrow = publicationError(
+          "protected_path",
+          "Approved candidate is not publishable",
+          false,
+        );
+        return;
+      }
+      const nowIso = isoNow(this.now);
+      try {
+        const stored = await this.deps.artifactStore!.put(storageKey, decoded);
+        if (stored.bytes !== decoded.byteLength || stored.sha256 !== upload.bundle.sha256) {
+          throw new Error("Stored bundle hash mismatch");
+        }
+        storedBlob = true;
+        const artifact = await this.repo.insertArtifact(
+          {
+            publicationRequestId: record.id,
+            name: "candidate.bundle",
+            bytes: stored.bytes,
+            sha256: stored.sha256,
+            storageKey,
+          },
+          client,
+        );
+        updatedRecord = await this.repo.update(
+          record.id,
+          {
+            state: "uploading",
+            failure: null,
+            approvalConsumedAt: nowIso,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          },
+          client,
+        );
+        if (record.approvalRecordId !== null) {
+          await this.repo.markApprovalConsumed(record.approvalRecordId, nowIso, client);
+        }
+        const receipt = await this.repo.findReceiptByRequestId(record.id, client);
+        result = {
+          snapshot: toPublicationSnapshot(updatedRecord ?? record, artifact, receipt),
+          idempotent: false,
+        };
+        await this.deps.audit.record(
+          {
+            actor: {
+              type: "runner",
+              login: `${run.repositoryOwner}/${run.repositoryName}`,
+            },
+            runId: run.id,
+            action: "publication_bundle_uploaded",
+            target: record.id,
+            result: "success",
+            details: {
+              requestId: record.id,
+              candidateHash: record.candidateHash,
+              bytes: stored.bytes,
+              sha256: stored.sha256,
+            },
+          },
+          client,
+        );
+        this.deps.metrics.inc("publication_bundles_uploaded_total");
+        this.deps.metrics.inc("publication_bundle_bytes_total", stored.bytes);
+      } catch (error) {
+        toThrow = publicationError(
+          "internal_error",
+          "Encrypted publication bundle storage failed",
+          true,
+        );
+        void error;
+      }
+    });
+    if (storedBlob && toThrow !== null) {
+      await this.deps.artifactStore.deletePrefix(`publications/${requestId}`).catch(() => undefined);
+    }
+    if (toThrow !== null) {
+      throw toThrow;
+    }
+    if (result === null) {
+      throw publicationError("internal_error", "Publication bundle upload produced no result");
+    }
+    const uploadOutcome = updatedRecord as PublicationRequestRecord | null;
+    if (uploadOutcome !== null) {
+      await this.sendRunnerUpdate(uploadOutcome);
+      this.notifyRunChanged(uploadOutcome.runId);
+      void this.kick();
+    }
+    return result;
+  }
+
+  async reportRunnerFailure(
+    run: RunRecord,
+    requestId: string,
+    rawFailure: unknown,
+  ): Promise<PublicationSnapshot> {
+    const parsed = PublicationRunnerFailureSchema.safeParse(rawFailure);
+    if (!parsed.success) {
+      throw publicationError("candidate_invalid", "Publication failure report is invalid", false);
+    }
+    const failure = redactFailure(this.deps.redactor, parsed.data as PublicationFailure);
+    let updated: PublicationRequestRecord | null = null;
+    await withTransaction(this.deps.pool, async (client) => {
+      const record = await this.repo.lockById(client, requestId);
+      if (record === null || record.runId !== run.id) {
+        throw publicationError("bundle_invalid", "Publication request was not found", false);
+      }
+      if (record.state === "verified" || record.state === "failed" || record.state === "cancelled") {
+        updated = record;
+        return;
+      }
+      if (
+        record.state === "publishing" ||
+        record.state === "pushed" ||
+        record.state === "pr_created"
+      ) {
+        throw publicationError(
+          "candidate_superseded",
+          "Publication side effects already started; runner failure report cannot change it",
+          false,
+        );
+      }
+      updated = await this.repo.update(
+        record.id,
+        { state: "failed", failure, leaseOwner: null, leaseExpiresAt: null },
+        client,
+      );
+      await this.deps.audit.record(
+        {
+          actor: { type: "runner", login: `${run.repositoryOwner}/${run.repositoryName}` },
+          runId: run.id,
+          action: "publication_failed",
+          target: record.id,
+          result: "failure",
+          details: { requestId: record.id, code: failure.code },
+        },
+        client,
+      );
+      this.deps.metrics.inc("publication_failures_total");
+    });
+    const failureOutcome = updated as PublicationRequestRecord | null;
+    if (failureOutcome !== null) {
+      await this.sendRunnerUpdate(failureOutcome);
+      this.notifyRunChanged(failureOutcome.runId);
+    }
+    const snapshot = await this.repo.snapshotForRequest(requestId);
+    if (snapshot === null) throw publicationError("internal_error", "Publication snapshot missing");
+    return snapshot;
+  }
+
+  async onRunnerRegistered(runId: string): Promise<void> {
+    const latest = await this.repo.findLatestByRunId(runId).catch(() => null);
+    if (latest !== null) {
+      await this.sendRunnerUpdate(latest);
+    }
+  }
+
+  async reconcile(): Promise<void> {
+    const awaiting = await this.repo.listAwaitingUpload(50).catch(() => []);
+    for (const record of awaiting) {
+      const connection = this.deps.registry.getRunner(record.runId);
+      if (connection !== undefined) {
+        await this.sendRunnerUpdate(record, connection).catch(() => undefined);
+      }
+    }
+    await this.drain().catch(() => undefined);
+  }
+
+  kick(): Promise<void> {
+    if (this.closing) return Promise.resolve();
+    const scheduled = Promise.resolve().then(() => this.drain());
+    return scheduled.catch(() => undefined);
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    const active = this.drainPromise;
+    if (active !== null) {
+      await Promise.race([
+        active.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          timer.unref?.();
+        }),
+      ]);
+    }
+  }
+
+  async drain(): Promise<void> {
+    if (this.drainPromise !== null) return this.drainPromise;
+    this.drainPromise = (async () => {
+      const concurrency = this.deps.config.publisherConcurrency;
+      for (;;) {
+        while (this.activeJobs.size < concurrency && !this.closing) {
+          const claimed = await withTransaction(this.deps.pool, (client) =>
+            this.repo.claimNext(
+              this.workerOwner,
+              {
+                now: isoNow(this.now),
+                leaseExpiresAt: new Date(this.now() + this.deps.config.publisherLeaseMs).toISOString(),
+                maxAttempts: this.deps.config.publisherMaxAttempts,
+              },
+              client,
+            ),
+          ).catch(() => null);
+          if (claimed === null) break;
+          const job = this.processClaimed(claimed)
+            .catch(() => undefined)
+            .finally(() => {
+              this.activeJobs.delete(job);
+            });
+          this.activeJobs.add(job);
+        }
+        if (this.activeJobs.size === 0) break;
+        await Promise.race([...this.activeJobs]);
+        if (this.closing) {
+          await Promise.allSettled([...this.activeJobs]);
+          break;
+        }
+      }
+    })().finally(() => {
+      this.drainPromise = null;
+    });
+    return this.drainPromise;
+  }
+
+  private async transitionWithLease(
+    recordId: string,
+    expected: PublicationState[],
+    patch: Parameters<PublicationRepository["update"]>[1],
+  ): Promise<PublicationRequestRecord> {
+    const updated = await withTransaction(this.deps.pool, async (client) => {
+      const current = await this.repo.lockById(client, recordId);
+      if (current === null || !expected.includes(current.state)) {
+        throw publicationError(
+          "candidate_superseded",
+          "Publication state changed concurrently or was cancelled",
+          false,
+        );
+      }
+      return this.repo.update(recordId, patch, client);
+    });
+    if (updated === null) {
+      throw publicationError("internal_error", "Publication transition returned no row");
+    }
+    return updated;
+  }
+
+  private async processClaimed(claimed: PublicationRequestRecord): Promise<void> {
+    const startedAt = this.now();
+    const publisher = this.publisher;
+    const store = this.deps.artifactStore;
+    try {
+      if (publisher === null || store === null) {
+        throw publicationError("publication_not_configured", "Publisher is not configured", false);
+      }
+      const access = await publisher.resolveRepositoryAccess(claimed);
+      let record = claimed;
+      if (record.state === "uploading" || record.state === "publishing") {
+        const artifact = await this.repo.findArtifact(record.id, "candidate.bundle");
+        if (artifact === null) {
+          throw publicationError("bundle_missing", "Publication bundle artifact is missing", false);
+        }
+        const onBeforePush = async (): Promise<void> => {
+          record = await this.transitionWithLease(
+            record.id,
+            ["uploading", "publishing", "pushed"],
+            {
+              state: "publishing",
+              failure: null,
+              leaseOwner: this.workerOwner,
+              leaseExpiresAt: new Date(
+                this.now() + this.deps.config.publisherLeaseMs,
+              ).toISOString(),
+            },
+          );
+        };
+        await publisher.validateAndPush(record, artifact, access.token, { onBeforePush });
+        record = await this.transitionWithLease(record.id, ["publishing"], {
+          state: "pushed",
+          failure: null,
+          leaseOwner: this.workerOwner,
+          leaseExpiresAt: new Date(
+            this.now() + this.deps.config.publisherLeaseMs,
+          ).toISOString(),
+        });
+        if (record.state === "pushed") {
+          await this.deps.audit.recordBestEffort({
+            actor: { type: "system", login: "publisher" },
+            runId: record.runId,
+            action: "publication_pushed",
+            target: record.id,
+            result: "success",
+            details: {
+              requestId: record.id,
+              candidateHash: record.candidateHash,
+              branch: record.branch,
+              headSha: record.headSha,
+            },
+          });
+          this.deps.metrics.inc("publication_pushes_total");
+        }
+      }
+      if (record.state === "pushed") {
+        const candidate = record.candidate;
+        if (candidate === null) {
+          throw publicationError("candidate_invalid", "Publication request has no approved candidate");
+        }
+        let remoteHead = await publisher.queryRemoteBranchForRequest(record, access.token);
+        if (remoteHead === null) {
+          const artifact = await this.repo.findArtifact(record.id, "candidate.bundle");
+          if (artifact === null) {
+            throw publicationError("bundle_missing", "Publication bundle artifact is missing", false);
+          }
+          const onBeforePush = async (): Promise<void> => {
+            record = await this.transitionWithLease(
+              record.id,
+              ["uploading", "publishing", "pushed"],
+              { state: "publishing", failure: null },
+            );
+          };
+          await publisher.validateAndPush(record, artifact, access.token, { onBeforePush });
+          record = await this.transitionWithLease(record.id, ["publishing"], {
+            state: "pushed",
+            failure: null,
+            leaseOwner: this.workerOwner,
+            leaseExpiresAt: new Date(
+              this.now() + this.deps.config.publisherLeaseMs,
+            ).toISOString(),
+          });
+          remoteHead = candidate.headSha;
+        }
+        if (remoteHead !== candidate.headSha) {
+          throw publicationError(
+            "remote_conflict",
+            "Remote publication branch head does not match the approved candidate",
+            false,
+          );
+        }
+        const prResult = await publisher.findOrCreatePullRequest(record, access.token);
+        record = await this.transitionWithLease(record.id, ["pushed"], {
+          state: "pr_created",
+          prNumber: prResult.pr.number,
+          prUrl: prResult.pr.url,
+          failure: null,
+          leaseOwner: this.workerOwner,
+          leaseExpiresAt: new Date(
+            this.now() + this.deps.config.publisherLeaseMs,
+          ).toISOString(),
+        });
+        if (record.state === "pr_created") {
+          await this.deps.audit.recordBestEffort({
+            actor: { type: "system", login: "publisher" },
+            runId: record.runId,
+            action: prResult.reused ? "publication_pr_reused" : "publication_pr_created",
+            target: record.id,
+            result: "success",
+            details: {
+              requestId: record.id,
+              prNumber: prResult.pr.number,
+              prUrl: prResult.pr.url,
+            },
+          });
+          this.deps.metrics.inc(
+            prResult.reused ? "publication_prs_reused_total" : "publication_prs_created_total",
+          );
+        }
+      }
+      if (record.state === "pr_created") {
+        if (record.prNumber === null) {
+          throw publicationError(
+            "pr_verification_failed",
+            "Publication request has no pull request number to verify",
+            false,
+          );
+        }
+        const verified = await publisher.verifyPullRequest(record, record.prNumber, access.token);
+        const verifiedAt = isoNow(this.now);
+        let persisted: PublicationRequestRecord | null = null;
+        await withTransaction(this.deps.pool, async (client) => {
+          const locked = await this.repo.lockById(client, record.id);
+          if (locked === null || locked.state !== "pr_created") {
+            throw publicationError(
+              "candidate_superseded",
+              "Publication request changed before verification could be persisted",
+              false,
+            );
+          }
+          let receipt = await this.repo.findReceiptByRequestId(locked.id, client);
+          if (receipt === null) {
+            receipt = await this.repo.insertReceipt(
+              {
+                requestId: locked.id,
+                runId: locked.runId,
+                repository: locked.repository,
+                baseRef: locked.baseRef ?? "",
+                baseSha: locked.baseSha ?? "",
+                branch: locked.branch ?? "",
+                headSha: locked.headSha ?? "",
+                candidateHash: locked.candidateHash ?? "",
+                idempotencyKey: locked.idempotencyKey,
+                prNumber: verified.number,
+                prUrl: verified.url,
+                verifiedAt,
+              },
+              client,
+            );
+          }
+          persisted = await this.repo.update(
+            locked.id,
+            {
+              state: "verified",
+              failure: null,
+              prNumber: verified.number,
+              prUrl: verified.url,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+            },
+            client,
+          );
+          const pullRequest: RunPullRequestRef = {
+            url: verified.url,
+            number: verified.number,
+            verified: true,
+            source: "verified",
+            receiptId: receipt.receiptId,
+          };
+          await client.query(
+            "UPDATE runs SET pull_request = $2::jsonb, updated_at = now() WHERE id = $1",
+            [locked.runId, JSON.stringify(pullRequest)],
+          );
+          await this.deps.audit.record(
+            {
+              actor: { type: "system", login: "publisher" },
+              runId: locked.runId,
+              action: "publication_verified",
+              target: locked.id,
+              result: "success",
+              details: {
+                requestId: locked.id,
+                receiptId: receipt.receiptId,
+                candidateHash: locked.candidateHash,
+                prNumber: verified.number,
+                prUrl: verified.url,
+                verificationSource: "github_api",
+              },
+            },
+            client,
+          );
+          this.deps.metrics.inc("publications_verified_total");
+        });
+        const verifiedOutcome = persisted as PublicationRequestRecord | null;
+        if (verifiedOutcome !== null) {
+          await this.sendRunnerUpdate(verifiedOutcome);
+          this.notifyRunChanged(verifiedOutcome.runId);
+        }
+      }
+    } catch (error) {
+      const current = await this.repo.findById(claimed.id).catch(() => null);
+      if (
+        current === null ||
+        current.state === "verified" ||
+        current.state === "failed" ||
+        current.state === "cancelled"
+      ) {
+        await this.repo.releaseLease(claimed.id, this.workerOwner).catch(() => undefined);
+        return;
+      }
+      const failure = redactFailure(this.deps.redactor, toPublicationFailure(error));
+      const attempts = current.publisherAttempts;
+      const canRetry = failure.retryable && attempts < this.deps.config.publisherMaxAttempts;
+      if (canRetry) {
+        const updated = await this.repo
+          .update(claimed.id, {
+            failure,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .catch(() => null);
+        this.deps.metrics.inc("publication_retries_total");
+        const retryOutcome = updated as PublicationRequestRecord | null;
+        if (retryOutcome !== null) {
+          await this.sendRunnerUpdate(retryOutcome);
+          this.notifyRunChanged(retryOutcome.runId);
+        }
+      } else {
+        const updated = await this.repo
+          .update(claimed.id, {
+            state: "failed",
+            failure,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .catch(() => null);
+        this.deps.metrics.inc("publication_failures_total");
+        if (updated !== null) {
+          await this.deps.audit.recordBestEffort({
+            actor: { type: "system", login: "publisher" },
+            runId: updated.runId,
+            action: "publication_failed",
+            target: updated.id,
+            result: "failure",
+            details: {
+              requestId: updated.id,
+              code: failure.code,
+              retryable: failure.retryable,
+              attempts,
+            },
+          });
+          const failedOutcome = updated as PublicationRequestRecord | null;
+          if (failedOutcome !== null) {
+            await this.sendRunnerUpdate(failedOutcome);
+            this.notifyRunChanged(failedOutcome.runId);
+          }
+        }
+      }
+    } finally {
+      await this.repo.releaseLease(claimed.id, this.workerOwner).catch(() => undefined);
+      this.deps.metrics.observeDuration("publication_publish_ms", this.now() - startedAt);
+    }
+  }
+
+  async onRunFinalized(
+    runId: string,
+    status: string,
+    finishOption: string | null,
+    receipt: { requestId: string; candidateHash: string; prNumber: number } | null,
+  ): Promise<void> {
+    if (
+      status === "completed" &&
+      finishOption === "push_pr" &&
+      receipt !== null
+    ) {
+      return;
+    }
+    const code: PublicationFailureCode =
+      status === "checkpointed"
+        ? "checkpoint_resume"
+        : status === "cancelled"
+          ? "run_cancelled"
+          : "run_not_active";
+    await this.revokeActiveForNonApproval(
+      runId,
+      code,
+      `Run finalized (${status}) without a verified publication receipt`,
+    );
+  }
+
+  private buildRunnerUpdate(
+    record: PublicationRequestRecord,
+    artifact: PublicationArtifactRecord | null,
+    receipt: PublicationReceiptRecord | null,
+  ): RunnerPublicationUpdate {
+    const action: RunnerPublicationUpdate["action"] =
+      record.state === "approved" && artifact === null ? "upload_bundle" : "none";
+    const snapshot = toPublicationSnapshot(record, artifact, receipt);
+    return {
+      requestId: record.id,
+      candidateHash: record.candidateHash,
+      state: record.state,
+      action,
+      failure: record.failure,
+      receipt: snapshot.receipt,
+    };
+  }
+
+  private async sendRunnerUpdate(
+    record: PublicationRequestRecord,
+    connectionOverride?: RunnerConnection,
+  ): Promise<void> {
+    const connection = connectionOverride ?? this.deps.registry.getRunner(record.runId);
+    if (connection === undefined) return;
+    const artifact = await this.repo.findArtifact(record.id, "candidate.bundle").catch(() => null);
+    const receipt = await this.repo.findReceiptByRequestId(record.id).catch(() => null);
+    const publication = this.buildRunnerUpdate(record, artifact, receipt);
+    connection.send({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_publication",
+      publication,
+    });
+  }
+}
+
+export type { PublicationArtifactRecord, PublicationReceiptRecord, PublicationRequestRecord };

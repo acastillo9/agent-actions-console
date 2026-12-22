@@ -104,6 +104,8 @@ export const BrowserCommandSchema = z.discriminatedUnion("type", [
       type: z.literal("dialog_response"),
       requestId: z.string().min(1).max(LIMITS.maxRequestIdLength),
       response: DialogResponseSchema,
+      publicationRequestId: z.string().uuid().optional(),
+      candidateHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     })
     .strict(),
   z
@@ -316,6 +318,7 @@ const errorCodeSchema = z.enum([
   "CHECKPOINT_UNSAFE_BOUNDARY",
   "CHECKPOINT_FAILED",
   "RESUME_FAILED",
+  "PUBLICATION_UNAVAILABLE",
   "INTERNAL_ERROR",
 ]);
 

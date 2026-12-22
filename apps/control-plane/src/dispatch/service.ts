@@ -23,6 +23,7 @@ import { findAllowedRepository } from "../auth/policy.js";
 import { toRunDetail, type RunDetail } from "../runs/repository.js";
 import type { OrchestrationRepository } from "../orchestration/repository.js";
 import type { OrchestrationService } from "../orchestration/service.js";
+import type { PublicationService } from "../publication/service.js";
 import type { DispatchRepository } from "./repository.js";
 
 export class DispatchError extends Error {
@@ -121,6 +122,7 @@ export class DispatchService {
       github: GitHubClient;
       orchestration: OrchestrationRepository;
       orchestrationService?: OrchestrationService;
+      publications?: PublicationService;
       now?: () => number;
     },
   ) {}
@@ -591,6 +593,9 @@ export class DispatchService {
       throw new DispatchError(409, "RUN_ALREADY_FINISHED", `Run is already ${run.status}`);
     }
     if (run.cancelRequestedAt !== null) {
+      await this.deps.publications
+        ?.cancelActiveForRun(run.id, "run_cancelled", "Run cancellation was requested")
+        .catch(() => undefined);
       return {
         statusCode: 202,
         body: { run: await this.detailWithOrchestration(run) },
@@ -630,6 +635,9 @@ export class DispatchService {
         details: { mechanism: "local_pending_cancel" },
       });
       this.deps.metrics.inc("run_cancelled_total");
+      await this.deps.publications
+        ?.cancelActiveForRun(run.id, "run_cancelled", "Run was cancelled before publication")
+        .catch(() => undefined);
       await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
       const updated = await this.deps.runs.findById(run.id);
       return {
@@ -673,6 +681,9 @@ export class DispatchService {
       },
     });
     this.deps.metrics.inc("run_cancelled_total");
+    await this.deps.publications
+      ?.cancelActiveForRun(run.id, "run_cancelled", "Run was cancelled by an operator")
+      .catch(() => undefined);
     return {
       statusCode: 202,
       body: { run: await this.detailWithOrchestration(updated ?? run) },

@@ -24,7 +24,8 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   restore (`src/checkpoint.ts`), lifecycle + bounded artifacts (`src/lifecycle.ts`,
   `src/artifacts.ts`), CLI (`src/cli.ts` → `dist/cli.js`), Pi-only layer (`src/pi/*`), and Phase 3
   Superpowers projector/parsers/artifact collector/read-only Git status
-  (`src/superpowers/*`).
+  (`src/superpowers/*`), and bounded committed publication candidate/bundle capture
+  (`src/publication.ts`).
 - `packages/pi-extension/` — companion Pi extension loaded alongside pinned Superpowers: phase/
   verification reporting tools, explicit approval dialogs, context injection (including
   compaction-surviving `factory_v1` reporting/approval expectations), finish/cleanup safety guard
@@ -39,7 +40,9 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   sockets (`src/relay/*`).
 - `apps/web/` — React + Vite UI: run list/detail (`src/pages`), GitHub/token login switch, admin
   `NewRun` (manual/legacy defaults with admin automatic/factory_v1 options), `CheckpointCard`,
-  text-only `OrchestrationCard`, cancel/checkpoint controls, HTTP history client (`src/api/runs.ts`),
+  text-only `OrchestrationCard`, publication candidate preview/binding and verified-vs-reported
+  receipt UI in `FinishCard`/`RunResult`, cancel/checkpoint controls, HTTP history client
+  (`src/api/runs.ts`),
   WebSocket client `src/api/socket.ts`, reducer `src/state/run.ts`, sequencing
   `src/state/sequence.ts`, RunResult, Phase 3 workflow components, preserved local Phase 1 console,
   Playwright e2e in `e2e/`.
@@ -52,16 +55,19 @@ non-production local/test mode keeps shared tokens for fixtures only (production
 - `tests/fixtures/` — executable fake Pi (`fake-pi.ts` with session JSONL + hostile/safe-boundary
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
   (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario
-  tokens for gates/verification/finish variants). `tests/integration/` tests real bridge,
+  tokens for gates/verification/finish variants; fake GitHub adds separate Publisher App keys,
+  permission-scoped tokens, branch/PR state, uncertain failure injection). Publication tests use
+  disposable Git/bare repositories, temporary PostgreSQL, and `tests/integration/publication.test.ts`. `tests/integration/` tests real bridge,
   control-plane/runner, Phase 3 workflow, Phase 4 security/resume, and `factory-bootstrap` with
   PostgreSQL; `tests/static/` checks workflow security.
 - `docs/` — VitePress documentation site (rooted at `docs/index.md`, with `.vitepress/` config/theme,
   `public/` assets, `guide/`, `console/`, `deployment/`, `reference/`, `development/` guides,
   `tests/docs/` browser smoke suite via root `playwright.docs.config.ts`) plus canonical
   `docs/threat-model.md`, `docs/architecture.md`, `docs/operations.md`,
-  `docs/verification/phase-{1,2,3,4}.md`, and `docs/verification/factory-bootstrap.md` (confirmed
-  owner decisions + threat boundaries, env/CLI/limits/workflow, acceptance evidence and residual
-  risks).
+  `docs/verification/phase-{1,2,3,4}.md`, `docs/verification/factory-bootstrap.md`, and
+  `docs/verification/secure-publication.md` (confirmed owner decisions + threat boundaries,
+  env/CLI/limits/workflow, acceptance evidence, residual risks, and unexecuted live acceptance
+  runbook).
 
 ## Setup and commands
 
@@ -150,15 +156,33 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   automatic), approved design/plan, completed execution/review evidence, no unresolved failed
   verification plus passing reported/observed verification or an explicit authorized recorded
   exception, and an explicit finish decision (non-publishing `keep_branch` allowed and retained as
-  `finishOption`; Plan 2 publication receipt gating is only an extension point). Clean unmet
-  shutdown is `failed/workflow_incomplete`; cancellation/checkpoint/provider/process/timeout outcomes
-  stay distinct. Manual/legacy behavior remains default and unchanged.
+  `finishOption`). Plan 2 adds candidate-bound one-shot `push_pr` approval and independent
+  host/GitHub verification: `factory_v1` `push_pr` completes successfully only after a persisted
+  verified publication receipt matching repository/base/branch/head/candidate/PR; unverified or
+  PR-less results are not normal completion. Clean unmet shutdown is `failed/workflow_incomplete`;
+  cancellation/checkpoint/provider/process/timeout outcomes stay distinct. Manual/legacy behavior
+  remains default and unchanged.
 - Run/prompt acceptance is not completion: only `agent_settled` ends active work. Sending `prompt`
   while streaming without explicit `streamingMode` fails `STREAMING_MODE_REQUIRED`. Remote
   completion/finalization waits for `agent_settled`, collects state/messages, writes redacted
   summary/events artifacts, emits `run_finalized`, waits durable ack, then exits. Deadlines are
   below six hours (default 325m under 330m job timeout) with inactivity and separate awaiting-human
   timeouts that never auto-approve; deadline triggers safe-boundary checkpoint/finalization.
+- Secure hosted publication: publishing is disabled by default (`PUBLISHING_ENABLED=false`) and
+  production fails closed without a complete separate Publisher App/allowlist/artifact-store config.
+  Finish approval is candidate-bound to host-observed Git repository/base ref+SHA/feature branch/head
+  SHA/candidate hash/request ID and consumed once; candidate changes after approval, non-approval,
+  decline, cancellation, timeout, later non-approval, run cancellation, and checkpoint resume never
+  reuse/unlock it. Hosted-mode agent `git push`/`gh pr create` stays blocked even after approval;
+  UI finish capability and companion guard use the same host policy (local opt-in preserved).
+  Runner uploads only a bounded committed feature-branch bundle through runner-session-authenticated
+  bounded endpoints; bundle bytes live only in the encrypted artifact store. The fixed publisher
+  validates bundle/base ancestry/diff/protected paths without running repository code/hooks,
+  isolates Git config/home/argv (`shell:false`, no force/tags/delete/direct-base/arbitrary remote),
+  persists PR number/URL independently verified via GitHub GET, and supports idempotent recovery
+  after uncertain push/PR create/restart/runner disconnect. Reported PR evidence and verified
+  receipts are never confused; receipt table/API is the only source for downstream Jira In Review.
+  Temp directories/leases/concurrency/attempts are bounded and cleaned.
 - Checkpoint only at an idle `agent_settled` safe boundary with no active tool/subagent/RPC
   command/blocking dialog/queue. Capture/restore uses bounded read-only Git + safe repo-relative
   paths (reject traversal/absolute/symlink/`.git`), stores private session/Git/untracked artifacts
@@ -184,8 +208,13 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   extension `prompt` response can wait on the dialog response—merging lanes deadlocks. `abort` with
   `clearQueue` must send `clear_queue` before `abort`. Each new operator/Phase 1 WS connection
   buffers live broadcasts until its first `resume` is replayed; preserve contiguous, duplicate-free
-  ordering. Never delete untracked files or force-clean worktrees; finish publishing in the trusted
-  workflow remains disabled (`contents: read`; no auto-push/create PR/merge).
+  ordering. Never delete untracked files or force-clean worktrees; the trusted agent workflow
+  remains read-only (`contents: read` + `id-token: write`, no agent-side push/PR/merge or write
+  credentials). Only the separate fixed control-plane publisher (separate Publisher App with
+  least-privilege repository-scoped `contents: write` + `pull_requests: write` installation tokens)
+  may publish an exact deterministic feature ref and create/reuse one PR after an authorized human
+  approves the exact committed candidate; auto-merge/PR approval/branch-protection changes remain
+  forbidden.
 - Tool arguments/results, errors, diagnostics, and run artifacts are bounded and best-effort
   redacted before logging/display/persistence/upload. Never print or commit credentials/secrets;
   workflow inputs/secrets must not be interpolated into run scripts. The trusted workflow uses

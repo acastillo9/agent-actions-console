@@ -208,6 +208,7 @@ export default withMermaid(
               { text: "Phase 3 — workflow dashboard", link: "/verification/phase-3" },
               { text: "Phase 4 — production hardening", link: "/verification/phase-4" },
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
+              { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
             ],
           },
         ],
@@ -231,6 +232,7 @@ export default withMermaid(
               { text: "Phase 3 — workflow dashboard", link: "/verification/phase-3" },
               { text: "Phase 4 — production hardening", link: "/verification/phase-4" },
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
+              { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
             ],
           },
         ],
@@ -244,6 +246,7 @@ export default withMermaid(
               { text: "Phase 3 — workflow dashboard", link: "/verification/phase-3" },
               { text: "Phase 4 — production hardening", link: "/verification/phase-4" },
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
+              { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
             ],
           },
           {

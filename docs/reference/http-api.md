@@ -12,6 +12,10 @@ uses the opaque operator session cookie.
 
 Unless noted, errors use `{ "error": "CODE", "message": "..." }` and an appropriate HTTP status.
 Oversized bodies return `413 PAYLOAD_TOO_LARGE`; malformed requests return `400 INVALID_REQUEST`.
+Run detail `publication` contains bounded candidate/diff preview, state, approval binding, failure,
+artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verified receipt metadata
+(receipt/request/run IDs, repository, base/branch/head, candidate hash, PR number/HTTPS URL/state,
+`github_api` source, `verifiedAt`); raw bundle bytes and publisher tokens are never returned.
 
 ## Endpoint summary
 
@@ -25,7 +29,7 @@ Oversized bodies return `413 PAYLOAD_TOO_LARGE`; malformed requests return `400 
 | `GET /api/auth/github/start` | Public + Origin check | Begin GitHub OAuth with state/nonce. |
 | `GET /api/auth/github/callback` | Public + state/nonce | Complete GitHub OAuth and set session cookie. |
 | `GET /api/runs` | Viewer (list filtered) | List accessible runs. |
-| `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata. |
+| `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata and bounded `publication` snapshot/receipt. |
 | `GET /api/runs/:id/events` | Viewer on repository | Bounded durable event history. |
 | `POST /api/runs` | Admin on repository | Dispatch fixed workflow or resume checkpoint (includes optional start mode/supervision policy). |
 | `POST /api/runs/:id/cancel` | Admin on repository | Cancel pending dispatch or GitHub Actions run. |
@@ -34,6 +38,9 @@ Oversized bodies return `413 PAYLOAD_TOO_LARGE`; malformed requests return `400 
 | `GET /api/metrics` | Admin | Content-free metrics as JSON or Prometheus text. |
 | `PUT /api/runner/checkpoints/:checkpointId` | Runner session | Upload encrypted checkpoint artifacts. |
 | `GET /api/runner/checkpoints/:checkpointId` | Runner session bound to resumed run | Download checkpoint artifacts. |
+| `POST /api/runner/publication/candidates` | Runner session | Submit host-observed committed candidate metadata or capture failure. |
+| `PUT /api/runner/publication-requests/:requestId/bundle` | Runner session | Upload bounded committed candidate bundle after approval (idempotent same manifest; encrypted at rest). |
+| `POST /api/runner/publication-requests/:requestId/failure` | Runner session | Report candidate/upload failure before publisher side effects. |
 | `GET /ws?runId=<uuid>` | Viewer on repository | Operator WebSocket: commands, replay, live events. |
 | `GET /runner` | Runner OIDC or bound session token | Outbound runner WebSocket. |
 

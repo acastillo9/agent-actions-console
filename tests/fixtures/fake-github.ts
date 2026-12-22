@@ -1,4 +1,5 @@
 import { createVerify } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -19,9 +20,33 @@ export interface FakeGitHubRecord {
   body: string;
 }
 
+export interface FakePullRequest {
+  number: number;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  merged: boolean;
+  html_url: string;
+  repository: { id: number; full_name: string };
+  base: {
+    ref: string;
+    sha: string;
+    repo: { id: number; full_name: string };
+  };
+  head: {
+    ref: string;
+    sha: string;
+    repo: { id: number; full_name: string };
+  };
+  owner: string;
+  name: string;
+}
+
 export interface FakeGitHubOptions {
   jwks?: { keys: unknown[] };
   appPublicKeyPem?: string;
+  publisherAppId?: string;
+  publisherAppPublicKeyPem?: string;
   codes?: Record<string, { accessToken: string; user: FakeOAuthUser }>;
   installationId?: number;
 }
@@ -31,6 +56,11 @@ type PermissionResolver = (
   owner: string,
   name: string,
 ) => FakeRepositoryPermission | Promise<FakeRepositoryPermission>;
+
+interface InstallationTokenRecord {
+  appId: string | null;
+  permissions: Record<string, unknown> | null;
+}
 
 export class FakeGitHubServer {
   private readonly server;
@@ -49,8 +79,29 @@ export class FakeGitHubServer {
     runId: string;
     authorization: string | undefined;
   }> = [];
-  readonly installationTokenRequests: Array<{ installationId: string; authorization: string | undefined }> = [];
-  readonly appJwtChecks: Array<{ valid: boolean; header: Record<string, unknown> }> = [];
+  readonly installationTokenRequests: Array<{
+    installationId: string;
+    authorization: string | undefined;
+    appId?: string | null;
+    permissions?: Record<string, unknown> | null;
+  }> = [];
+  readonly appJwtChecks: Array<{ valid: boolean; header: Record<string, unknown>; appId?: string | null }> = [];
+  readonly pulls: FakePullRequest[] = [];
+  readonly pullCreateRequests: Array<{
+    owner: string;
+    name: string;
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+    authorization: string | undefined;
+  }> = [];
+  readonly pullListRequests: Array<{
+    owner: string;
+    name: string;
+    query: string;
+    authorization: string | undefined;
+  }> = [];
   private oauthCodes = new Map<string, { accessToken: string; user: FakeOAuthUser }>();
   private userTokens = new Map<string, FakeOAuthUser>();
   private permissionResolver: PermissionResolver = () => ({
@@ -58,16 +109,30 @@ export class FakeGitHubServer {
     permission: "read",
   });
   private repositoryInfo = new Map<string, { id: number; owner: string; name: string; fork: boolean }>();
+  private branchHeads = new Map<string, string>();
+  private gitRepos = new Map<string, string>();
+  private installationTokens = new Map<string, InstallationTokenRecord>();
   private dispatchStatus = 204;
   private cancelStatus = 202;
   private nextInstallationToken = 1;
+  private nextPullNumber = 1;
   private readonly appPublicKeyPem?: string;
+  private readonly publisherAppId?: string;
+  private readonly publisherAppPublicKeyPem?: string;
   private readonly jwks?: { keys: unknown[] };
   private readonly defaultInstallationId: number;
+  private pullCreateFailuresRemaining = 0;
+  private pullCreateFailureStatus = 500;
+  private createThenFailPullCreates = 0;
+  private createThenFailStatus = 500;
+  private pullGetFailuresRemaining = 0;
+  private pullGetFailureStatus = 500;
 
   constructor(options: FakeGitHubOptions = {}) {
     this.jwks = options.jwks;
     this.appPublicKeyPem = options.appPublicKeyPem;
+    this.publisherAppId = options.publisherAppId;
+    this.publisherAppPublicKeyPem = options.publisherAppPublicKeyPem;
     this.defaultInstallationId = options.installationId ?? 77;
     for (const [code, entry] of Object.entries(options.codes ?? {})) {
       this.oauthCodes.set(code, entry);
@@ -94,7 +159,12 @@ export class FakeGitHubServer {
   }
 
   async close(): Promise<void> {
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));
+    this.server.closeAllConnections?.();
+    await Promise.race([
+      closed,
+      new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+    ]);
   }
 
   addOAuthCode(code: string, accessToken: string, user: FakeOAuthUser): void {
@@ -123,12 +193,81 @@ export class FakeGitHubServer {
     });
   }
 
+  setBranchHead(owner: string, name: string, branch: string, sha: string): void {
+    this.branchHeads.set(`${owner}/${name}:${branch}`, sha);
+  }
+
+  setGitRepo(owner: string, name: string, bareRepoPath: string): void {
+    this.gitRepos.set(`${owner}/${name}`.toLowerCase(), bareRepoPath);
+  }
+
   setDispatchStatus(status: number): void {
     this.dispatchStatus = status;
   }
 
   setCancelStatus(status: number): void {
     this.cancelStatus = status;
+  }
+
+  failNextPullCreates(count: number, status = 500): void {
+    this.pullCreateFailuresRemaining = count;
+    this.pullCreateFailureStatus = status;
+  }
+
+  createThenFailNextPullCreates(count: number, status = 500): void {
+    this.createThenFailPullCreates = count;
+    this.createThenFailStatus = status;
+  }
+
+  failNextPullGets(count: number, status = 500): void {
+    this.pullGetFailuresRemaining = count;
+    this.pullGetFailureStatus = status;
+  }
+
+  addPullRequest(input: {
+    owner: string;
+    name: string;
+    number?: number;
+    baseRef: string;
+    baseSha: string;
+    headRef: string;
+    headSha: string;
+    state?: "open" | "closed";
+    merged?: boolean;
+    url?: string;
+    headRepoFullName?: string;
+  }): FakePullRequest {
+    const info = this.repositoryInfo.get(`${input.owner}/${input.name}`.toLowerCase());
+    const repositoryId = info?.id ?? 1;
+    const number = input.number ?? this.nextPullNumber++;
+    this.nextPullNumber = Math.max(this.nextPullNumber, number + 1);
+    const fullName = `${input.owner}/${input.name}`;
+    const pr: FakePullRequest = {
+      number,
+      title: "Existing pull request",
+      body: "Existing body",
+      state: input.state ?? "open",
+      merged: input.merged ?? false,
+      html_url: input.url ?? `https://github.com/${fullName}/pull/${number}`,
+      repository: { id: repositoryId, full_name: fullName },
+      base: {
+        ref: input.baseRef,
+        sha: input.baseSha,
+        repo: { id: repositoryId, full_name: fullName },
+      },
+      head: {
+        ref: input.headRef,
+        sha: input.headSha,
+        repo: {
+          id: repositoryId,
+          full_name: input.headRepoFullName ?? fullName,
+        },
+      },
+      owner: input.owner,
+      name: input.name,
+    };
+    this.pulls.push(pr);
+    return pr;
   }
 
   private send(response: ServerResponse, status: number, body?: unknown): void {
@@ -155,25 +294,85 @@ export class FakeGitHubServer {
     return header.slice("Bearer ".length);
   }
 
-  private verifyAppJwt(token: string | undefined): boolean {
-    if (token === undefined || this.appPublicKeyPem === undefined) return false;
+  private decodeJwtPayload(token: string): Record<string, unknown> | null {
     const parts = token.split(".");
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3 || parts[1] === undefined) return null;
+    try {
+      return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  private verifyAppJwt(token: string | undefined): { valid: boolean; appId: string | null } {
+    if (token === undefined) return { valid: false, appId: null };
+    const parts = token.split(".");
+    if (parts.length !== 3) return { valid: false, appId: null };
     const [headerPart, payloadPart, signaturePart] = parts;
-    if (!headerPart || !payloadPart || !signaturePart) return false;
+    if (!headerPart || !payloadPart || !signaturePart) return { valid: false, appId: null };
     let header: Record<string, unknown> = {};
+    let payload: Record<string, unknown> = {};
     try {
       header = JSON.parse(Buffer.from(headerPart, "base64url").toString("utf8")) as Record<string, unknown>;
+      payload = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8")) as Record<string, unknown>;
+      const iss = typeof payload.iss === "string" ? payload.iss : null;
+      const isPublisher = this.publisherAppId !== undefined && iss === this.publisherAppId;
+      const publicKey = isPublisher ? this.publisherAppPublicKeyPem : this.appPublicKeyPem;
+      if (publicKey === undefined) {
+        this.appJwtChecks.push({ valid: false, header, appId: iss });
+        return { valid: false, appId: iss };
+      }
       const verifier = createVerify("RSA-SHA256");
       verifier.update(`${headerPart}.${payloadPart}`);
       verifier.end();
-      const valid = verifier.verify(this.appPublicKeyPem, Buffer.from(signaturePart, "base64url"));
-      this.appJwtChecks.push({ valid, header });
-      return valid;
+      const valid = verifier.verify(publicKey, Buffer.from(signaturePart, "base64url"));
+      this.appJwtChecks.push({ valid, header, appId: iss });
+      return { valid, appId: iss };
     } catch {
-      this.appJwtChecks.push({ valid: false, header });
-      return false;
+      this.appJwtChecks.push({ valid: false, header, appId: null });
+      return { valid: false, appId: null };
     }
+  }
+
+  private tokenRecord(request: IncomingMessage): InstallationTokenRecord | null {
+    const token = this.bearer(request);
+    if (token === undefined) return null;
+    return this.installationTokens.get(token) ?? null;
+  }
+
+  private publisherTokenOk(request: IncomingMessage): boolean {
+    const token = this.bearer(request);
+    if (token === undefined) return false;
+    const record = this.installationTokens.get(token);
+    if (!record) return false;
+    if (this.publisherAppId !== undefined) return record.appId === this.publisherAppId;
+    return token.startsWith("inst-token-");
+  }
+
+  private dispatchTokenOk(request: IncomingMessage): boolean {
+    const token = this.bearer(request);
+    if (token === undefined) return false;
+    const record = this.installationTokens.get(token);
+    if (!record) return false;
+    if (this.publisherAppId !== undefined && record.appId === this.publisherAppId) return false;
+    return true;
+  }
+
+  private resolveBranchSha(owner: string, name: string, branch: string): string | null {
+    const repoPath = this.gitRepos.get(`${owner}/${name}`.toLowerCase());
+    if (repoPath !== undefined) {
+      try {
+        const sha = execFileSync(
+          "git",
+          ["--git-dir", repoPath, "rev-parse", "--verify", `refs/heads/${branch}`],
+          { encoding: "utf8" },
+        ).trim();
+        if (/^[0-9a-f]{7,64}$/.test(sha)) return sha;
+      } catch {
+        // Fall back to explicitly configured branch heads.
+      }
+    }
+    return this.branchHeads.get(`${owner}/${name}:${branch}`) ?? null;
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -214,8 +413,8 @@ export class FakeGitHubServer {
       return;
     }
     if (path === "/app/installations" && method === "GET") {
-      const appJwt = this.bearer(request);
-      if (!this.verifyAppJwt(appJwt)) {
+      const appJwt = this.verifyAppJwt(this.bearer(request));
+      if (!appJwt.valid) {
         this.send(response, 401, { message: "Bad App JWT" });
         return;
       }
@@ -224,14 +423,29 @@ export class FakeGitHubServer {
     }
     let match = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path);
     if (match && method === "POST") {
-      const appJwt = this.bearer(request);
-      if (!this.verifyAppJwt(appJwt)) {
+      const appJwt = this.verifyAppJwt(this.bearer(request));
+      if (!appJwt.valid) {
         this.send(response, 401, { message: "Bad App JWT" });
         return;
       }
+      let permissions: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(body) as { permissions?: unknown };
+        if (typeof parsed.permissions === "object" && parsed.permissions !== null) {
+          permissions = parsed.permissions as Record<string, unknown>;
+        }
+      } catch {
+        permissions = null;
+      }
       const installationId = match[1] ?? "";
-      this.installationTokenRequests.push({ installationId, authorization: request.headers.authorization });
+      this.installationTokenRequests.push({
+        installationId,
+        authorization: request.headers.authorization,
+        appId: appJwt.appId,
+        permissions,
+      });
       const token = `inst-token-${this.nextInstallationToken++}`;
+      this.installationTokens.set(token, { appId: appJwt.appId, permissions });
       this.send(response, 201, {
         token,
         expires_at: new Date(Date.now() + 50 * 60 * 1000).toISOString(),
@@ -240,14 +454,14 @@ export class FakeGitHubServer {
     }
     match = /^\/repos\/([^/]+)\/([^/]+)\/installation$/.exec(path);
     if (match && method === "GET") {
-      const appJwt = this.bearer(request);
-      if (!this.verifyAppJwt(appJwt)) {
+      const appJwt = this.verifyAppJwt(this.bearer(request));
+      if (!appJwt.valid) {
         this.send(response, 401, { message: "Bad App JWT" });
         return;
       }
       this.send(response, 200, {
         id: this.defaultInstallationId,
-        account: { login: match[1] },
+        account: { login: decodeURIComponent(match[1] ?? "") },
       });
       return;
     }
@@ -262,8 +476,7 @@ export class FakeGitHubServer {
       } catch {
         // Invalid JSON handled by status below.
       }
-      const auth = this.bearer(request);
-      if (auth !== "inst-token-1" && !auth?.startsWith("inst-token-")) {
+      if (!this.dispatchTokenOk(request)) {
         this.send(response, 401, { message: "Bad installation token" });
         return;
       }
@@ -283,6 +496,10 @@ export class FakeGitHubServer {
     }
     match = /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/cancel$/.exec(path);
     if (match && method === "POST") {
+      if (!this.dispatchTokenOk(request)) {
+        this.send(response, 401, { message: "Bad installation token" });
+        return;
+      }
       this.cancelRequests.push({
         owner: decodeURIComponent(match[1] ?? ""),
         name: decodeURIComponent(match[2] ?? ""),
@@ -290,6 +507,147 @@ export class FakeGitHubServer {
         authorization: request.headers.authorization,
       });
       this.send(response, this.cancelStatus, this.cancelStatus === 202 ? undefined : { message: "cancel failed" });
+      return;
+    }
+    match = /^\/repos\/([^/]+)\/([^/]+)\/pulls$/.exec(path);
+    if (match && method === "GET") {
+      const owner = decodeURIComponent(match[1] ?? "");
+      const name = decodeURIComponent(match[2] ?? "");
+      this.pullListRequests.push({
+        owner,
+        name,
+        query: url.search,
+        authorization: request.headers.authorization,
+      });
+      if (!this.publisherTokenOk(request)) {
+        this.send(response, 401, { message: "Bad publisher token" });
+        return;
+      }
+      const state = url.searchParams.get("state") ?? "open";
+      const head = url.searchParams.get("head");
+      const [headOwner, headBranch] =
+        head !== null && head.includes(":") ? head.split(":", 2) : [undefined, undefined];
+      const result = this.pulls.filter((pr) => {
+        if (pr.owner.toLowerCase() !== owner.toLowerCase() || pr.name.toLowerCase() !== name.toLowerCase()) {
+          return false;
+        }
+        if (state !== "all" && pr.state !== state) return false;
+        if (headBranch !== undefined && pr.head.ref !== headBranch) return false;
+        if (
+          headOwner !== undefined &&
+          pr.head.repo.full_name.toLowerCase() !== `${headOwner}/${name}`.toLowerCase()
+        ) {
+          return false;
+        }
+        return true;
+      });
+      this.send(response, 200, result);
+      return;
+    }
+    if (match && method === "POST") {
+      const owner = decodeURIComponent(match[1] ?? "");
+      const name = decodeURIComponent(match[2] ?? "");
+      let parsed: { title?: unknown; head?: unknown; base?: unknown; body?: unknown } = {};
+      try {
+        parsed = JSON.parse(body) as { title?: unknown; head?: unknown; base?: unknown; body?: unknown };
+      } catch {
+        // Handled below.
+      }
+      const title = typeof parsed.title === "string" ? parsed.title : "";
+      const head = typeof parsed.head === "string" ? parsed.head : "";
+      const base = typeof parsed.base === "string" ? parsed.base : "";
+      const prBody = typeof parsed.body === "string" ? parsed.body : "";
+      this.pullCreateRequests.push({
+        owner,
+        name,
+        title,
+        head,
+        base,
+        body: prBody,
+        authorization: request.headers.authorization,
+      });
+      if (!this.publisherTokenOk(request)) {
+        this.send(response, 401, { message: "Bad publisher token" });
+        return;
+      }
+      if (title.length === 0 || head.length === 0 || base.length === 0) {
+        this.send(response, 422, { message: "Validation failed" });
+        return;
+      }
+      if (this.pullCreateFailuresRemaining > 0) {
+        this.pullCreateFailuresRemaining -= 1;
+        this.send(response, this.pullCreateFailureStatus, { message: "simulated pull create failure" });
+        return;
+      }
+      const info = this.repositoryInfo.get(`${owner}/${name}`.toLowerCase());
+      const repoId = info?.id ?? 1;
+      const fullName = `${owner}/${name}`;
+      const headSha = this.resolveBranchSha(owner, name, head);
+      const baseSha = this.resolveBranchSha(owner, name, base);
+      if (headSha === null || baseSha === null) {
+        this.send(response, 422, { message: "Unknown head or base branch" });
+        return;
+      }
+      const duplicate = this.pulls.find(
+        (pr) =>
+          pr.owner.toLowerCase() === owner.toLowerCase() &&
+          pr.name.toLowerCase() === name.toLowerCase() &&
+          pr.state === "open" &&
+          pr.head.ref === head &&
+          pr.base.ref === base,
+      );
+      if (duplicate) {
+        this.send(response, 422, { message: "A pull request already exists" });
+        return;
+      }
+      const number = this.nextPullNumber++;
+      const pr: FakePullRequest = {
+        number,
+        title,
+        body: prBody,
+        state: "open",
+        merged: false,
+        html_url: `https://github.com/${fullName}/pull/${number}`,
+        repository: { id: repoId, full_name: fullName },
+        base: { ref: base, sha: baseSha, repo: { id: repoId, full_name: fullName } },
+        head: { ref: head, sha: headSha, repo: { id: repoId, full_name: fullName } },
+        owner,
+        name,
+      };
+      this.pulls.push(pr);
+      if (this.createThenFailPullCreates > 0) {
+        this.createThenFailPullCreates -= 1;
+        this.send(response, this.createThenFailStatus, { message: "simulated uncertain pull create" });
+        return;
+      }
+      this.send(response, 201, pr);
+      return;
+    }
+    match = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)$/.exec(path);
+    if (match && method === "GET") {
+      const owner = decodeURIComponent(match[1] ?? "");
+      const name = decodeURIComponent(match[2] ?? "");
+      const number = Number(match[3] ?? "0");
+      if (!this.publisherTokenOk(request)) {
+        this.send(response, 401, { message: "Bad publisher token" });
+        return;
+      }
+      if (this.pullGetFailuresRemaining > 0) {
+        this.pullGetFailuresRemaining -= 1;
+        this.send(response, this.pullGetFailureStatus, { message: "simulated verification failure" });
+        return;
+      }
+      const pr = this.pulls.find(
+        (candidate) =>
+          candidate.number === number &&
+          candidate.owner.toLowerCase() === owner.toLowerCase() &&
+          candidate.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (!pr) {
+        this.send(response, 404, { message: "Not Found" });
+        return;
+      }
+      this.send(response, 200, pr);
       return;
     }
     match = /^\/repos\/([^/]+)\/([^/]+)\/collaborators\/([^/]+)\/permission$/.exec(path);
@@ -318,19 +676,19 @@ export class FakeGitHubServer {
       }
       const owner = decodeURIComponent(match[1] ?? "");
       const name = decodeURIComponent(match[2] ?? "");
-      if (token.startsWith("inst-token-")) {
+      const tokenRecordValue = this.installationTokens.get(token);
+      if (tokenRecordValue !== undefined) {
         const info = this.repositoryInfo.get(`${owner}/${name}`.toLowerCase());
         if (!info) {
           this.send(response, 404, { message: "Not Found" });
           return;
         }
         const resolvedInfo = info;
-        const ownerInfo = { login: resolvedInfo.owner };
         this.send(response, 200, {
           id: resolvedInfo.id,
           name: resolvedInfo.name,
           full_name: `${resolvedInfo.owner}/${resolvedInfo.name}`,
-          owner: ownerInfo,
+          owner: { login: resolvedInfo.owner },
           fork: resolvedInfo.fork,
         });
         return;

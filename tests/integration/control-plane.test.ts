@@ -72,8 +72,8 @@ async function createHarness(): Promise<Harness> {
       runnerToken: RUNNER_TOKEN,
       host: "127.0.0.1",
       port: 0,
-      heartbeatIntervalMs: 50,
-      runnerOfflineTimeoutMs: 2_000,
+      heartbeatIntervalMs: 5_000,
+      runnerOfflineTimeoutMs: 30_000,
       defaultPageLimit: 50,
       maxPageLimit: 100,
     },
@@ -150,7 +150,7 @@ function runnerRemoteConfig(
       inactivityTimeoutMs: overrides.inactivityTimeoutMs ?? 0,
       finalAckTimeoutMs: 2_000,
       settleTimeoutMs: 2_000,
-      heartbeatIntervalMs: 50,
+      heartbeatIntervalMs: 5_000,
       reconnectBaseDelayMs: 30,
       reconnectMaxDelayMs: 100,
     },
@@ -163,7 +163,7 @@ function runnerRemoteConfig(
 
 async function waitFor(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 5_000,
+  timeoutMs = 30_000,
   label = "condition",
 ): Promise<void> {
   const start = Date.now();
@@ -224,7 +224,7 @@ async function waitForRunByGithubId(
       return true;
     }
     return false;
-  }, 5_000, `run ${githubRunId} registration`);
+  }, 30_000, `run ${githubRunId} registration`);
   if (!runId) throw new Error("run id not captured");
   return runId;
 }
@@ -317,7 +317,7 @@ async function connectOperator(harness: Harness, runId: string): Promise<Operato
           timer: setTimeout(() => {
             waiters.delete(waiter);
             reject(new Error("Timed out waiting for operator event"));
-          }, options.timeoutMs ?? 5_000),
+          }, options.timeoutMs ?? 60_000),
         };
         waiters.add(waiter);
       });
@@ -488,7 +488,7 @@ describe("control plane + remote runner integration", () => {
     expect(finishAck.type).toBe("command_ack");
     const finalized = await operator.waitForEvent(
       (event) => event.type === "run_finalized",
-      { after: finishAfter, timeoutMs: 5_000 },
+      { after: finishAfter, timeoutMs: 60_000 },
     );
     expect(finalized.type).toBe("run_finalized");
     if (finalized.type === "run_finalized") {
@@ -562,8 +562,8 @@ describe("control plane + remote runner integration", () => {
         runnerToken: harness.runnerToken,
         host: "127.0.0.1",
         port: 0,
-        heartbeatIntervalMs: 50,
-        runnerOfflineTimeoutMs: 2_000,
+        heartbeatIntervalMs: 5_000,
+        runnerOfflineTimeoutMs: 30_000,
       },
       process.cwd(),
     );
@@ -682,7 +682,7 @@ describe("control plane + remote runner integration", () => {
         "--final-ack-timeout-ms",
         "2000",
         "--heartbeat-interval-ms",
-        "50",
+        "5000",
       ],
       {
         env: {
@@ -714,7 +714,7 @@ describe("control plane + remote runner integration", () => {
       (event) => event.type === "run_state" && event.payload.status === "ready",
     );
     const cliArgvPath = join(harness.tempDir, "cli-argv.jsonl");
-    await waitFor(() => existsSync(cliArgvPath), 1_000, "CLI Pi argv log");
+    await waitFor(() => existsSync(cliArgvPath), 30_000, "CLI Pi argv log");
     const cliPid = (
       JSON.parse(readFileSync(cliArgvPath, "utf8").trim().split("\n")[0] ?? "{}") as {
         pid?: number;

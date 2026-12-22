@@ -149,6 +149,7 @@ export type ErrorCode =
   | "CHECKPOINT_UNSAFE_BOUNDARY"
   | "CHECKPOINT_FAILED"
   | "RESUME_FAILED"
+  | "PUBLICATION_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
 export interface CommandErrorPayload {

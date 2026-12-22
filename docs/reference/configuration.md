@@ -42,6 +42,10 @@ required security control is missing or unsafe.
 | Variable | Default | Notes |
 |---|---|---|
 | `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` | Required in production | Least-privilege App for fixed workflow dispatch/cancel. PEM literal `\n` accepted. |
+| `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication. Production fails closed when enabled without complete Publisher App/allowlist/encrypted artifact config. |
+| `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | Required when `PUBLISHING_ENABLED=true` | Separate least-privilege Publisher App (must differ from dispatch App) installed only on exact allowlisted repositories; installation tokens request only `contents: write` + `pull_requests: write`. |
+| `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher GitHub API base URL override. |
+| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` / `PUBLISHER_TEMP_DIR` | `1` / `60000` / `60000` / `5` / OS temp | Bounded single-node worker concurrency, DB lease, Git/API timeout, attempt bound, and isolated temporary workdir root. |
 | `GITHUB_OIDC_AUDIENCE` | Required in production | Must match repository variable `CONTROL_PLANE_OIDC_AUDIENCE`. |
 | `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_JWKS_URL` | GitHub Actions issuer/JWKS | HTTPS or loopback override. |
 | `ALLOWED_REPOSITORIES` | Required in production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards or duplicates. |
@@ -93,7 +97,11 @@ Key authentication variables:
   [CLI table](/reference/cli#remote-flags-and-environment). `RUN_START_MODE`
   (`manual`/`automatic`, default `manual`) and `RUN_SUPERVISION_POLICY` (`legacy`/`factory_v1`,
   default `legacy`) are validated host metadata forwarded from the fixed workflow inputs; manual
-  browser/Jira flows remain the default.
+  browser/Jira flows remain the default. `RUN_PUBLICATION_WAIT_TIMEOUT_MS` (or
+  `--publication-wait-timeout-ms`, default `30000`) bounds the runner's wait for a verified
+  publication receipt before `factory_v1` `push_pr` finalization. `RUN_FINISH_PUBLISH_ENABLED`
+  remains a local/legacy opt-in; `factory_v1` hosted publication capability comes from control-plane
+  policy.
 
 Runner authentication secrets are never accepted as CLI flags or URLs.
 
@@ -110,7 +118,10 @@ Runner authentication secrets are never accepted as CLI flags or URLs.
 | `start_mode` / `supervision_policy` | Workflow dispatch inputs | No | Validated `manual`/`automatic` and `legacy`/`factory_v1`, defaulting to manual/legacy. |
 
 There is no production `CONTROL_PLANE_RUNNER_TOKEN` secret. The workflow pins actions, Node, pnpm,
-Pi, and Superpowers and grants only `contents: read` and `id-token: write`.
+Pi, and Superpowers and grants only `contents: read` and `id-token: write`. Publisher App
+credentials and `PUBLISHING_ENABLED` belong only to the control plane, never the workflow secrets.
+`GET /api/runs/:id` exposes bounded `publication` metadata and `publication.receipt` for verified
+PR evidence; agent-reported PR links remain `reported`/unverified (`source`, `verified` fields).
 
 ## Compose interpolation variables
 

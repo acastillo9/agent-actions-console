@@ -958,7 +958,11 @@ export function buildWorkflowProjection(
   }
   const pullRequest =
     latestPullRequestReport !== null && latestPullRequestReport.url !== null
-      ? { url: latestPullRequestReport.url }
+      ? {
+          url: latestPullRequestReport.url,
+          verified: false,
+          source: "reported" as const,
+        }
       : null;
   const finishSource: EvidenceSource =
     latestFinish !== null ? "reported" : branch !== null || commit !== null ? branchSource : "unknown";

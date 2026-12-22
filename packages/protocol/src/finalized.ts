@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { VerifiedPublicationReceiptSchema, type VerifiedPublicationReceipt } from "./publication.js";
 
 export const RELAY_LIMITS = {
   /** Maximum WebSocket frame accepted on relay sockets. */
@@ -28,6 +29,10 @@ export interface RunArtifactRef {
 export interface RunPullRequestRef {
   url: string;
   number?: number;
+  /** Distinguishes host/GitHub-verified receipts from agent-reported URLs. */
+  verified?: boolean;
+  source?: "reported" | "verified";
+  receiptId?: string;
 }
 
 export interface RunFinalizedPayload {
@@ -44,6 +49,8 @@ export interface RunFinalizedPayload {
   sessionId?: string | null;
   /** Explicit finish decision retained for downstream Jira/publication mapping. */
   finishOption?: "push_pr" | "keep_branch" | "merge_local" | null;
+  /** Host/GitHub-verified publication receipt; null/absent for non-publishing finishes. */
+  publicationReceipt?: VerifiedPublicationReceipt | null;
 }
 
 const safeRelativeArtifactPath = z
@@ -84,6 +91,9 @@ export const RunFinalizedPayloadSchema = z
           .url()
           .refine((value) => value.startsWith("https://"), "pull request URL must use https://"),
         number: z.number().int().positive().optional(),
+        verified: z.boolean().optional(),
+        source: z.enum(["reported", "verified"]).optional(),
+        receiptId: z.string().uuid().optional(),
       })
       .strict()
       .nullable(),
@@ -92,5 +102,6 @@ export const RunFinalizedPayloadSchema = z
     messageCount: z.number().int().min(0).optional(),
     sessionId: z.string().max(256).nullable().optional(),
     finishOption: z.enum(["push_pr", "keep_branch", "merge_local"]).nullable().optional(),
+    publicationReceipt: VerifiedPublicationReceiptSchema.nullable().optional(),
   })
   .strict();

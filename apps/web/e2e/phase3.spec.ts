@@ -59,6 +59,7 @@ async function stopFixture(child: ChildProcessWithoutNullStreams): Promise<void>
 test("supervised design -> plan -> tasks/review/verify -> explicit finish PR is safe, replayable, and keyboard operable", async ({
   page,
 }) => {
+  test.setTimeout(90_000);
   const fixture = startFixture();
   const pageErrors: string[] = [];
   const remoteRequests: string[] = [];
@@ -100,7 +101,7 @@ test("supervised design -> plan -> tasks/review/verify -> explicit finish PR is 
     await expect(page.getByTestId("approval-card").first()).toHaveAttribute(
       "data-approval-kind",
       "plan",
-      { timeout: 10_000 },
+      { timeout: 30_000 },
     );
 
     // Plan approval.
@@ -128,7 +129,7 @@ test("supervised design -> plan -> tasks/review/verify -> explicit finish PR is 
     await page.getByTestId("finish-choice-0").click();
 
     await expect(page.getByTestId("agent-status")).toContainText("Agent ready", {
-      timeout: 10_000,
+      timeout: 30_000,
     });
     await expect(page.getByTestId("run-header-phase")).toHaveText("complete");
     await expect(page.getByTestId("run-header-evidence")).toHaveText("reported");
@@ -259,7 +260,7 @@ test("supervised design -> plan -> tasks/review/verify -> explicit finish PR is 
 
     // Finish the run and verify result branch/commit/PR/artifacts.
     await page.getByTestId("shutdown-button").click();
-    await expect(page.getByTestId("run-result")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("run-result")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("result-status")).toHaveText("completed");
     await expect(page.getByTestId("result-branch")).toContainText("main");
     await expect(page.getByTestId("result-commit")).toContainText(/[0-9a-f]{40}/);

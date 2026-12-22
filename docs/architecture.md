@@ -179,7 +179,9 @@ flowchart LR
    completion; only `agent_settled` ends active work. Remote completion waits for `agent_settled`,
    snapshots state/messages, writes redacted summary/events artifacts, emits `run_finalized`, waits
    for durable ack, and shuts Pi down. Cleanup never deletes untracked files or force-resets the
-   target repository; nothing auto-pushes/creates PRs/merges.
+   target repository. The agent job never auto-pushes/creates PRs/merges; hosted publication is
+   performed only by the separate fixed control-plane publisher after candidate-bound approval,
+   and auto-merge remains forbidden.
 7. **Safe-boundary checkpoint/resume:** A checkpoint is allowed only at an idle `agent_settled`
    boundary: Pi ready, `agent_active` false, no pending dialogs, no active tool/subagent calls, no
    queued work, and no pending Pi RPC requests. On request/deadline active work is aborted and given
@@ -396,14 +398,80 @@ flowchart LR
   exception, and an explicit finish decision (`push_pr`/`merge_local` approved; `keep_branch`
   non-publishing allowed and retained as `finishOption`). Legacy/manual completion is unchanged;
   clean factory shutdown with unmet gates finalizes `failed/workflow_incomplete`, while
-  cancellation/checkpoint/provider/process/timeout outcomes remain distinct. Plan 2 can require a
-  verified publication receipt for `push_pr` via the policy extension point.
+  cancellation/checkpoint/provider/process/timeout outcomes remain distinct. Plan 2 requires a
+  persisted verified publication receipt for `factory_v1` `push_pr` completion.
 - **Companion/UI:** companion context instructions carry factory_v1 expectations across compaction
   without auto-approval or autonomous continuation prompts; idle factory runs with unmet gates
   surface `waiting_for_human_input`/`waiting_for_approval`/`ready_for_finish` host states. The
   dashboard shows a separate text-only `OrchestrationCard` plus additive list metadata, never
   conflated with the phase stepper; `NewRun` offers manual/legacy defaults with admin-selectable
   automatic/factory_v1 while server validation remains authoritative.
+
+## Secure hosted GitHub PR publication (Plan 2)
+
+```mermaid
+flowchart LR
+  Pi["Pi finish approval request\n(agent never pushes/PRs)"] --> Runner["RemoteRunner\nread-only Git candidate capture"]
+  Runner -->|"runner-session auth\nPOST candidate"| CP["Control plane\npublication request"]
+  CP --> UI["Dashboard candidate preview\n(base/branch/head/diff/verification)"]
+  UI -->|"dialog_response + requestId/hash"| OpWS["Operator WSS\nrevalidates binding/role"]
+  OpWS --> Approval["One-shot durable approval\nrequest/candidate/actor bound"]
+  Approval -->|"runner_publication upload_bundle"| Runner
+  Runner -->|"encrypted artifact store\nPUT bounded bundle"| Store[("AES-256-GCM artifact store\npublications/<requestId>/candidate.bundle")]
+  Store --> Worker["Fixed publisher worker\nseparate Publisher App\nisolated temp Git + leases"]
+  Worker -->|"push exact feature ref\nGitHub API create/get PR"| GH["GitHub\nPublisher App: contents/pull_requests write"]
+  Worker -->|"independent GET verification\npersist receipt"| DB[("publication_requests /\npublication_artifacts /\npublication_receipts")]
+  DB --> Finish["factory_v1 push_pr completion\nverified receipt gated"]
+```
+
+- **Contracts/state:** `packages/protocol/src/publication.ts` defines candidate/diff/bundle/approval/
+  receipt/failure/policy/update/PR-template schemas; publication state (`requested →
+  candidate_pending → awaiting_approval → approved → uploading → publishing → pushed → pr_created →
+  verified`, plus `failed`/`cancelled`) is orthogonal to transport status and durable in migration 4
+  (`publication_requests`, `publication_artifacts`, `publication_receipts`,
+  `run_approval_records` publication binding/consumption columns) with one-active-per-run,
+  repository/idempotency, and repository/branch/head uniqueness. No sequence-0 runner events are
+  fabricated. `dialog_response` adds optional UI request/candidate binding; `runner_registered`/
+  `runner_policy` add publication policy; `runner_publication` updates action/state/failure/receipt;
+  `run_finalized` adds optional `publicationReceipt`; PR refs add additive `verified`/`source`/
+  `receiptId`.
+- **Candidate/approval authority:** `packages/runner-bridge/src/publication.ts` captures committed
+  `base...head` candidates from read-only Git state (origin/repo identity, branch base ref,
+  ancestry, clean worktree, no changes/limits/protected `.github/workflows/**`/symlink/submodule/
+  unsafe-path checks, bounded diff/bundle) when Pi starts a finish approval. `RemoteRunner` submits
+  it via runner-session auth; the control plane validates and stores bounded metadata/preview. The
+  dashboard `FinishCard` displays it and binds `push_pr` responses to request ID/candidate hash; the
+  operator socket revalidates and the orchestration service binds a durable approval record
+  (request/candidate/repository/base/branch/head/actor/role) exactly once, consumed on upload.
+  Generic confirm, design/plan/free text/keep/decline/cancel/expiry/later non-approval/run cancel/
+  candidate change revoke or block publication. Hosted policy masks/unlocks UI capability and
+  companion guard together; hosted agent `git push`/`gh pr create` stays blocked; local explicit
+  opt-in behavior is preserved.
+- **Upload boundary:** runner-session-authenticated endpoints `POST /api/runner/publication/candidates`,
+  `PUT /api/runner/publication-requests/:id/bundle`, and `POST /api/runner/publication-requests/:id/
+  failure` validate run/repo/attempt/approved candidate/hash/size/idempotent same manifest; bundle
+  bytes are stored encrypted only; browser/API/events/audit/artifact metadata never expose bundle
+  bytes, storage keys, or tokens. One approval cannot be reused for a new request/candidate.
+- **Fixed publisher:** feature-disabled-by-default config `PUBLISHING_ENABLED` plus separate
+  `githubPublisher` App (`GITHUB_PUBLISHER_APP_ID`/`GITHUB_PUBLISHER_APP_PRIVATE_KEY`), bounded
+  concurrency/lease/attempt/timeout/temp-dir settings; production fails closed without complete
+  policy/config and distinct dispatch/publisher app IDs (`describeConfig` omits secrets).
+  `PublisherGitHubClient` requests repository-scoped installation tokens with only
+  `contents: write` + `pull_requests: write`; `FixedPublisher` uses isolated temp Git config/home/
+  empty hooks, fixed argv `shell:false`, remote fetch/verify of base/bundle/ancestry/tree/diff/
+  candidate hash, no candidate code execution, exact feature ref push only (no force/tags/delete/
+  base/arbitrary remote), same-head retry, `remote_conflict` on different head, fixed redacted PR
+  template, exact PR reuse/create conflict handling, uncertain create/query recovery, independent
+  GET verification, and immutable receipt persistence. Worker claims durable states with PostgreSQL
+  leases/attempts so crash/restart/runner disconnect recover without duplicate branch/PR. Receipt
+  interface for Plans 3/4 is `publication_receipts` / `run.publication.receipt` with repository,
+  base/head/branch, candidate hash, idempotency key, PR number/HTTPS URL/state, verification source/
+  timestamp; reported workflow PR evidence is never treated as verified.
+- **Finalization/dashboard:** `factory_v1` `push_pr` completes only with a persisted verified receipt;
+  `run_finalized`/`runs.pull_request` use the DB receipt as authoritative verified metadata and
+  unverified/PR-less results fail visibly (`publication_failed`/`workflow_incomplete`). Run detail
+  exposes bounded `publication`; `RunResult` distinguishes reported vs verified receipts; checkpoint/
+  resume never creates/replays publication.
 
 ## Deployment and source layout
 
@@ -417,10 +485,11 @@ scripts/ops/restore.sh      restore into a disposable/recovered single-node depl
 apps/web/                   React dashboard: RunList/NewRun/RunDetail, HTTP history client, socket,
                             reducer, RunResult, CheckpointCard, Phase 3 workflow components,
                             preserved local Phase 1 console, Playwright e2e
-apps/control-plane/         Fastify lifecycle/config/auth (OAuth/OIDC/App/sessions/roles),
+apps/control-plane/         Fastify lifecycle/config/auth (OAuth/OIDC/App/Pub App/sessions/roles),
                             PostgreSQL migrations/repositories, dispatch service, audit, redaction,
-                            metrics, encrypted artifact store, checkpoint/retention repos, relay
-packages/protocol/          Shared command/event/relay/run-finalized/workflow/checkpoint Zod contracts
+                            metrics, encrypted artifact store, checkpoint/retention repos,
+                            fixed publication publisher/worker/repo, relay
+packages/protocol/          Shared command/event/relay/run-finalized/workflow/checkpoint/publication contracts
 packages/runner-bridge/     Phase 1 Pi bridge + remote runner; OIDC auth; checkpoint capture/restore;
                             superpowers projector/parsers/artifact collector/read-only Git status;
                             lifecycle/bounded artifacts
@@ -431,8 +500,9 @@ scripts/ci/                 Pinned Pi/Superpowers installer
 scripts/ops/                Backup/restore operations scripts
 tests/fixtures/             fake-pi.ts scenarios, disposable repo, dialog extension, fake GitHub API,
                             CP/Phase 3 e2e fixtures
-tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume
+tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume + publication
 tests/static/               Workflow/installer security checks
 docs/                       VitePress documentation site, guides, reference, architecture, operations,
-                            threat model, verification evidence (1–4), and browser smoke tests
+                            threat model, verification evidence (1–4 + factory/publication plans),
+                            and browser smoke tests
 ```

@@ -311,6 +311,9 @@ export const RunPullRequestProjectionSchema = z
       .url()
       .refine((value) => value.startsWith("https://"), "pull request URL must use https://"),
     number: z.number().int().positive().optional(),
+    verified: z.boolean().optional(),
+    source: z.enum(["reported", "verified"]).optional(),
+    receiptId: z.string().uuid().optional(),
   })
   .strict();
 

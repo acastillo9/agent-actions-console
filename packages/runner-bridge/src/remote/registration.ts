@@ -48,6 +48,7 @@ export interface RemoteConfigInput {
   outboxMaxEvents?: number;
   outboxMaxBytes?: number;
   settleTimeoutMs?: number;
+  publicationWaitTimeoutMs?: number;
   finishPublishEnabled?: boolean;
   oidcToken?: string;
   oidcAudience?: string;
@@ -75,6 +76,7 @@ export interface RemoteRunnerConfig {
   artifactDir: string;
   finalAckTimeoutMs: number;
   settleTimeoutMs: number;
+  publicationWaitTimeoutMs: number;
   finishPublishEnabled: boolean;
 }
 
@@ -90,6 +92,7 @@ const DEFAULTS = {
   deadlineMs: 325 * 60 * 1_000,
   finalAckTimeoutMs: 15_000,
   settleTimeoutMs: 15_000,
+  publicationWaitTimeoutMs: 30_000,
   finishPublishEnabled: false,
 } as const;
 
@@ -483,6 +486,17 @@ export function createRemoteConfig(
     100,
     300_000,
   );
+  const publicationWaitTimeoutMs = requireInteger(
+    "publicationWaitTimeoutMs",
+    input.publicationWaitTimeoutMs ??
+      parseNonNegativeIntEnv(
+        "RUN_PUBLICATION_WAIT_TIMEOUT_MS",
+        env.RUN_PUBLICATION_WAIT_TIMEOUT_MS,
+      ) ??
+      DEFAULTS.publicationWaitTimeoutMs,
+    100,
+    600_000,
+  );
   const artifactDirInput = input.artifactDir ?? (env.RUN_ARTIFACT_DIR || undefined);
   const artifactDir =
     artifactDirInput !== undefined && artifactDirInput.length > 0
@@ -514,6 +528,7 @@ export function createRemoteConfig(
     artifactDir,
     finalAckTimeoutMs,
     settleTimeoutMs,
+    publicationWaitTimeoutMs,
     finishPublishEnabled,
   };
 }
@@ -547,6 +562,7 @@ const REMOTE_FLAGS = new Map<string, keyof RemoteConfigInput>([
   ["--outbox-max-events", "outboxMaxEvents"],
   ["--outbox-max-bytes", "outboxMaxBytes"],
   ["--settle-timeout-ms", "settleTimeoutMs"],
+  ["--publication-wait-timeout-ms", "publicationWaitTimeoutMs"],
 ]);
 
 const NUMERIC_REMOTE_FLAGS = new Set<keyof RemoteConfigInput>([
@@ -563,6 +579,7 @@ const NUMERIC_REMOTE_FLAGS = new Set<keyof RemoteConfigInput>([
   "outboxMaxEvents",
   "outboxMaxBytes",
   "settleTimeoutMs",
+  "publicationWaitTimeoutMs",
 ]);
 
 /** Removes `--remote` and remote-only flags, returning remaining bridge flags and parsed input. */

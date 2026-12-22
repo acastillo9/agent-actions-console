@@ -1,5 +1,9 @@
 import { useCallback, useState, type ReactNode } from "react";
-import type { DialogResponse, RunOrchestrationSnapshot } from "@agent-actions-console/protocol";
+import type {
+  DialogResponse,
+  PublicationSnapshot,
+  RunOrchestrationSnapshot,
+} from "@agent-actions-console/protocol";
 import type { BrowserCommandInput } from "../api/socket";
 import type { ComposerMode } from "./Composer";
 import { ApprovalCard } from "./ApprovalCard";
@@ -29,6 +33,7 @@ export interface RunWorkspaceProps {
   resultPanel?: ReactNode;
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
   orchestration?: RunOrchestrationSnapshot | null;
+  publication?: PublicationSnapshot | null;
   connectionLabel?: string;
   shutdownLabel?: string;
 }
@@ -52,6 +57,7 @@ export function RunWorkspace({
   resultPanel,
   headerInfo,
   orchestration,
+  publication,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
 }: RunWorkspaceProps) {
@@ -68,8 +74,22 @@ export function RunWorkspace({
   );
 
   const handleDialogResponse = useCallback(
-    (requestId: string, response: DialogResponse): void => {
-      sendCommand({ type: "dialog_response", requestId, response });
+    (
+      requestId: string,
+      response: DialogResponse,
+      binding?: { publicationRequestId: string; candidateHash: string },
+    ): void => {
+      sendCommand({
+        type: "dialog_response",
+        requestId,
+        response,
+        ...(binding !== undefined
+          ? {
+              publicationRequestId: binding.publicationRequestId,
+              candidateHash: binding.candidateHash,
+            }
+          : {}),
+      });
     },
     [sendCommand],
   );
@@ -88,6 +108,10 @@ export function RunWorkspace({
     state.extensionEditorText !== null;
   const pendingDialogCount = state.dialogs.filter((dialog) => dialog.status === "pending").length;
   const projection = state.workflowProjection;
+  const publicationBindingRequired =
+    orchestration !== undefined
+      ? orchestration?.supervisionPolicy === "factory_v1"
+      : publication !== undefined;
 
   return (
     <div className="app" data-testid="app" data-socket-ready={socketReady ? "true" : "false"}>
@@ -187,6 +211,8 @@ export function RunWorkspace({
             connected={connected}
             onRespondDialog={handleDialogResponse}
             onSendPrompt={handlePrompt}
+            publication={publication}
+            publicationBindingRequired={publicationBindingRequired}
           />
           <Conversation messages={state.messages} />
           <ToolActivity tools={state.tools} />

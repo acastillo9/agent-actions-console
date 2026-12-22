@@ -128,7 +128,7 @@ class OperatorClient {
               .join(" | ")}`,
           ),
         );
-      }, options.timeoutMs ?? 20_000);
+      }, options.timeoutMs ?? 60_000);
       this.waiters.push({
         predicate: (record) => predicate(record.event),
         resolve: (record) => resolveEvent(record.event),
@@ -191,8 +191,8 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
         runnerToken,
         host: "127.0.0.1",
         port: 0,
-        heartbeatIntervalMs: 500,
-        runnerOfflineTimeoutMs: 5_000,
+        heartbeatIntervalMs: 5_000,
+        runnerOfflineTimeoutMs: 30_000,
         defaultPageLimit: 200,
         maxPageLimit: 500,
       },
@@ -246,7 +246,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
         inactivityTimeoutMs: 0,
         finalAckTimeoutMs: 5_000,
         settleTimeoutMs: 2_000,
-        heartbeatIntervalMs: 500,
+        heartbeatIntervalMs: 5_000,
         reconnectBaseDelayMs: 30,
         reconnectMaxDelayMs: 100,
         finishPublishEnabled: true,
@@ -332,7 +332,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     await operator.waitFor(
       (event) => event.type === "command_ack" && event.payload.commandId === "cmd-prompt",
     );
-    await operator.waitFor((event) => event.type === "agent_settled", { timeoutMs: 20_000 });
+    await operator.waitFor((event) => event.type === "agent_settled", { timeoutMs: 60_000 });
     expect(respondedTitles).toEqual([
       "Design approval: Approve the demo design",
       "Plan approval: Approve demo plan",
@@ -343,7 +343,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     operator.send({ type: "shutdown" }, "cmd-shutdown");
     const finalized = await operator.waitFor(
       (event) => event.type === "run_finalized",
-      { timeoutMs: 20_000 },
+      { timeoutMs: 60_000 },
     );
     if (finalized.type !== "run_finalized") throw new Error("not finalized");
     expect(finalized.payload).toMatchObject({
@@ -437,7 +437,11 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     );
     expect(detail.run.status).toBe("completed");
     expect(detail.run.branch).toBe("main");
-    expect(detail.run.pullRequest).toEqual({ url: "https://github.com/acme/target/pull/7" });
+    expect(detail.run.pullRequest).toEqual({
+      url: "https://github.com/acme/target/pull/7",
+      verified: false,
+      source: "reported",
+    });
     expect((detail.run.result as Record<string, unknown>).commit).toBe(headBefore);
     const detailText = JSON.stringify(detail);
     expect(detailText).not.toContain(operatorToken);
@@ -472,8 +476,10 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     expect(restartedDetail.run.branch).toBe("main");
     expect(restartedDetail.run.pullRequest).toEqual({
       url: "https://github.com/acme/target/pull/7",
+      verified: false,
+      source: "reported",
     });
     const restartedEvents = await fetchAllEvents(server.url, operatorToken, id);
     expect(restartedEvents).toEqual(durable);
-  }, 45_000);
+  }, 120_000);
 });

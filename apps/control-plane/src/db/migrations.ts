@@ -351,6 +351,107 @@ export const MIGRATIONS: Migration[] = [
         ON run_verification_exceptions (run_id, created_at DESC);
     `,
   },
+  {
+    id: 4,
+    name: "secure_publication_candidates_receipts",
+    sql: `
+      ALTER TABLE run_approval_records ADD COLUMN IF NOT EXISTS publication_request_id uuid;
+      ALTER TABLE run_approval_records ADD COLUMN IF NOT EXISTS candidate_hash text;
+      ALTER TABLE run_approval_records ADD COLUMN IF NOT EXISTS approval_consumed_at timestamptz;
+      CREATE INDEX IF NOT EXISTS run_approval_records_publication_idx
+        ON run_approval_records (run_id, publication_request_id)
+        WHERE publication_request_id IS NOT NULL;
+
+      CREATE TABLE publication_requests (
+        id uuid PRIMARY KEY,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        repository_owner text NOT NULL,
+        repository_name text NOT NULL,
+        repository_id bigint NOT NULL,
+        tool_call_id text,
+        candidate jsonb,
+        candidate_hash text,
+        base_ref text,
+        base_sha text,
+        branch text,
+        head_sha text,
+        idempotency_key text NOT NULL,
+        publishable boolean NOT NULL DEFAULT false,
+        issues jsonb NOT NULL DEFAULT '[]'::jsonb,
+        protected_paths jsonb NOT NULL DEFAULT '[]'::jsonb,
+        status text NOT NULL CHECK (status IN (
+          'requested','candidate_pending','awaiting_approval','approved','uploading',
+          'publishing','pushed','pr_created','verified','failed','cancelled'
+        )),
+        failure_code text,
+        failure_message text,
+        failure_retryable boolean NOT NULL DEFAULT false,
+        approval_record_id uuid,
+        approval_actor_type text,
+        approval_actor_id text,
+        approval_actor_login text,
+        approval_actor_role text,
+        approval_selected_choice text,
+        approved_at timestamptz,
+        approval_consumed_at timestamptz,
+        external_ref jsonb,
+        pr_number bigint,
+        pr_url text,
+        lease_owner text,
+        lease_expires_at timestamptz,
+        publisher_attempts integer NOT NULL DEFAULT 0 CHECK (publisher_attempts >= 0),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX publication_requests_run_idx
+        ON publication_requests (run_id, created_at DESC);
+      CREATE INDEX publication_requests_worker_idx
+        ON publication_requests (status, lease_expires_at, updated_at);
+      CREATE UNIQUE INDEX publication_requests_one_active_per_run
+        ON publication_requests (run_id)
+        WHERE status NOT IN ('verified','failed','cancelled');
+      CREATE UNIQUE INDEX publication_requests_idempotency_idx
+        ON publication_requests (repository_id, idempotency_key);
+      CREATE UNIQUE INDEX publication_requests_repo_branch_head_idx
+        ON publication_requests (repository_id, branch, head_sha)
+        WHERE branch IS NOT NULL AND head_sha IS NOT NULL
+          AND status NOT IN ('failed','cancelled');
+
+      CREATE TABLE publication_artifacts (
+        publication_request_id uuid NOT NULL REFERENCES publication_requests(id) ON DELETE CASCADE,
+        name text NOT NULL CHECK (name = 'candidate.bundle'),
+        bytes bigint NOT NULL CHECK (bytes > 0),
+        sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+        storage_key text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (publication_request_id, name)
+      );
+
+      CREATE TABLE publication_receipts (
+        id uuid PRIMARY KEY,
+        publication_request_id uuid NOT NULL UNIQUE REFERENCES publication_requests(id) ON DELETE CASCADE,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        repository_owner text NOT NULL,
+        repository_name text NOT NULL,
+        repository_id bigint NOT NULL,
+        base_ref text NOT NULL,
+        base_sha text NOT NULL,
+        branch text NOT NULL,
+        head_sha text NOT NULL,
+        candidate_hash text NOT NULL CHECK (candidate_hash ~ '^[0-9a-f]{64}$'),
+        idempotency_key text NOT NULL CHECK (idempotency_key ~ '^[0-9a-f]{64}$'),
+        pr_number bigint NOT NULL CHECK (pr_number > 0),
+        pr_url text NOT NULL CHECK (pr_url LIKE 'https://%'),
+        pr_state text NOT NULL CHECK (pr_state = 'open'),
+        verification_source text NOT NULL CHECK (verification_source = 'github_api'),
+        verified_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (repository_id, pr_number)
+      );
+      CREATE INDEX publication_receipts_run_idx
+        ON publication_receipts (run_id, verified_at DESC);
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

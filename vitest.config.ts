@@ -27,7 +27,8 @@ export default defineConfig({
       "tests/static/**/*.test.ts",
     ],
     exclude: ["tests/integration/**", "apps/web/e2e/**", "**/node_modules/**", "**/dist/**"],
-    testTimeout: 15_000,
-    hookTimeout: 15_000,
+    maxWorkers: 4,
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 });

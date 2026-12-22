@@ -10,6 +10,12 @@ import {
   type StartMode,
   type SupervisionPolicy,
 } from "./factory.js";
+import {
+  PublicationPolicySchema,
+  RunnerPublicationUpdateSchema,
+  type PublicationPolicy,
+  type RunnerPublicationUpdate,
+} from "./publication.js";
 import { BridgeEventSchema, BrowserCommandSchema } from "./schemas.js";
 
 export { RELAY_LIMITS, RUN_FINAL_STATUSES, RunFinalizedPayloadSchema } from "./finalized.js";
@@ -121,6 +127,7 @@ export type ControlToRunnerFrame =
       heartbeatIntervalMs: number;
       sessionToken?: string;
       resume?: CheckpointResumeDescriptor;
+      publicationPolicy?: PublicationPolicy;
     }
   | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_event_ack"; sequence: number }
   | {
@@ -135,7 +142,13 @@ export type ControlToRunnerFrame =
         supervisionPolicy: SupervisionPolicy;
         policyVersion: number;
         verificationException: z.infer<typeof FactoryVerificationExceptionSchema> | null;
+        publicationPolicy?: PublicationPolicy;
       };
+    }
+  | {
+      protocolVersion: typeof PROTOCOL_VERSION;
+      type: "runner_publication";
+      publication: RunnerPublicationUpdate;
     }
   | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_heartbeat_ack" }
   | {
@@ -242,6 +255,7 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
         .regex(/^aac_rs_[A-Za-z0-9_-]{32,128}$/, "runner session token has an invalid format")
         .optional(),
       resume: CheckpointResumeDescriptorSchema.optional(),
+      publicationPolicy: PublicationPolicySchema.optional(),
     })
     .strict(),
   z
@@ -267,8 +281,16 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
           supervisionPolicy: z.enum(SUPERVISION_POLICIES),
           policyVersion: z.number().int().min(1).max(1_000),
           verificationException: FactoryVerificationExceptionSchema.nullable(),
+          publicationPolicy: PublicationPolicySchema.optional(),
         })
         .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      protocolVersion: z.literal(PROTOCOL_VERSION),
+      type: z.literal("runner_publication"),
+      publication: RunnerPublicationUpdateSchema,
     })
     .strict(),
   z

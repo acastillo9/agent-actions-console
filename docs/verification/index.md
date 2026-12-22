@@ -17,6 +17,7 @@ relevant checks against your own environment and credentials.
 | Phase 3 | Superpowers workflow projections, companion extension, dashboard, artifacts, reviews, verification, finish controls. | [Phase 3 verification](/verification/phase-3) |
 | Phase 4 | Production hardening, GitHub OAuth/OIDC/App, roles, audit, redaction, metrics, retention, encrypted artifacts, checkpoint/resume. | [Phase 4 verification](/verification/phase-4) |
 | Plan 1 | Automatic factory bootstrap, durable orchestration/approval state, `factory_v1` completion gates, authorized verification exception. | [Factory bootstrap verification](/verification/factory-bootstrap) |
+| Plan 2 | Candidate-bound one-shot approval, fixed separate Publisher App, encrypted committed bundle upload, recoverable push/PR creation, independent GitHub verification, verified receipts. | [Secure publication verification](/verification/secure-publication) |
 
 ## What the automated suites demonstrate
 
@@ -28,7 +29,9 @@ relevant checks against your own environment and credentials.
   cancellation, redaction, workflow projections, authorization, dispatch, retention, and resume.
 - Backup/restore and artifact key-rotation drills in disposable environments.
 - Dashboard rendering safety and end-to-end browser flows.
-- Trusted workflow static security checks.
+- Trusted workflow static security checks (agent job read-only; no publisher credentials).
+- Hosted publication candidate/approval/upload/publisher/PR recovery/conflict/redaction/
+  finalization and end-to-end fake-Pi/PostgreSQL/fake-GitHub integration coverage.
 - Documentation build, navigation, search, Mermaid rendering, and responsive behavior.
 
 ## Live evidence and reproducibility

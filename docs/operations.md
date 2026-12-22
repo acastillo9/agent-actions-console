@@ -154,6 +154,11 @@ tokens, keys, and database URLs.
 | `GITHUB_OIDC_AUDIENCE` | required production | Control-plane-specific audience also set on workflow variable |
 | `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_JWKS_URL` | GitHub Actions issuer/JWKS | HTTPS/loopback override |
 | `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` | required production | Least-privilege App for fixed workflow dispatch/cancel; PEM with `\n` escapes accepted |
+| `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication; production fails closed when enabled without complete Publisher App/allowlist/artifact config |
+| `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | required when publishing enabled | Separate least-privilege Publisher App (distinct from dispatch App) installed only on exact allowlisted repositories; repository-scoped tokens request only `contents: write` + `pull_requests: write`; PEM `\n` escapes accepted |
+| `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher API endpoint override (HTTPS except loopback fixtures) |
+| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Bounded single-node publisher worker concurrency, DB lease, Git/API timeout, attempt retry bound |
+| `PUBLISHER_TEMP_DIR` | OS temp dir | Isolated per-attempt publisher Git workdirs (bounded/cleaned; crash orphans require operator cleanup) |
 | `ALLOWED_REPOSITORIES` | required production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty |
 | `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries; only `.github/workflows/superpowers-agent.yml` may dispatch |
 | `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume |
@@ -204,6 +209,18 @@ tokens, keys, and database URLs.
   (`target_ref`, bounded objective, allowlisted model, execution mode, resume source, optional
   pending answer) plus `control_plane_run_id`. Duplicate idempotency keys dispatch at most once;
   missing runners time out. Cancellation is admin-only, audited, and distinct from RPC `abort`.
+- **Publisher App (hosted GitHub PR publication, optional/disabled by default):** Configure a
+  *separate* GitHub App installed only on exact allowlisted repositories with repository permissions
+  `contents: write` + `pull-requests: write` (and metadata read; no Actions/Admin/Checks write). Set
+  `PUBLISHING_ENABLED=true`, `GITHUB_PUBLISHER_APP_ID`, `GITHUB_PUBLISHER_APP_PRIVATE_KEY`, plus
+  the existing encrypted artifact store/key and exact `ALLOWED_REPOSITORIES=owner/name=id`
+  allowlist. Production rejects enabling without complete Publisher App/allowlist/artifact config
+  or when publisher app id equals dispatch `GITHUB_APP_ID`. The agent Actions workflow remains
+  read-only; only the fixed control-plane publisher pushes a deterministic feature ref and
+  creates/reuses one PR after candidate-bound one-shot human approval, then independently GETs and
+  persists a verified receipt. Never grant the agent job publisher credentials, `contents: write`,
+  `pull-requests: write`, `GH_TOKEN`, or agent-side push/PR commands. Default-deny changes to
+  `.github/workflows/**` require manual handling; never auto-merge or modify branch protections.
 
 ### Backups, restore, retention, and key/credential rotation
 
@@ -219,10 +236,13 @@ tokens, keys, and database URLs.
   the encrypted artifact tree, and verifies run/events/audit and artifact decryption.
 - **Retention cleanup:** Run `node apps/control-plane/dist/cli.js --retention-cleanup` in the
   control-plane environment/container on a schedule (for example daily). It deletes ended runs,
-  events, commands, checkpoint rows, and encrypted artifact blobs older than `RUN_RETENTION_DAYS`
-  (default 30; active runs with no `ended_at` are never deleted), purges audit rows older than
-  `AUDIT_RETENTION_DAYS` (default 365), prunes expired operator/runner sessions/OAuth states/OIDC
-  replay rows, writes a content-free `retention_cleanup` audit summary, and prints JSON counts.
+  events, commands, checkpoint rows, publication request/artifact/receipt metadata (cascading with
+  the run), and encrypted artifact blobs (checkpoint + `publications/<requestId>/candidate.bundle`)
+  older than `RUN_RETENTION_DAYS` (default 30; active runs with no `ended_at` are never deleted),
+  purges audit rows older than `AUDIT_RETENTION_DAYS` (default 365), prunes expired operator/runner
+  sessions/OAuth states/OIDC replay rows, writes a content-free `retention_cleanup` audit summary,
+  and prints JSON counts. Publisher temp workdirs are removed after each attempt; check
+  `PUBLISHER_TEMP_DIR` for crash orphans if the control plane was killed mid-attempt.
   GitHub Actions artifact uploads retain the existing separate 7-day retention.
 - **Artifact key rotation:** Generate a new 32-byte key, set `ARTIFACT_ENCRYPTION_KEY` to it and
   move the old key into `ARTIFACT_ENCRYPTION_PREVIOUS_KEYS` (comma-separated), restart the control
@@ -391,7 +411,8 @@ or URLs).
 | `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` or `subagent` metadata |
 | `RUN_START_MODE` / `--start-mode` | `manual` | `manual` or `automatic` host bootstrap mode metadata |
 | `RUN_SUPERVISION_POLICY` / `--supervision-policy` | `legacy` | `legacy` or `factory_v1` host completion policy metadata |
-| `RUN_FINISH_PUBLISH_ENABLED` / `--allow-finish-publish` | off | Explicit opt-in for finish Push/PR options; strict `true/false/1/0`; detached CI never enables local merge |
+| `RUN_FINISH_PUBLISH_ENABLED` / `--allow-finish-publish` | off | Local Phase 1 and legacy/manual opt-in finish Push/PR behavior; strict `true/false/1/0`; `factory_v1` hosted runs override capability/policy from the control plane; detached CI never enables local merge |
+| `RUN_PUBLICATION_WAIT_TIMEOUT_MS` / `--publication-wait-timeout-ms` | `30000` | Bounded wait for verified publication receipt before `factory_v1` `push_pr` finalization; timeout fails `publication_failed` |
 | `RUN_INACTIVITY_TIMEOUT_MS` / `--inactivity-timeout-ms` | `1800000` | `0` disables; resets on activity |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` / `--awaiting-human-timeout-ms` | `1800000` | Separate pending-dialog timeout; no auto-approval |
 | `RUN_DEADLINE_MS` / `--deadline-ms` | `19500000` (325m) | Below GitHub 6h limit with reserve; triggers safe-boundary checkpoint/finalization before termination |
@@ -406,10 +427,13 @@ collects state/messages, refreshes bounded workflow artifacts, writes redacted s
 artifacts, emits `run_finalized`, waits for durable ack, then exits. Provider errors/unexpected Pi
 exits/timeouts/cancellation produce failed/cancelled outcomes with available redacted artifacts. An
 RPC `abort` stops agent work but leaves the session usable; OS/signal job cancellation produces
-`cancelled` and is distinct. Push/branch/PR creation is never automatic; finish publishing is opt-in
-and unavailable in the trusted read-only workflow. Checkpoints are uploaded to the control plane's
-encrypted artifact store over a runner-session-authenticated HTTPS endpoint; restore downloads the
-same way.
+`cancelled` and is distinct. Push/branch/PR creation is never automatic in the agent job; the
+trusted workflow stays read-only. For `factory_v1` hosted-publication runs, after candidate-bound
+approval the runner uploads an encrypted committed bundle and waits for the fixed publisher's
+verified receipt before `push_pr` completion; loopback/local and legacy/manual runs keep the
+existing explicit `--allow-finish-publish` opt-in behavior. Checkpoints and publication bundles are
+uploaded to the control plane's encrypted artifact store over runner-session-authenticated HTTPS
+endpoints; restore/download follow the same boundary.
 
 ## Automatic factory bootstrap and factory_v1 completion (Plan 1)
 
@@ -436,8 +460,8 @@ same way.
   approved design and plan dialogs, reported/observed execution and review completion, passing
   reported/observed verification with no unresolved failed verification (or an explicit authorized
   exception), and an explicit finish decision. `keep_branch` is a valid non-publishing finish and
-  is retained in `run_finalized.finishOption`/orchestration; `push_pr` remains approval-gated and
-  publication-receipt gating is reserved for Plan 2. Clean shutdown with unmet gates finalizes
+  is retained in `run_finalized.finishOption`/orchestration; `push_pr` additionally requires the
+  verified publication receipt described in the next section. Clean shutdown with unmet gates finalizes
   `failed/workflow_incomplete`; cancellation, checkpointing, provider/process errors, and timeouts
   keep their own outcomes.
 - **Authorized exception:** approver/admin `POST /api/runs/:id/verification-exception` with a
@@ -450,6 +474,60 @@ same way.
   bootstrap/exception/command actions. A `workflow_incomplete` result means required gates were
   missing at normal shutdown, not that the process crashed. The companion pattern guard and host
   gates are not a sandbox; Pi still runs with the trusted job's OS permissions.
+
+## Secure GitHub PR publication (Plan 2)
+
+- **Enable/policy:** `PUBLISHING_ENABLED` defaults false; hosted `push_pr` is available only for
+  `factory_v1` runs when a complete separate Publisher App + encrypted artifact store are configured.
+  Without it, `push_pr` is unavailable in both UI and companion guard, and generic confirm/design/
+  plan/free text/keep choices never unlock publication. Legacy/manual runs remain unchanged.
+- **Candidate-bound approval:** when Pi requests finish approval, the host captures the committed
+  `base...head` candidate from Git state (clean worktree required; no untracked/leftover files are
+  committed or uploaded). `GET /api/runs/:id` exposes bounded `publication` metadata/candidate diff
+  preview; `FinishCard` displays base ref/SHA, feature branch, head SHA, candidate hash, warnings,
+  diff summary and verification evidence and binds `push_pr` responses to the displayed
+  request/candidate IDs. The server revalidates binding, role, state and publishable candidate;
+  approval is consumed once on upload. Any HEAD/branch/base/repo/diff/candidate change after
+  approval, decline/cancel/timeout/free text/generic confirm/later non-approval, run cancellation, or
+  checkpoint/resume blocks/repeats nothing and requires a fresh candidate + approval.
+- **Upload/artifact lifecycle:** runner-session-authenticated bounded endpoints accept candidate
+  metadata, the committed feature-branch bundle (base64/hash/size/idempotent manifest check), and
+  failure reports. Bundle bytes live only in the encrypted artifact store under
+  `publications/<requestId>/candidate.bundle`; browser/API/event/audit/artifact metadata never
+  include bundle bytes, storage keys, or tokens. Artifacts are removed by run/artifact retention.
+- **Fixed publisher/recovery:** the control-plane worker validates the bundle without executing
+  repository code/hooks (isolated temp Git config/home/empty hooks, fixed argv `shell:false`, base
+  fetched from the configured/derived remote, bundle verify/ancestry/tree/diff/hash checks,
+  `.github/workflows/**` denied), pushes only `refs/heads/<feature>` (no force/tags/deletion/base/
+  arbitrary remote), reuses a same-head remote branch on retry, fails `remote_conflict` on a
+  different head, creates/reuses only an exact repository/base/head open PR via fixed endpoints,
+  independently GETs the PR, and persists a verified receipt. PostgreSQL leases/attempts recover
+  crash/restart/disconnect in `uploading`/`publishing`/`pushed`/`pr_created` states without duplicate
+  branch/PR; conflicting existing PR/branch and corrupt/oversized artifacts fail visibly. Temp
+  workdirs are cleaned per attempt; lease/attempt/concurrency/timeout limits are configurable.
+- **Completion/results:** `factory_v1` `push_pr` completes only with a matching persisted verified
+  receipt; unverified/PR-less/pushed-without-receipt results finalize
+  `failed/publication_failed`/`workflow_incomplete`. `runs.pull_request`/`RunResult` distinguish
+  agent-reported PR links (`source:"reported"`, unverified) from host/GitHub-verified receipts
+  (`source:"verified"`, receipt ID, independently verified PR number/HTTPS URL). `keep_branch`
+  completes without publication and does not count as publication success.
+- **Failure/troubleshooting states:** `requested`, `candidate_pending`, `awaiting_approval`,
+  `approved`, `uploading`, `publishing`, `pushed`, `pr_created`, `verified`, `failed`, `cancelled`;
+  inspect `run.publication.state/failure/issues/approval/receipt`, audit actions
+  (`publication_candidate_created`, `publication_failed`, `publication_approved`,
+  `publication_bundle_uploaded`, `publication_pushed`, `publication_pr_created/reused`,
+  `publication_verified`, `publication_cancelled`), and publisher metrics. Common typed failures:
+  `publication_disabled`, `candidate_dirty_tree`, `candidate_changed`, `direct_base_push`,
+  `protected_path`, `approval_mismatch`/`approval_consumed`, `bundle_corrupt`/`bundle_too_large`/
+  `bundle_conflict`, `base_unavailable`/`base_ancestry_failed`, `remote_conflict`, `remote_unavailable`/
+  `push_failed`, `pr_conflict`, `pr_create_failed`, `pr_verification_failed`, `run_cancelled`,
+  `checkpoint_resume`. Protected workflow changes and conflicting branches/PRs require manual
+  handling; never force-push or auto-merge.
+- **Reported vs verified semantics for Plans 3/4:** only `publication_receipts` /
+  `run.publication.receipt` (matching repository/base/branch/head/candidate hash, idempotency key,
+  PR number/HTTPS URL/open state, `github_api` source and `verifiedAt`) is authoritative for a
+  successful publication and later Jira In Review sync. Agent-reported PR URLs in workflow
+  projections are explicitly `reported`/unverified and never sufficient.
 
 ## GitHub Actions workflow
 
@@ -472,9 +550,11 @@ Repository configuration:
 - Optional variables `INACTIVITY_TIMEOUT_MS` (default 1800000), `RUN_AWAITING_HUMAN_TIMEOUT_MS`,
   `RUN_DEADLINE_MS`.
 - Permissions: workflow/job grants `contents: read` and `id-token: write` only; never write
-  repository contents/PRs or auto-merge. It passes pinned Superpowers and companion extension paths
-  to Pi. Finish publish controls stay disabled (`RUN_FINISH_PUBLISH_ENABLED` unset) in the trusted
-  read-only workflow; detached CI never offers local merge.
+  repository contents/PRs, never carry `GH_TOKEN`/publisher App credentials, and never auto-merge.
+  It passes pinned Superpowers and companion extension paths to Pi. Agent-side `git push`/`gh pr
+  create` stays blocked in `factory_v1` hosted-publication mode; only the separate fixed
+  control-plane publisher may push the exact approved feature ref and create/reuse one verified PR
+  after candidate-bound approval. Detached CI never offers local merge.
 - Pinned actions: `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2),
   `pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda` (v4.1.0),
   `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0), and
@@ -664,8 +744,10 @@ Repository configuration:
   Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
   `factory_v1` completion gates are host-owned durable policy, but Pi/Superpowers and the companion
   extension still execute inside the trusted job with OS permissions; the pattern guard is not a
-  sandbox, and Jira/publication integration is deferred to later plans (Plan 2 adds verified
-  publication receipts via the policy extension point).
+  sandbox. Plan 2 adds secure hosted publication via a separate fixed Publisher App and verified
+  receipts; Jira ingress/status mapping remains for Plans 3–4. Publication requires a branch-like
+  base ref and default-denies only `.github/workflows/**`; other sensitive paths need operator
+  policy/manual handling. Publisher App/control-plane credential compromise remains critical.
 - Artifact previews are bounded and stored as durable preview events; the Phase 4 encrypted artifact
   store holds private checkpoint/session artifacts (not arbitrary repository browsing/downloads).
   GitHub Actions artifact upload remains bounded/redacted with 7-day retention.

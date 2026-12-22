@@ -1,0 +1,731 @@
+import { randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import WebSocket from "ws";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  type BridgeEvent,
+  type BrowserCommand,
+} from "@agent-actions-console/protocol";
+import {
+  ControlPlaneServer,
+  createControlPlaneConfig,
+  type ControlPlaneConfigInput,
+} from "@agent-actions-console/control-plane";
+import {
+  RemoteRunner,
+  createBridgeConfig,
+  createRemoteConfig,
+} from "@agent-actions-console/runner-bridge";
+import { createTestDatabase, type TestDatabase } from "../../apps/control-plane/test/db-helper.js";
+import { FakeGitHubServer } from "../fixtures/fake-github.js";
+import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/fixtures.js";
+import { DEV_OPERATOR_TOKEN, DEV_RUNNER_TOKEN, fetchJson, waitForCondition } from "./phase4-helpers.js";
+
+const ROOT = resolve(import.meta.dirname, "../..");
+const fakePi = join(ROOT, "tests/fixtures/fake-pi.ts");
+const targetRepo = join(ROOT, "tests/fixtures/target-repo");
+const cleanups: Array<() => Promise<void> | void> = [];
+const gitEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@example.com",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@example.com",
+};
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop();
+    if (cleanup) await Promise.resolve(cleanup()).catch(() => undefined);
+  }
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { env: gitEnv, encoding: "utf8" }).trim();
+}
+
+interface PublicationIntegrationHarness {
+  db: TestDatabase;
+  server: ControlPlaneServer;
+  github: FakeGitHubServer;
+  tempDir: string;
+  targetDir: string;
+  bareRemote: string;
+  baseSha: string;
+  headSha: string;
+  artifactDir: string;
+  sessionDir: string;
+}
+
+async function createIntegrationHarness(): Promise<PublicationIntegrationHarness> {
+  const db = await createTestDatabase();
+  const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-int-"));
+  const dispatchKeys = generateTestRsaKeyPair("integration-dispatch-key");
+  const publisherKeys = generateTestRsaKeyPair("integration-publisher-key");
+  const github = new FakeGitHubServer({
+    appPublicKeyPem: dispatchKeys.publicKeyPem,
+    publisherAppId: "54321",
+    publisherAppPublicKeyPem: publisherKeys.publicKeyPem,
+  });
+  await github.listen();
+  github.setRepositoryInfo("acme", "target", { id: 42, fork: false });
+
+  const targetDir = join(tempDir, "target");
+  cpSync(targetRepo, targetDir, { recursive: true });
+  git(targetDir, ["init", "--quiet", "--initial-branch=main"]);
+  git(targetDir, ["remote", "add", "origin", "https://github.com/acme/target.git"]);
+  git(targetDir, ["add", "."]);
+  git(targetDir, ["commit", "--quiet", "-m", "initial"]);
+  const baseSha = git(targetDir, ["rev-parse", "HEAD"]);
+  git(targetDir, ["checkout", "--quiet", "-b", "feature/demo"]);
+  writeFileSync(join(targetDir, "feature.txt"), "integration publication feature\n");
+  git(targetDir, ["add", "."]);
+  git(targetDir, ["commit", "--quiet", "-m", "feature candidate"]);
+  const headSha = git(targetDir, ["rev-parse", "HEAD"]);
+
+  const bareRemote = join(tempDir, "remote.git");
+  git(tempDir, ["init", "--bare", "--quiet", bareRemote]);
+  git(targetDir, ["push", "--quiet", bareRemote, "main:refs/heads/main"]);
+  github.setGitRepo("acme", "target", bareRemote);
+
+  const configOverrides: Partial<ControlPlaneConfigInput> = {
+    databaseUrl: db.url,
+    operatorToken: DEV_OPERATOR_TOKEN,
+    runnerToken: DEV_RUNNER_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    heartbeatIntervalMs: 15_000,
+    runnerOfflineTimeoutMs: 30_000,
+    allowedRepositories: [{ owner: "acme", name: "target", id: 42 }],
+    allowedModels: ["fake-model"],
+    githubApp: {
+      appId: "12345",
+      privateKeyPem: dispatchKeys.privateKeyPem,
+      apiBaseUrl: github.url,
+    },
+    githubPublisher: {
+      appId: "54321",
+      privateKeyPem: publisherKeys.privateKeyPem,
+      apiBaseUrl: github.url,
+    },
+    publishingEnabled: true,
+    publisherConcurrency: 1,
+    publisherLeaseMs: 500,
+    publisherTimeoutMs: 60_000,
+    publisherMaxAttempts: 3,
+    artifactStoreDir: join(tempDir, "artifact-store"),
+    artifactEncryptionKey: randomBytes(32).toString("base64"),
+    dispatchTimeoutMs: 5_000,
+    maxRunsPerRepository: 10,
+    maxDispatchesPerUserPerHour: 50,
+  };
+  const config = createControlPlaneConfig(configOverrides, ROOT);
+  const server = new ControlPlaneServer({
+    config,
+    pool: db.pool,
+    publisherRemoteUrlFor: () => bareRemote,
+  });
+  await server.listen();
+  const artifactDir = join(tempDir, "artifacts");
+  const sessionDir = join(tempDir, "sessions");
+  const cleanup = async (): Promise<void> => {
+    await server.close().catch(() => undefined);
+    await github.close().catch(() => undefined);
+    await db.cleanup().catch(() => undefined);
+    rmSync(tempDir, { recursive: true, force: true });
+  };
+  cleanups.push(cleanup);
+  return {
+    db,
+    server,
+    github,
+    tempDir,
+    targetDir,
+    bareRemote,
+    baseSha,
+    headSha,
+    artifactDir,
+    sessionDir,
+  };
+}
+
+function createRunner(
+  harness: PublicationIntegrationHarness,
+  input: { controlPlaneRunId: string; githubRunId: number; objective: string },
+): RemoteRunner {
+  const bridgeConfig = createBridgeConfig(
+    {
+      cwd: harness.targetDir,
+      piBin: fakePi,
+      sessionDir: harness.sessionDir,
+      extensions: [join(ROOT, "packages/pi-extension/src/index.ts")],
+      port: 0,
+      shutdownGraceMs: 100,
+      shutdownTermMs: 200,
+      shutdownKillMs: 200,
+      requestTimeoutMs: 2_000,
+      startupTimeoutMs: 2_000,
+    },
+    ROOT,
+  );
+  const remoteConfig = createRemoteConfig(
+    {
+      controlPlaneUrl: harness.server.url,
+      controlPlaneRunId: input.controlPlaneRunId,
+      repositoryOwner: "acme",
+      repositoryName: "target",
+      repositoryId: 42,
+      githubRunId: input.githubRunId,
+      githubRunAttempt: 1,
+      ref: "main",
+      sha: harness.baseSha,
+      target: harness.targetDir,
+      objective: input.objective,
+      model: "fake-model",
+      executionMode: "inline",
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+      artifactDir: harness.artifactDir,
+      inactivityTimeoutMs: 0,
+      finalAckTimeoutMs: 2_000,
+      settleTimeoutMs: 2_000,
+      publicationWaitTimeoutMs: 60_000,
+      heartbeatIntervalMs: 5_000,
+      reconnectBaseDelayMs: 30,
+      reconnectMaxDelayMs: 100,
+      // Deliberately leave remote finishPublishEnabled false: hosted control-plane
+      // publication policy must drive the capability, not the runner config alone.
+    },
+    { CONTROL_PLANE_RUNNER_TOKEN: DEV_RUNNER_TOKEN },
+    ROOT,
+  );
+  const runner = new RemoteRunner({ bridgeConfig, remoteConfig, env: {}, onLog: () => undefined });
+  cleanups.push(async () => {
+    await Promise.race([
+      runner.cancel("test cleanup").catch(() => undefined),
+      new Promise<void>((resolveCancel) => setTimeout(resolveCancel, 1_500)),
+    ]);
+  });
+  return runner;
+}
+
+async function dispatchFactoryRun(
+  harness: PublicationIntegrationHarness,
+  input: { objective: string; idempotencyKey: string },
+): Promise<string> {
+  const response = await fetchJson<{ run: { id: string } }>(
+    `${harness.server.url}/api/runs`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${DEV_OPERATOR_TOKEN}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": input.idempotencyKey,
+      },
+      body: JSON.stringify({
+        repository: "acme/target",
+        targetRef: "main",
+        objective: input.objective,
+        model: "fake-model",
+        executionMode: "inline",
+        startMode: "automatic",
+        supervisionPolicy: "factory_v1",
+      }),
+    },
+  );
+  expect(response.status).toBe(202);
+  return response.body.run.id;
+}
+
+type CommandInput = {
+  [K in BrowserCommand["type"]]: Omit<Extract<BrowserCommand, { type: K }>, "protocolVersion" | "commandId">;
+}[BrowserCommand["type"]];
+
+interface OperatorSocket {
+  events: BridgeEvent[];
+  ws: WebSocket;
+  send(command: CommandInput, commandId: string): void;
+  waitFor(predicate: (event: BridgeEvent) => boolean, timeoutMs?: number): Promise<BridgeEvent>;
+  close(): Promise<void>;
+}
+
+let commandCounter = 0;
+function nextCommandId(prefix = "op"): string {
+  commandCounter += 1;
+  return `${prefix}-${commandCounter}`;
+}
+
+async function connectOperator(
+  harness: PublicationIntegrationHarness,
+  runId: string,
+): Promise<OperatorSocket> {
+  const ws = new WebSocket(
+    `${harness.server.wsUrl}?runId=${encodeURIComponent(runId)}`,
+    { headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` } },
+  );
+  await new Promise<void>((resolveOpen, reject) => {
+    ws.once("open", () => resolveOpen());
+    ws.once("error", reject);
+    ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+  });
+  const events: BridgeEvent[] = [];
+  const waiters = new Set<{
+    predicate: (event: BridgeEvent) => boolean;
+    resolve: (event: BridgeEvent) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  ws.on("message", (data) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
+    const event = parsed as BridgeEvent;
+    events.push(event);
+    for (const waiter of [...waiters]) {
+      if (waiter.predicate(event)) {
+        clearTimeout(waiter.timer);
+        waiters.delete(waiter);
+        waiter.resolve(event);
+      }
+    }
+  });
+  const closed = new Promise<void>((resolveClose) => ws.once("close", () => resolveClose()));
+  const client: OperatorSocket = {
+    events,
+    ws,
+    send(command, commandId) {
+      ws.send(
+        JSON.stringify({
+          ...command,
+          protocolVersion: PROTOCOL_VERSION,
+          commandId,
+        }),
+      );
+    },
+    waitFor(predicate, timeoutMs = 60_000) {
+      const existing = events.find(predicate);
+      if (existing) return Promise.resolve(existing);
+      return new Promise<BridgeEvent>((resolveEvent, reject) => {
+        const waiter = {
+          predicate,
+          resolve: resolveEvent,
+          reject,
+          timer: setTimeout(() => {
+            waiters.delete(waiter);
+            reject(
+              new Error(
+                `Timed out waiting for operator event. Saw: ${events
+                  .slice(-8)
+                  .map((event) => `${event.sequence}:${event.type}`)
+                  .join(",")}`,
+              ),
+            );
+          }, timeoutMs),
+        };
+        waiters.add(waiter);
+      });
+    },
+    async close() {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      await Promise.race([closed, new Promise<void>((resolveWait) => setTimeout(resolveWait, 300))]);
+    },
+  };
+  cleanups.push(() => client.close());
+  await client.waitFor((event) => event.type === "connection_state");
+  const resumeId = nextCommandId("resume");
+  client.send({ type: "resume", afterSequence: 0 }, resumeId);
+  await client.waitFor(
+    (event) => event.type === "command_ack" && event.payload.commandId === resumeId,
+  );
+  return client;
+}
+
+async function attachApprovalResponder(
+  harness: PublicationIntegrationHarness,
+  operator: OperatorSocket,
+  runId: string,
+  options: { finishChoice: "push_pr" | "keep_branch" },
+): Promise<void> {
+  const answered = new Set<string>();
+  const respond = (event: BridgeEvent): void => {
+    if (event.type !== "extension_ui_request") return;
+    if (event.payload.method !== "select") return;
+    const requestId = event.payload.requestId;
+    if (answered.has(requestId)) return;
+    const title = event.payload.title ?? "";
+    if (title.startsWith("Design approval")) {
+      answered.add(requestId);
+      operator.send(
+        { type: "dialog_response", requestId, response: { value: "Approve design" } },
+        nextCommandId("dialog"),
+      );
+      return;
+    }
+    if (title.startsWith("Plan approval")) {
+      answered.add(requestId);
+      operator.send(
+        { type: "dialog_response", requestId, response: { value: "Approve plan" } },
+        nextCommandId("dialog"),
+      );
+      return;
+    }
+    if (title.startsWith("Finish approval")) {
+      answered.add(requestId);
+      void (async () => {
+        const publication = await waitForPublication(harness, runId, "awaiting_approval");
+        if (options.finishChoice === "keep_branch") {
+          operator.send(
+            {
+              type: "dialog_response",
+              requestId,
+              response: { value: "Keep branch (no push)" },
+            },
+            nextCommandId("dialog"),
+          );
+          return;
+        }
+        if (
+          publication === null ||
+          publication.requestId === undefined ||
+          publication.candidateHash === null
+        ) {
+          return;
+        }
+        operator.send(
+          {
+            type: "dialog_response",
+            requestId,
+            response: { value: "Push branch and create pull request" },
+            publicationRequestId: String(publication.requestId),
+            candidateHash: String(publication.candidateHash),
+          },
+          nextCommandId("dialog"),
+        );
+      })();
+    }
+  };
+  operator.events.forEach(respond);
+  operator.ws.on("message", (data) => {
+    try {
+      respond(JSON.parse(data.toString()) as BridgeEvent);
+    } catch {
+      // Ignore malformed test frames.
+    }
+  });
+}
+
+async function waitForPublication(
+  harness: PublicationIntegrationHarness,
+  runId: string,
+  state: string,
+): Promise<Record<string, unknown> | null> {
+  let result: Record<string, unknown> | null = null;
+  await waitForCondition(
+    async () => {
+      const response = await fetchJson<{ run: { publication?: Record<string, unknown> | null } }>(
+        `${harness.server.url}/api/runs/${runId}`,
+        { headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` } },
+      );
+      const publication = response.body.run.publication ?? null;
+      if (publication !== null && publication.state === state) {
+        result = publication;
+        return true;
+      }
+      return false;
+    },
+    60_000,
+    `publication state ${state}`,
+  );
+  return result;
+}
+
+describe("secure hosted GitHub PR publication end-to-end", () => {
+  it("publishes one verified PR after candidate-bound push_pr approval and finalizes with verified receipt", async () => {
+    const harness = await createIntegrationHarness();
+    const runId = await dispatchFactoryRun(harness, {
+      objective: "factory:push",
+      idempotencyKey: "publication-push-1",
+    });
+    const operator = await connectOperator(harness, runId);
+    await attachApprovalResponder(harness, operator, runId, { finishChoice: "push_pr" });
+    const runner = createRunner(harness, {
+      controlPlaneRunId: runId,
+      githubRunId: 9001,
+      objective: "factory:push",
+    });
+    runner.start();
+    await waitForCondition(() => runner.currentRunId === runId, 30_000, "runner registration");
+    await operator.waitFor(
+      (event) =>
+        event.type === "workflow_report" &&
+        event.payload.reportType === "phase" &&
+        event.payload.phase === "complete",
+      60_000,
+    );
+    await waitForCondition(async () => {
+      const snapshot = await harness.server.publications.snapshotForRun(runId);
+      return snapshot?.state === "verified";
+    }, 60_000, "publication verified");
+
+    const snapshot = await harness.server.publications.snapshotForRun(runId);
+    expect(snapshot).toMatchObject({
+      state: "verified",
+      receipt: {
+        runId,
+        branch: "feature/demo",
+        headSha: harness.headSha,
+        baseSha: harness.baseSha,
+        prNumber: 1,
+        prUrl: "https://github.com/acme/target/pull/1",
+        verificationSource: "github_api",
+        prState: "open",
+      },
+    });
+    expect(git(harness.bareRemote, ["rev-parse", "refs/heads/feature/demo"])).toBe(harness.headSha);
+    expect(harness.github.pulls).toHaveLength(1);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+    const publisherTokens = harness.github.installationTokenRequests.filter(
+      (request) => request.appId === "54321",
+    );
+    expect(publisherTokens).toHaveLength(1);
+    expect(publisherTokens[0]).toMatchObject({
+      appId: "54321",
+      permissions: { contents: "write", pull_requests: "write" },
+    });
+    expect(
+      harness.github.installationTokenRequests.some((request) => request.appId === "12345"),
+    ).toBe(true);
+
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    const finalized = await operator.waitFor(
+      (event) => event.type === "run_finalized",
+      60_000,
+    );
+    expect(finalized).toMatchObject({
+      type: "run_finalized",
+      payload: {
+        status: "completed",
+        reason: "normal_completion",
+        finishOption: "push_pr",
+        branch: "feature/demo",
+        commit: harness.headSha,
+        pullRequest: {
+          url: "https://github.com/acme/target/pull/1",
+          number: 1,
+          verified: true,
+          source: "verified",
+        },
+        publicationReceipt: {
+          runId,
+          branch: "feature/demo",
+          headSha: harness.headSha,
+          candidateHash: snapshot?.candidateHash,
+          prNumber: 1,
+          prUrl: "https://github.com/acme/target/pull/1",
+          verificationSource: "github_api",
+        },
+      },
+    });
+    const result = await Promise.race([
+      runner.stopped,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("runner did not exit")), 30_000),
+      ),
+    ]);
+    expect(result.exitCode).toBe(0);
+
+    const detail = await fetchJson<{
+      run: {
+        status: string;
+        pullRequest: { url: string; number: number; verified?: boolean } | null;
+        result: { finishOption?: string | null; publicationReceipt?: { prNumber: number } | null };
+        orchestration: {
+          factoryState: string;
+          gates: { finishOption: string | null; publication: string };
+        };
+      };
+    }>(`${harness.server.url}/api/runs/${runId}`, {
+      headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
+    });
+    expect(detail.body.run.status).toBe("completed");
+    expect(detail.body.run.pullRequest).toMatchObject({
+      url: "https://github.com/acme/target/pull/1",
+      number: 1,
+      verified: true,
+    });
+    expect(detail.body.run.result).toMatchObject({
+      finishOption: "push_pr",
+      publicationReceipt: { prNumber: 1 },
+    });
+    expect(detail.body.run.orchestration).toMatchObject({
+      factoryState: "completed",
+      gates: { finishOption: "push_pr", publication: "verified" },
+    });
+
+    // No tokens/bundle bytes in durable events, audit, commands, or browser events.
+    const dbRows = await Promise.all([
+      harness.db.pool.query<{ payload: unknown }>("SELECT payload FROM run_events WHERE run_id = $1", [runId]),
+      harness.db.pool.query<{ details: unknown }>("SELECT details FROM audit_log WHERE run_id = $1", [runId]),
+      harness.db.pool.query<{ request: unknown }>("SELECT request FROM commands WHERE run_id = $1", [runId]),
+    ]);
+    for (const rows of dbRows) {
+      const text = JSON.stringify(rows.rows);
+      expect(text).not.toContain("inst-token-");
+      expect(text).not.toContain("BEGIN PRIVATE KEY");
+      expect(text).not.toContain("integration publication feature");
+    }
+    const operatorText = JSON.stringify(operator.events);
+    expect(operatorText).not.toContain("inst-token-");
+    expect(operatorText).not.toContain("integration publication feature");
+  }, 180_000);
+
+  it("keep_branch completes without publication, and changed candidate after approval fails closed", async () => {
+    const harness = await createIntegrationHarness();
+    const keepRunId = await dispatchFactoryRun(harness, {
+      objective: "factory:keep",
+      idempotencyKey: "publication-keep-1",
+    });
+    const operator = await connectOperator(harness, keepRunId);
+    await attachApprovalResponder(harness, operator, keepRunId, { finishChoice: "keep_branch" });
+    const keepRunner = createRunner(harness, {
+      controlPlaneRunId: keepRunId,
+      githubRunId: 9002,
+      objective: "factory:keep",
+    });
+    keepRunner.start();
+    await waitForCondition(() => keepRunner.currentRunId === keepRunId, 30_000, "keep runner");
+    await waitForCondition(async () => {
+      const snapshot = await harness.server.publications.snapshotForRun(keepRunId);
+      return snapshot?.state === "cancelled";
+    }, 60_000, "keep publication candidate cancelled");
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    const keepFinalized = await operator.waitFor(
+      (event) => event.type === "run_finalized",
+      60_000,
+    );
+    expect(keepFinalized).toMatchObject({
+      payload: {
+        status: "completed",
+        finishOption: "keep_branch",
+        pullRequest: null,
+      },
+    });
+    await Promise.race([
+      keepRunner.stopped,
+      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("keep runner stuck")), 30_000)),
+    ]);
+    expect(
+      harness.github.installationTokenRequests.filter((request) => request.appId === "54321"),
+    ).toHaveLength(0);
+    expect(harness.github.pulls).toHaveLength(0);
+    expect(git(harness.bareRemote, ["branch", "--list", "feature/demo"])).toBe("");
+    const keepDetail = await fetchJson<{
+      run: { orchestration: { gates: { publication: string; finishOption: string | null } } };
+    }>(`${harness.server.url}/api/runs/${keepRunId}`, {
+      headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
+    });
+    expect(keepDetail.body.run.orchestration.gates.publication).toBe("not_required");
+
+    // Changed candidate after approval: capture old candidate, modify HEAD, approve old binding.
+    const changeRunId = await dispatchFactoryRun(harness, {
+      objective: "factory:push",
+      idempotencyKey: "publication-change-1",
+    });
+    const changeOperator = await connectOperator(harness, changeRunId);
+    const changeRunner = createRunner(harness, {
+      controlPlaneRunId: changeRunId,
+      githubRunId: 9003,
+      objective: "factory:push",
+    });
+    let finishDialogRequestId: string | null = null;
+    const respond = (event: BridgeEvent): void => {
+      if (event.type !== "extension_ui_request" || event.payload.method !== "select") return;
+      const title = event.payload.title ?? "";
+      if (title.startsWith("Design approval")) {
+        changeOperator.send(
+          { type: "dialog_response", requestId: event.payload.requestId, response: { value: "Approve design" } },
+          nextCommandId("dialog"),
+        );
+      } else if (title.startsWith("Plan approval")) {
+        changeOperator.send(
+          { type: "dialog_response", requestId: event.payload.requestId, response: { value: "Approve plan" } },
+          nextCommandId("dialog"),
+        );
+      } else if (title.startsWith("Finish approval")) {
+        finishDialogRequestId = event.payload.requestId;
+      }
+    };
+    changeOperator.events.forEach(respond);
+    changeOperator.ws.on("message", (data) => {
+      try {
+        respond(JSON.parse(data.toString()) as BridgeEvent);
+      } catch {
+        // Ignore.
+      }
+    });
+    changeRunner.start();
+    await waitForCondition(() => changeRunner.currentRunId === changeRunId, 30_000, "change runner");
+    await waitForCondition(() => finishDialogRequestId !== null, 60_000, "finish dialog requested");
+    let awaiting: Record<string, unknown> | null = null;
+    await waitForCondition(async () => {
+      const snapshot = await harness.server.publications.snapshotForRun(changeRunId);
+      if (snapshot?.state === "awaiting_approval") {
+        awaiting = snapshot as unknown as Record<string, unknown>;
+        return true;
+      }
+      return false;
+    }, 60_000, "awaiting approval candidate");
+    // Mutate HEAD after the host captured/displayed the candidate, before approval is sent.
+    writeFileSync(join(harness.targetDir, "changed-after-approval.txt"), "changed\n");
+    git(harness.targetDir, ["add", "."]);
+    git(harness.targetDir, ["commit", "--quiet", "-m", "changed after candidate capture"]);
+    expect(awaiting).not.toBeNull();
+    changeOperator.send(
+      {
+        type: "dialog_response",
+        requestId: finishDialogRequestId!,
+        response: { value: "Push branch and create pull request" },
+        publicationRequestId: String(awaiting!.requestId),
+        candidateHash: String(awaiting!.candidateHash),
+      },
+      nextCommandId("dialog"),
+    );
+    await waitForCondition(async () => {
+      const snapshot = await harness.server.publications.snapshotForRun(changeRunId);
+      return snapshot?.state === "failed";
+    }, 60_000, "changed candidate failure");
+    expect(await harness.server.publications.snapshotForRun(changeRunId)).toMatchObject({
+      state: "failed",
+      failure: { code: "candidate_changed" },
+    });
+    expect(harness.github.pulls).toHaveLength(0);
+    expect(git(harness.bareRemote, ["branch", "--list", "feature/demo"])).toBe("");
+    changeOperator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    const changeFinalized = await changeOperator.waitFor(
+      (event) => event.type === "run_finalized",
+      60_000,
+    );
+    expect(changeFinalized).toMatchObject({
+      payload: {
+        status: "failed",
+        reason: "publication_failed",
+        finishOption: "push_pr",
+        pullRequest: null,
+        publicationReceipt: null,
+      },
+    });
+    await Promise.race([
+      changeRunner.stopped,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("change runner stuck")), 30_000),
+      ),
+    ]);
+  }, 180_000);
+});

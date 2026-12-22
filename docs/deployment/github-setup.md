@@ -6,11 +6,13 @@ outline: deep
 
 # GitHub setup
 
-Production remote mode uses three separate GitHub mechanisms:
+Production remote mode uses separate GitHub mechanisms:
 
 1. **OAuth / App user authorization** authenticates human operators.
-2. **A least-privilege GitHub App installation** dispatches and cancels the fixed workflow.
+2. **A least-privilege dispatch GitHub App** dispatches and cancels the fixed workflow.
 3. **GitHub Actions OIDC** authenticates runners without a static runner token.
+4. **An optional, separate least-privilege Publisher App** enables secure hosted PR publication
+   (`PUBLISHING_ENABLED=true`); it is never available to the agent workflow.
 
 The trusted workflow lives at `.github/workflows/superpowers-agent.yml` in the allowlisted
 repository. The workflow ref must be allowlisted and trusted; the target ref is a same-repository
@@ -63,6 +65,36 @@ The control plane signs a short-lived App JWT, resolves the repository installat
 installation token near expiry, and verifies repository metadata before dispatch. It calls only the
 fixed workflow dispatch and Actions cancel endpoints with validated inputs. Forks, repository ID
 mismatches, disallowed workflow refs, and non-allowlisted models are rejected.
+
+## 2b. Optional: configure the separate Publisher App for secure hosted PR publication
+
+Secure hosted publication is **disabled by default** and applies only to `factory_v1` runs. When
+enabled (`PUBLISHING_ENABLED=true`), the fixed control-plane publisher may push one exact feature
+ref and create/reuse one PR only after an authorized human approves the exact committed candidate;
+the agent Actions job remains `contents: read` + `id-token: write` and never receives publisher
+credentials. Legacy/manual runs keep their existing opt-in finish behavior.
+
+Create a **separate** GitHub App (its app ID must differ from `GITHUB_APP_ID`) and install it only
+on the exact allowlisted repositories:
+
+- Repository permission: **Contents: Read and write** and **Pull requests: Read and write**.
+- Repository metadata read is included; do not grant Actions, Administration, Checks, or merge
+  permissions and do not use a broad PAT.
+- Set:
+  ```dotenv
+  PUBLISHING_ENABLED=true
+  GITHUB_PUBLISHER_APP_ID=654321
+  GITHUB_PUBLISHER_APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+  ```
+- Production fails closed when publishing is enabled without complete Publisher App/allowlist/
+  encrypted artifact config or when the publisher app ID equals the dispatch app ID. Installation
+  tokens are repository-scoped, requested with only `contents: write` + `pull_requests: write`,
+  cached near expiry, and never logged/stored in URLs/argv/DB plaintext.
+- Default-deny changes to `.github/workflows/**` require manual handling. Never auto-merge, approve
+  PRs, or modify branch protections. Recovery after uncertain push/PR creation or control-plane
+  restart queries the exact remote branch/PR before retrying and persists an independently GET-
+  verified receipt. Set `PUBLISHER_TEMP_DIR` to a private local directory if the OS temp directory
+  is not appropriate; workdirs are cleaned per attempt.
 
 ## 3. Configure runner OIDC
 
@@ -176,7 +208,10 @@ The reviewed workflow intentionally:
 - Installs from the lockfile and verifies the resolved checkout commit and same-repository remote.
 - Does not interpolate inputs or secrets into shell scripts.
 - Uploads only bounded, redacted runner artifacts for 7 days.
-- Never enables finish publishing, pushes, creates a pull request, or merges.
+- Never carries `GH_TOKEN`/publisher credentials and never lets the agent push, create a pull
+  request, or merge. Only the separate fixed control-plane publisher may publish the exact approved
+  feature ref and create/reuse one verified PR after candidate-bound approval; auto-merge remains
+  forbidden.
 
 ## 7. Verify each trust boundary
 
@@ -190,6 +225,10 @@ The reviewed workflow intentionally:
   bound.
 - Audit records contain actor, action, target, result, and correlation without tokens or prompt
   content.
+- With publishing enabled, finish approval is bound to the displayed candidate request/hash;
+  changing HEAD/branch/base/repo/diff after approval fails and requires fresh approval; candidate
+  dirty/untracked/protected-workflow/fork/oversized/corrupt/conflicting cases fail closed; PR
+  metadata reported by the agent is never mistaken for the host/GitHub-verified receipt.
 
 See [Roles and security](/deployment/security-and-roles) and the
 [threat model](/threat-model).
