@@ -19,6 +19,7 @@ relevant checks against your own environment and credentials.
 | Plan 1 | Automatic factory bootstrap, durable orchestration/approval state, `factory_v1` completion gates, authorized verification exception. | [Factory bootstrap verification](/verification/factory-bootstrap) |
 | Plan 2 | Candidate-bound one-shot approval, fixed separate Publisher App, encrypted committed bundle upload, recoverable push/PR creation, independent GitHub verification, verified receipts. | [Secure publication verification](/verification/secure-publication) |
 | Plan 3 | Signed Jira Cloud ingress, authenticated current-issue policy, durable work-item identity/dedupe, capacity-aware dispatch queue/scheduler, Ready withdrawal, bounded JQL reconciliation, per-run workflow concurrency. | [Jira intake verification](/verification/jira-intake) |
+| Plan 4 | Transactional Jira lifecycle outbox, durable state-to-Jira mapping, safe transitions/comments with markers/idempotency, retry/dead-letter/admin retry, loop/withdrawal conflict policy, dry-run/staged rollout, console sync visibility, verified-PR-only In Review. | [Jira lifecycle sync verification](/verification/jira-software-factory) |
 
 ## What the automated suites demonstrate
 
@@ -33,6 +34,9 @@ relevant checks against your own environment and credentials.
 - Trusted workflow static security checks (agent job read-only; no publisher credentials).
 - Hosted publication candidate/approval/upload/publisher/PR recovery/conflict/redaction/
   finalization and end-to-end fake-Pi/PostgreSQL/fake-GitHub integration coverage.
+- Jira lifecycle outbox/triggers, durable mapping, safe marker-deduplicated transitions/comments,
+  retries/Retry-After/dead-letter/admin retry, loop opposition, dry-run/staged rollout, restart
+  recovery, verified-PR-only In Review, Jira-linked UI/OAuth roles, and secret/content scans.
 - Documentation build, navigation, search, Mermaid rendering, and responsive behavior.
 
 ## Live evidence and reproducibility

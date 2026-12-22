@@ -6,10 +6,13 @@ import {
   dispatchRun,
   getRun,
   hydrateRunEvents,
+  retryJiraSync,
   type OperatorSessionInfo,
   type RunDetail as RunDetailRecord,
 } from "../api/runs";
 import { CheckpointCard } from "../components/CheckpointCard";
+import { JiraSyncCard } from "../components/JiraSyncCard";
+import { RolloutBadge } from "../components/RolloutBadge";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { RunStore } from "../state/run";
@@ -51,6 +54,8 @@ export function RunDetail({
   const [socketReady, setSocketReady] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [jiraSyncBusy, setJiraSyncBusy] = useState(false);
+  const [jiraSyncError, setJiraSyncError] = useState<string | null>(null);
 
   const handleError = useCallback(
     (caught: unknown, fallback: string): void => {
@@ -79,6 +84,7 @@ export function RunDetail({
     setLoadError(null);
     setSocketReady(false);
     setActionError(null);
+    setJiraSyncError(null);
 
     const load = async (): Promise<void> => {
       try {
@@ -178,6 +184,20 @@ export function RunDetail({
     }
   }, [actionBusy, refreshRun, runId]);
 
+  const handleRetryJiraSync = useCallback(async (): Promise<void> => {
+    if (jiraSyncBusy) return;
+    setJiraSyncBusy(true);
+    setJiraSyncError(null);
+    try {
+      await retryJiraSync(runId);
+      await refreshRun();
+    } catch (caught) {
+      setJiraSyncError(caught instanceof Error ? caught.message : "Unable to retry Jira sync");
+    } finally {
+      setJiraSyncBusy(false);
+    }
+  }, [jiraSyncBusy, refreshRun, runId]);
+
   const handleResume = useCallback(
     async (pendingAnswer?: string): Promise<void> => {
       if (!runRecord) return;
@@ -209,6 +229,7 @@ export function RunDetail({
       <button type="button" data-testid="back-to-runs" onClick={onBack}>
         ← Runs
       </button>
+      <RolloutBadge rollout={session?.rollout} />
       {runRecord ? (
         <>
           <span className="badge" data-testid="run-status" data-status={displayStatus}>
@@ -324,6 +345,17 @@ export function RunDetail({
       }}
       orchestration={runRecord?.orchestration ?? null}
       publication={runRecord?.publication ?? null}
+      jiraSyncPanel={
+        runRecord?.jiraSync ? (
+          <JiraSyncCard
+            sync={runRecord.jiraSync}
+            canAdmin={canAdmin}
+            onRetry={handleRetryJiraSync}
+            busy={jiraSyncBusy}
+            error={jiraSyncError}
+          />
+        ) : null
+      }
       connectionLabel="Control plane"
       shutdownLabel="Finish run"
       resultPanel={

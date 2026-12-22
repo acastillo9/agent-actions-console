@@ -1409,11 +1409,44 @@ describe("Jira intake, scheduling, and reconciliation", () => {
        )`,
       [randomUUID(), "b".repeat(64)],
     );
+    const activeItem = await harness.db.pool.query<{ id: string }>(
+      "SELECT id FROM work_items WHERE issue_id = 'active-issue'",
+    );
+    const activeId = activeItem.rows[0]!.id;
+    await harness.db.pool.query(
+      `UPDATE jira_outbox_operations SET
+         state = 'completed', completed_at = '2020-01-03T00:00:00Z',
+         updated_at = '2020-01-03T00:00:00Z', payload = '{"marker":"old"}'::jsonb
+       WHERE work_item_id = $1`,
+      [activeId],
+    );
     const cleanup = await harness.server.runRetentionCleanup();
     expect(cleanup.deletedWorkItems).toBeGreaterThanOrEqual(1);
     expect(cleanup.deletedJiraReceipts).toBeGreaterThanOrEqual(1);
     expect(cleanup.deletedDispatchRequests).toBeGreaterThanOrEqual(1);
+    expect(cleanup.deletedJiraOutboxOperations).toBeGreaterThanOrEqual(1);
+    expect(cleanup.deletedJiraSyncStates).toBeGreaterThanOrEqual(1);
+    expect(cleanup.clearedJiraOutboxPayloads).toBeGreaterThanOrEqual(1);
     expect(await countRows(harness, "work_items", "issue_id = 'old-issue'", [])).toBe(0);
     expect(await countRows(harness, "work_items", "issue_id = 'active-issue'", [])).toBe(1);
+    const preserved = await harness.db.pool.query<{
+      payload: Record<string, unknown>;
+      payload_hash: string;
+      dedupe_key: string;
+      state: string;
+    }>(
+      "SELECT payload, payload_hash, dedupe_key, state FROM jira_outbox_operations WHERE work_item_id = $1",
+      [activeId],
+    );
+    expect(preserved.rows.length).toBeGreaterThanOrEqual(1);
+    for (const row of preserved.rows) {
+      expect(row.payload).toEqual({});
+      expect(row.payload_hash).toHaveLength(64);
+      expect(row.dedupe_key).toContain(activeId);
+      expect(row.state).toBe("completed");
+    }
+    expect(
+      await countRows(harness, "jira_work_item_sync_states", "work_item_id = $1", [activeId]),
+    ).toBe(1);
   }, 20_000);
 });

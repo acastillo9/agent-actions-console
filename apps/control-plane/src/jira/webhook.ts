@@ -177,6 +177,31 @@ export function statusMatchesConfiguredReady(
   return statusMatchesReady(status, config);
 }
 
+export function statusMatchesConfiguredSyncTarget(
+  status: { id?: string | number; name?: string } | undefined,
+  config: JiraConfig,
+  projectKey?: string | null,
+): boolean {
+  if (status === undefined) return false;
+  const statusId = idString(status.id);
+  const targets = [...Object.values(config.syncTargets)];
+  for (const mapping of config.projectMappings) {
+    if (projectKey !== undefined && projectKey !== null && mapping.projectKey !== projectKey) {
+      continue;
+    }
+    if (mapping.syncTargets !== undefined) {
+      targets.push(...Object.values(mapping.syncTargets));
+    }
+  }
+  return targets.some((target) => {
+    if (target === undefined) return false;
+    if (target.statusId !== undefined && statusId !== undefined) {
+      return statusId === target.statusId;
+    }
+    return typeof status.name === "string" && status.name === target.statusName;
+  });
+}
+
 function urlWithinSite(value: string, siteBaseUrl: string): boolean {
   try {
     const url = new URL(value);
@@ -254,16 +279,15 @@ export function parseJiraWebhook(
   );
   let transitionKind: JiraTransitionKind = "ignored";
   if (statusItem !== undefined) {
-    const fromReady = statusMatchesReady(
-      { id: statusItem.from, name: statusItem.fromString },
-      config,
-    );
-    const toReady = statusMatchesReady(
-      { id: statusItem.to, name: statusItem.toString },
-      config,
-    );
+    const from = { id: statusItem.from, name: statusItem.fromString };
+    const to = { id: statusItem.to, name: statusItem.toString };
+    const projectKey = fields.project?.key ?? null;
+    const fromReady = statusMatchesReady(from, config);
+    const toReady = statusMatchesReady(to, config);
+    const fromSync = statusMatchesConfiguredSyncTarget(from, config, projectKey);
+    const toSync = statusMatchesConfiguredSyncTarget(to, config, projectKey);
     if (toReady && !fromReady) transitionKind = "enter_ready";
-    else if (fromReady && !toReady) transitionKind = "leave_ready";
+    else if ((fromReady || fromSync) && !toReady && !toSync) transitionKind = "leave_ready";
   }
   const explicitTransitionId = payload.changelog?.id?.trim();
   const transitionId =

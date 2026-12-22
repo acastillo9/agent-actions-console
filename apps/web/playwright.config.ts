@@ -25,5 +25,11 @@ export default defineConfig({
       reuseExistingServer: false,
       timeout: 30_000,
     },
+    {
+      command: "../../node_modules/.bin/tsx ../../tests/fixtures/e2e-jira.ts",
+      url: "http://127.0.0.1:4320/readyz",
+      reuseExistingServer: false,
+      timeout: 30_000,
+    },
   ],
 });

@@ -23,7 +23,7 @@ These decisions were confirmed by the project owner before Phase 4 infrastructur
 | Operator roles | **GitHub permission + explicit approver/admin lists.** `read`/`triage` -> `viewer`; `write`/`maintain` -> `operator` (view runs/artifacts, prompt, steer, follow-up, dialog response, RPC abort); explicit `APPROVER_GITHUB_LOGINS` or repository admin -> `approver` (finish/publish/PR approvals); explicit `ADMIN_GITHUB_LOGINS` or repository admin -> `admin` (browser dispatch, run cancellation, checkpoint/resume dispatch, retention/operations). Explicit approver/admin logins must still have current repository access. Permissions are re-checked with a bounded cache (default 60s, maximum 300s) so access removal is denied within the cache bound. |
 | Retention | **30 days runs/artifacts, 365 days security audit.** Durable run history/events/previews/commands and checkpoint/private artifacts are deleted after 30 days (configurable, default 30; existing GitHub Actions artifact upload remains 7 days for the runner summary). Append-only security/decision audit metadata (actor/action/target/time/result/correlation, no secrets) is retained 365 days (configurable, default 365). Expired OAuth states, sessions, and OIDC replay records are pruned. |
 | Hosted publication | **Candidate-bound approval + separate fixed Publisher App, disabled by default.** The agent Actions job remains read-only (`contents: read` + `id-token: write`); only a separate least-privilege Publisher App (`contents: write` + `pull_requests: write` scoped to exact allowlisted repository IDs) used by the fixed control plane publisher may push an exact feature ref and create/reuse one PR after an authorized human approves the exact committed candidate. Approval is bound to repository/base/branch/head/candidate/request and consumed once; `.github/workflows/**` changes are default-denied; bundle bytes stay encrypted; PRs are independently GET-verified and receipts persisted. Auto-merge, PR approval, and branch-protection changes are forbidden. |
-| Jira intake | **Signed, authenticated, exact-mapped, disabled by default (Plan 3).** One Jira Cloud site with exact project mappings to allowlisted repositories with immutable ids/configured ref/model/`automatic + factory_v1`; signed HMAC-SHA256 admin webhook receipts, authenticated current-issue reads with a read-only service account, latest Ready-transition/actor policy (service account ignored), bounded untrusted content, durable work-item idempotency/reentry, capacity-aware scheduler reusing fixed dispatch/OIDC with a Jira machine actor, Ready withdrawal rules, bounded JQL reconciliation, and no outbound Jira writes/transitions until Plan 4. |
+| Jira intake and lifecycle sync | **Signed, authenticated, exact-mapped, disabled by default (Plans 3–4).** One Jira Cloud site with exact project mappings to allowlisted repositories with immutable ids/configured ref/model/`automatic + factory_v1`; signed HMAC-SHA256 admin webhook receipts, authenticated current-issue reads with a service account (browse plus transition/comment rights for mapped projects once sync is enabled), latest Ready-transition/actor policy (service account ignored), bounded untrusted content, durable work-item idempotency/reentry, capacity-aware scheduler reusing fixed dispatch/OIDC with a Jira machine actor, Ready withdrawal rules, bounded JQL reconciliation. Plan 4 adds a transactional PostgreSQL outbox triggered by durable state, monotonic desired-state versions, configured per-category target statuses/transition ids (or unique resolution), safe current-state-before-write transitions and marker-deduplicated bounded metadata-only comments, retry/Retry-After/dead-letter/admin retry, loop prevention, dry-run/staged rollout, console visibility, and In Review only from a correlated independently verified GitHub publication receipt (never auto-merge/Done). |
 | Cross-run resume | **Required at safe boundaries.** Old runs may end `checkpointed` only when Pi is idle after `agent_settled`, with no in-flight tool/subagent/RPC command and no blocking extension dialog. The checkpoint stores Git base/head/branch/committed/working/untracked state, session JSONL/leaf/messages metadata, protocol/package versions, model/execution mode, artifact metadata, and immutable lineage in the encrypted artifact store (the prior workflow projection remains rebuildable from immutable linked run history). A fresh fixed resume workflow restores Git first, verifies repository/version/hash/session/leaf/messages, and delivers an optional settled plain-text answer once after restoration. In-flight state is never restored; blocking dialogs must be answered or expire first; nothing auto-approves, auto-merges, discards uncommitted files, or repeats a prior push/PR side effect. |
 
 ## System and trust boundaries
@@ -199,9 +199,53 @@ flowchart LR
   by central redaction and omitted from diagnostics; audit/metrics/logs/unauthorized browser
   responses carry correlation/codes/counts only and never raw issue content, objective text, tokens,
   or full webhook payloads. Work-item temporary objective text is cleared on run linkage so it
-  follows run retention; work-item retained linkage is minimal server-derived metadata. Plan 3 has
-  no outbound Jira writes/transitions; Plan 4 owns the transactional outbox and status sync using
-  work-item/run identity and verified publication receipts only.
+  follows run retention; work-item retained linkage is minimal server-derived metadata. Plan 4
+  outbox/sync details are below (Boundary 3c).
+
+### Boundary 3c — Jira lifecycle outbox and writes (Plan 4)
+
+- **Transactional source of truth:** PostgreSQL triggers in the same transaction as durable work
+  item, run, orchestration, publication, and checkpoint changes compute desired sync state via a SQL
+  mirror of the pure protocol mapping policy (`mapJiraSyncState`) and insert one deterministic
+  `state_sync` outbox row per changed desired state/version. Desired state versions are monotonic
+  per work item; newer state supersedes pending stale rows, and stale processing rows are
+  superseded before any write, so out-of-order events/retries cannot move Jira backward.
+- **Strict authority mapping:** queued/dispatching capacity wait maps to configured queued state;
+  active run/bootstrap/execution/review maps In Progress; pending dialog/approval maps Waiting for
+  Human; checkpoint maps Agent Paused; cancellation maps cancelled; dispatch/bootstrap/policy/
+  verification/publication failures map configured failed/blocked status with a bounded reason
+  code; non-publishing keep_branch completion maps configured completed state with no PR/In Review
+  claim. Transport readiness/provisional stopped or completed/prompt acceptance/agent-reported PR
+  URLs never produce final Jira states. Only a persisted verified `publication_receipts` row
+  correlated to the work item's run/repository (and publication_ref branch/head/candidate when
+  present) may trigger In Review using the exact HTTPS verified PR URL. Auto-merge, Done/resolved,
+  automatic failure requeue, and PR rework are never implemented.
+- **Safe writes/idempotency:** the Jira service account is limited to mapped project issue read,
+  transition, and comment permissions; targets must be configured exact statuses/ids/transition ids
+  (or a uniquely resolvable available transition), and the worker re-reads current issue state
+  before retry (already-desired status is success) and never forces invalid transitions or creates
+  statuses. Comments contain only metadata/console/verified-PR links and a deterministic marker;
+  read-before-create/stored external IDs prevent duplicate comments after uncertain responses;
+  transitions/comments use bounded timeouts/responses/no redirects. Retryable class/backoff uses
+  leases/jitter/Retry-After (hard one-hour bound) and retry ceilings; permanent 400/401/403/404/422
+  and exhausted retries become visible dead letters, independent of unrelated issues. Admin-only
+  dead-letter retry requeues via durable idempotency/audit without arbitrary payload editing.
+- **Loops/external changes:** service-account transition/comment webhooks cannot create work or
+  withdraw Ready work; automation-managed configured target statuses are not interpreted as human
+  Ready withdrawals. Human withdrawal before dispatch cancels queued work with one sync operation;
+  withdrawal after dispatch is recorded/commended without auto-cancel or terminal-result overwrite.
+  Reentry follows newer Ready transition/revision rules and never bypasses active runs/checkpoints/
+  conflicting verified PRs. A Jira outage delays outbound sync only; run/publication authority and
+  no-second-run guarantees are unchanged.
+- **Rollout/content boundaries:** `JIRA_DRY_RUN=true` validates intake with no work item/GitHub
+  dispatch/publication/Jira write; `JIRA_SYNC_MODE=disabled|dry_run|enabled` gates outbox delivery
+  (dry-run simulates with no Jira calls and is exposed in `/api/session`/UI rollout badge);
+  production fails closed when sync is enabled with incomplete/insecure config/credentials/targets.
+  Disabling sync never cancels active runs; disabling intake preserves persisted outbound metadata.
+  Outbox payloads are bounded non-secret snapshots with hashes; audit/metrics/UI carry only
+  correlation/codes/counts/verified evidence, no issue descriptions/objectives/raw logs/secrets.
+  Retention clears terminal payloads at run retention while preserving dedupe/external metadata
+  until work-item retention.
 
 ### Boundary 4 — Bridge and Pi on the runner
 
@@ -305,6 +349,7 @@ flowchart LR
 | Unauthorized or wrong-target publication | Candidate captured by host from Git; UI binding to request/candidate revalidated by server; durable one-shot approval record bound to repo/base/branch/head/candidate/actor/role; hosted agent push/PR/gh blocked by shared host/extension policy; bundle encrypted + bounded + runner-session authenticated; fixed publisher separate Publisher App minimal permissions, isolated temp Git/no candidate code exec, exact feature ref (no force/tags/delete/base), protected `.github/workflows/**` deny, exact PR identity/reuse checks, independent GET receipt, no merge/auto-merge; restart/lease recovery idempotent; tokens redacted/never DB/urls/argv/logs | Composition/binding/one-shot/non-approval tests, capture malicious/dirty/protected/oversize/corrupt tests, fake Publisher App permission/PR conflict/recovery/finalization tests, integration end-to-end push/verify/keep/changed-candidate tests, extension guard tests, static workflow read-only checks |
 | Spoofed automatic bootstrap or false factory completion | Control-plane-owned orchestration/policy forbids browser/Jira identity injection; bootstrap only after correlation/registration with deterministic idempotent commands; structured approval records tied to actor/role and observed dialogs; failed/cancelled/timeout/free-text/ack reports never approve; host evaluates `factory_v1` gates on shutdown/finalization; clean unmet shutdown is `failed/workflow_incomplete`; authorized exception is audited/typed | Bootstrap ordering/no-prompt-before-ready/rejection/reconnect/restart tests, policy unit tests, factory lifecycle/finalization and UI tests, fake Pi end-to-end integration |
 | Spoofed/duplicate Jira intake, service-account loop, prompt injection, or infrastructure selection via issue text | HMAC-SHA256 raw-body verification/timing-safe/bounded headers/body/schema; durable site-scoped delivery and transition/issue dedupe; authenticated current-issue API reads over bounded HTTPS with exact site/project/type/Ready/actor checks; latest authenticated transition check; service-account loop exclusion/actor allowlist; ADF/plain bounded text ignoring media/links; required acceptance criteria typed rejections; fixed untrusted-content objective template; server-side exact mapping allowlist (`automatic + factory_v1`) revalidated through existing dispatch; Jira machine actor internal interface only, repository/Jira queue/rate limits, old-delivery/reentry guards, withdrawal semantics, leased scheduler/reconciliation/restart recovery | `apps/control-plane/test/jira.test.ts` config/ADF/webhook/client boundaries; `tests/integration/jira-intake.test.ts` valid flow + Objective/bootstrap, signature/header/body/content-type/schema failures, spoof/stale/wrong project/type/actor/service-account loop, missing/oversized AC, transient/permanent failures, queue/rate bounds, withdrawals, reentry/old deliveries, concurrent/multi-server dedupe, reconciliation/restart, retention, no secret/content leaks |
+| Jira outbox replay/duplicate/backward state, false In Review, loop, or unsafe/secret-bearing Jira writes | Transactional trigger-enqueued monotonic desired state/version; deterministic dedupe keys/payload hashes; newest state supersedes pending/stale operations; verified correlated publication receipt only for In Review; bounded metadata-only marker comments with read-before-create; current-state-before-retry, configured/unique transitions, no forced invalid transitions/status creation; bounded concurrency/leases/backoff/Retry-After/dead-letter/admin retry; service-account and automation-status loop exclusion; Jira outage does not mutate authoritative run/publication state; staged dry-run/disabled/enabled rollout and fail-closed production targets; payload cleanup retention | `packages/protocol` mapping unit tests; `apps/control-plane/test/jira-sync.test.ts` config/client/mapping/role tests; `tests/integration/jira-lifecycle.test.ts` full To Do→Ready→factory→verified PR→In Review, uncertain transition/comment retry, stale op superseding, Retry-After/permanent-vs-retry/dead-letter/admin retry, dry-run/disabled/restart recovery, withdrawal/cancel/checkpoint/keep-branch/failure/unverified/publication-failure negatives, service-account loops, secret/content scans; Playwright Jira UI/OAuth-role/admin-retry spec |
 | Leaked secrets in logs/history/artifacts | Runner + control-plane redaction of configured values and patterns; bounded previews; encrypted checkpoint/session artifacts; no env streaming; redacted audit; no OIDC/session/cookie values in responses | Canary tests across event/tool/error/output/artifact paths, checkpoint encryption-at-rest test, log audit |
 | Long waits / deadline / GitHub termination | Deadline below 6h with reserve, inactivity and awaiting-human timeouts, non-approval timeout, safe-boundary checkpoint at agent_settled, no auto-approve, destructive failure if unsafe | Deterministic deadline/timeout tests, active tool/dialog/unsettled cannot checkpoint, cleanup/no orphan tests |
 | Backup corruption / credential rotation | Encrypted store key from secrets, hash/size/version/repo verification on restore, pg_dump + artifact volume backup procedure, key rotation/revocation docs, disposable restore/rotation drills | Compose/config validation, restore/retention/rotation tests and drill evidence in `docs/verification/phase-4.md` |
@@ -341,13 +386,19 @@ flowchart LR
   requires a branch-like base ref, and default-denies only `.github/workflows/**` (other sensitive
   paths need operator policy/manual handling). Control-plane/Publisher App credential compromise
   remains critical. Plan 3 adds signed Jira ingress/current-issue policy/durable work items and a
-  capacity-aware scheduler that reuses the fixed dispatch/OIDC path; Jira issue text remains
-  untrusted prompt data (prompt injection is not a sandbox), the Jira service account/API token and
-  webhook secret are critical deployment secrets, reconciliation depends on bounded Jira Cloud API/
-  changelog visibility, and an interrupted uncertain in-flight GitHub dispatch fails closed rather
-  than auto-requeuing. Outbound Jira status synchronization/transactional outbox remains Plan 4
-  (using retained work-item/run linkage and verified publication receipts only); Jira credentials
-  never grant infrastructure selection or write access in Plan 3.
+  capacity-aware scheduler that reuses the fixed dispatch/OIDC path. Plan 4 adds transactional
+  outbox lifecycle sync with safe configured-status/transition writes, marker-deduplicated bounded
+  comments, retry/dead-letter/admin retry, dry-run/staged rollout, and verified-receipt-only In
+  Review; Jira issue text remains untrusted prompt data (prompt injection is not a sandbox), Jira
+  service-account credentials now include mapped-project transition/comment rights so compromise or
+  misconfiguration can alter mapped Jira workflows (configure exact targets/capabilities, restrict
+  project/mapping scope, and rotate webhook/API credentials), reconciliation depends on bounded Jira
+  Cloud API/changelog visibility, Jira workflows can change independently of configuration (missing/
+  ambiguous transitions surface as dead letters requiring operator correction), and Jira outages
+  delay but never alter authoritative run/publication state. An interrupted uncertain in-flight
+  GitHub dispatch fails closed rather than auto-requeuing; outbound sync uses retained work-item/run
+  linkage and verified publication receipts only, and Jira credentials never grant infrastructure
+  selection, auto-merge, or Done transitions.
 - **Local development/test mode** retains Phase 1/2 shared-token/loopback behavior for the existing
   local bridge and automated fixtures. Production configuration rejects shared tokens and insecure
   URLs; tests that use dev tokens explicitly run in non-production mode and are not a production

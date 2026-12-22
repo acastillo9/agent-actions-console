@@ -1,7 +1,12 @@
 import { createPrivateKey } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { RELAY_LIMITS } from "@agent-actions-console/protocol";
+import {
+  JIRA_SYNC_CATEGORIES,
+  RELAY_LIMITS,
+  type JiraSyncCategory,
+  type JiraSyncTarget,
+} from "@agent-actions-console/protocol";
 
 export class ControlPlaneConfigError extends Error {
   constructor(message: string) {
@@ -56,6 +61,9 @@ export interface JiraReadyStatusConfig {
   id?: string;
 }
 
+export type JiraSyncMode = "disabled" | "dry_run" | "enabled";
+export type JiraSyncTargetMap = Partial<Record<JiraSyncCategory, JiraSyncTarget>>;
+
 export interface JiraProjectMapping {
   projectKey: string;
   repository: AllowedRepository & { id: number };
@@ -63,6 +71,7 @@ export interface JiraProjectMapping {
   model: string;
   executionMode: "inline" | "subagent";
   acceptanceCriteriaFieldId: string;
+  syncTargets?: JiraSyncTargetMap;
 }
 
 export interface JiraConfig {
@@ -73,6 +82,10 @@ export interface JiraConfig {
   allowedIssueTypes: string[];
   allowedReadyActorAccountIds: string[];
   projectMappings: JiraProjectMapping[];
+  /** Validation-only intake mode; performs no GitHub dispatch or Jira writes. */
+  dryRun: boolean;
+  syncMode: JiraSyncMode;
+  syncTargets: JiraSyncTargetMap;
   maxWebhookBytes: number;
   requestTimeoutMs: number;
   maxResponseBytes: number;
@@ -92,6 +105,12 @@ export interface JiraConfig {
   maxIntakeAttempts: number;
   reconcileIntervalMs: number;
   reconcileLimit: number;
+  syncConcurrency: number;
+  syncLeaseMs: number;
+  syncIntervalMs: number;
+  syncMaxAttempts: number;
+  syncRetryBaseDelayMs: number;
+  syncRetryMaxDelayMs: number;
 }
 
 export interface JiraProjectMappingInput {
@@ -101,6 +120,7 @@ export interface JiraProjectMappingInput {
   model: string;
   executionMode: "inline" | "subagent";
   acceptanceCriteriaFieldId?: string;
+  syncTargets?: JiraSyncTargetMap;
 }
 
 export interface JiraConfigInput {
@@ -137,6 +157,15 @@ export interface JiraConfigInput {
   maxIntakeAttempts?: number;
   reconcileIntervalMs?: number;
   reconcileLimit?: number;
+  dryRun?: boolean;
+  syncMode?: JiraSyncMode;
+  syncTargets?: JiraSyncTargetMap;
+  syncConcurrency?: number;
+  syncLeaseMs?: number;
+  syncIntervalMs?: number;
+  syncMaxAttempts?: number;
+  syncRetryBaseDelayMs?: number;
+  syncRetryMaxDelayMs?: number;
 }
 
 export interface ControlPlaneConfig {
@@ -310,6 +339,12 @@ const DEFAULTS = {
     maxIntakeAttempts: 5,
     reconcileIntervalMs: 60_000,
     reconcileLimit: 25,
+    syncConcurrency: 2,
+    syncLeaseMs: 30_000,
+    syncIntervalMs: 500,
+    syncMaxAttempts: 8,
+    syncRetryBaseDelayMs: 1_000,
+    syncRetryMaxDelayMs: 300_000,
   },
 } as const;
 
@@ -697,6 +732,95 @@ function parseJiraMappingString(
   };
 }
 
+function normalizeJiraSyncTargetMap(
+  name: string,
+  value: unknown,
+): JiraSyncTargetMap {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new ControlPlaneConfigError(`${name} must be an object keyed by sync category`);
+  }
+  const result: JiraSyncTargetMap = {};
+  for (const [category, rawTarget] of Object.entries(value as Record<string, unknown>)) {
+    if (!JIRA_SYNC_CATEGORIES.includes(category as JiraSyncCategory)) {
+      throw new ControlPlaneConfigError(`${name} contains an unknown sync category`);
+    }
+    if (typeof rawTarget !== "object" || rawTarget === null || Array.isArray(rawTarget)) {
+      throw new ControlPlaneConfigError(`${name}.${category} must be a status target object`);
+    }
+    const target = rawTarget as Record<string, unknown>;
+    const statusName = typeof target.statusName === "string" ? target.statusName.trim() : "";
+    if (
+      statusName.length < 1 ||
+      statusName.length > 100 ||
+      /[\0\r\n]/.test(statusName)
+    ) {
+      throw new ControlPlaneConfigError(
+        `${name}.${category}.statusName must be a non-empty exact Jira status name`,
+      );
+    }
+    let statusId: string | undefined;
+    if (target.statusId !== undefined && target.statusId !== "") {
+      if (typeof target.statusId !== "string" || !/^\d{1,32}$/.test(target.statusId.trim())) {
+        throw new ControlPlaneConfigError(`${name}.${category}.statusId must be a numeric Jira status id`);
+      }
+      statusId = target.statusId.trim();
+    }
+    let transitionId: string | undefined;
+    if (target.transitionId !== undefined && target.transitionId !== "") {
+      if (
+        typeof target.transitionId !== "string" ||
+        !/^\d{1,32}$/.test(target.transitionId.trim())
+      ) {
+        throw new ControlPlaneConfigError(
+          `${name}.${category}.transitionId must be a numeric Jira transition id`,
+        );
+      }
+      transitionId = target.transitionId.trim();
+    }
+    result[category as JiraSyncCategory] = {
+      statusName,
+      ...(statusId !== undefined ? { statusId } : {}),
+      ...(transitionId !== undefined ? { transitionId } : {}),
+    };
+  }
+  return result;
+}
+
+function parseJiraSyncTargetsEnv(value: string | undefined): JiraSyncTargetMap | undefined {
+  const entries = parseListEnv(value);
+  if (entries === undefined) return undefined;
+  const raw: Record<string, { statusName: string; statusId?: string; transitionId?: string }> = {};
+  for (const entry of entries) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) {
+      throw new ControlPlaneConfigError(
+        "JIRA_SYNC_TARGETS entries must use category=StatusName[#statusId][@transitionId]",
+      );
+    }
+    const category = entry.slice(0, eq).trim();
+    const rest = entry.slice(eq + 1).trim();
+    if (!JIRA_SYNC_CATEGORIES.includes(category as JiraSyncCategory)) {
+      throw new ControlPlaneConfigError("JIRA_SYNC_TARGETS contains an unknown sync category");
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, category)) {
+      throw new ControlPlaneConfigError("JIRA_SYNC_TARGETS must not contain duplicate categories");
+    }
+    const match = /^(.+?)(?:#(\d{1,32}))?(?:@(\d{1,32}))?$/.exec(rest);
+    if (!match || !match[1]) {
+      throw new ControlPlaneConfigError(
+        "JIRA_SYNC_TARGETS entries must use category=StatusName[#statusId][@transitionId]",
+      );
+    }
+    raw[category] = {
+      statusName: match[1].trim(),
+      ...(match[2] !== undefined ? { statusId: match[2] } : {}),
+      ...(match[3] !== undefined ? { transitionId: match[3] } : {}),
+    };
+  }
+  return normalizeJiraSyncTargetMap("JIRA_SYNC_TARGETS", raw);
+}
+
 function normalizeJiraConfig(
   inputJira: Partial<JiraConfigInput> | null | undefined,
   allowedRepositories: AllowedRepository[],
@@ -868,6 +992,10 @@ function normalizeJiraConfig(
         "JIRA_PROJECT_MAPPINGS acceptanceCriteriaFieldId must be a Jira field id",
       );
     }
+    const mappingSyncTargets =
+      mapping.syncTargets !== undefined
+        ? normalizeJiraSyncTargetMap("JIRA_PROJECT_MAPPINGS syncTargets", mapping.syncTargets)
+        : undefined;
     projectMappings.push({
       projectKey,
       repository: { owner: allowedRepository.owner, name: allowedRepository.name, id: allowedRepository.id },
@@ -875,6 +1003,7 @@ function normalizeJiraConfig(
       model,
       executionMode,
       acceptanceCriteriaFieldId,
+      ...(mappingSyncTargets !== undefined ? { syncTargets: mappingSyncTargets } : {}),
     });
   }
 
@@ -996,6 +1125,70 @@ function normalizeJiraConfig(
     1,
     100,
   );
+  const dryRun = inputJira.dryRun === true;
+  const requestedSyncMode = inputJira.syncMode ?? "disabled";
+  if (
+    requestedSyncMode !== "disabled" &&
+    requestedSyncMode !== "dry_run" &&
+    requestedSyncMode !== "enabled"
+  ) {
+    throw new ControlPlaneConfigError("jira.syncMode must be disabled, dry_run, or enabled");
+  }
+  const syncMode: JiraSyncMode = dryRun ? "dry_run" : requestedSyncMode;
+  const syncTargets = normalizeJiraSyncTargetMap("jira.syncTargets", inputJira.syncTargets);
+  if (syncMode === "enabled") {
+    for (const mapping of projectMappings) {
+      for (const category of JIRA_SYNC_CATEGORIES) {
+        const target = mapping.syncTargets?.[category] ?? syncTargets[category];
+        if (target === undefined) {
+          throw new ControlPlaneConfigError(
+            `jira.syncTargets must configure every Jira sync category when sync is enabled (missing ${category})`,
+          );
+        }
+      }
+    }
+  }
+  const syncConcurrency = requireInteger(
+    "jira.syncConcurrency",
+    inputJira.syncConcurrency ?? jiraDefaults.syncConcurrency,
+    1,
+    10,
+  );
+  const syncLeaseMs = requireInteger(
+    "jira.syncLeaseMs",
+    inputJira.syncLeaseMs ?? jiraDefaults.syncLeaseMs,
+    100,
+    600_000,
+  );
+  const syncIntervalMs = requireInteger(
+    "jira.syncIntervalMs",
+    inputJira.syncIntervalMs ?? jiraDefaults.syncIntervalMs,
+    50,
+    60_000,
+  );
+  const syncMaxAttempts = requireInteger(
+    "jira.syncMaxAttempts",
+    inputJira.syncMaxAttempts ?? jiraDefaults.syncMaxAttempts,
+    1,
+    50,
+  );
+  const syncRetryBaseDelayMs = requireInteger(
+    "jira.syncRetryBaseDelayMs",
+    inputJira.syncRetryBaseDelayMs ?? jiraDefaults.syncRetryBaseDelayMs,
+    50,
+    60_000,
+  );
+  const syncRetryMaxDelayMs = requireInteger(
+    "jira.syncRetryMaxDelayMs",
+    inputJira.syncRetryMaxDelayMs ?? jiraDefaults.syncRetryMaxDelayMs,
+    50,
+    3_600_000,
+  );
+  if (syncRetryMaxDelayMs < syncRetryBaseDelayMs) {
+    throw new ControlPlaneConfigError(
+      "jira.syncRetryMaxDelayMs must be at least jira.syncRetryBaseDelayMs",
+    );
+  }
 
   return {
     site: { key: siteKey, baseUrl: siteUrl },
@@ -1028,6 +1221,15 @@ function normalizeJiraConfig(
     maxIntakeAttempts,
     reconcileIntervalMs,
     reconcileLimit,
+    dryRun,
+    syncMode,
+    syncTargets,
+    syncConcurrency,
+    syncLeaseMs,
+    syncIntervalMs,
+    syncMaxAttempts,
+    syncRetryBaseDelayMs,
+    syncRetryMaxDelayMs,
   };
 }
 
@@ -1775,6 +1977,15 @@ export function loadControlPlaneConfigFromEnv(
           ? { allowedReadyActorAccountIds: parseListEnv(env.JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS) }
           : {}),
         ...(rawMappings !== undefined ? { projectMappings: rawMappings } : {}),
+        ...(env.JIRA_DRY_RUN !== undefined && env.JIRA_DRY_RUN !== ""
+          ? { dryRun: parseBoolean("JIRA_DRY_RUN", env.JIRA_DRY_RUN, false) }
+          : {}),
+        ...(env.JIRA_SYNC_MODE !== undefined && env.JIRA_SYNC_MODE !== ""
+          ? { syncMode: env.JIRA_SYNC_MODE as JiraSyncMode }
+          : {}),
+        ...(parseJiraSyncTargetsEnv(env.JIRA_SYNC_TARGETS) !== undefined
+          ? { syncTargets: parseJiraSyncTargetsEnv(env.JIRA_SYNC_TARGETS) }
+          : {}),
         maxWebhookBytes: parseIntegerEnv(
           "JIRA_MAX_WEBHOOK_BYTES",
           env.JIRA_MAX_WEBHOOK_BYTES,
@@ -1870,6 +2081,36 @@ export function loadControlPlaneConfigFromEnv(
           env.JIRA_RECONCILE_LIMIT,
           jiraDefaults.reconcileLimit,
         ),
+        syncConcurrency: parseIntegerEnv(
+          "JIRA_SYNC_CONCURRENCY",
+          env.JIRA_SYNC_CONCURRENCY,
+          jiraDefaults.syncConcurrency,
+        ),
+        syncLeaseMs: parseIntegerEnv(
+          "JIRA_SYNC_LEASE_MS",
+          env.JIRA_SYNC_LEASE_MS,
+          jiraDefaults.syncLeaseMs,
+        ),
+        syncIntervalMs: parseIntegerEnv(
+          "JIRA_SYNC_INTERVAL_MS",
+          env.JIRA_SYNC_INTERVAL_MS,
+          jiraDefaults.syncIntervalMs,
+        ),
+        syncMaxAttempts: parseIntegerEnv(
+          "JIRA_SYNC_MAX_ATTEMPTS",
+          env.JIRA_SYNC_MAX_ATTEMPTS,
+          jiraDefaults.syncMaxAttempts,
+        ),
+        syncRetryBaseDelayMs: parseIntegerEnv(
+          "JIRA_SYNC_RETRY_BASE_DELAY_MS",
+          env.JIRA_SYNC_RETRY_BASE_DELAY_MS,
+          jiraDefaults.syncRetryBaseDelayMs,
+        ),
+        syncRetryMaxDelayMs: parseIntegerEnv(
+          "JIRA_SYNC_RETRY_MAX_DELAY_MS",
+          env.JIRA_SYNC_RETRY_MAX_DELAY_MS,
+          jiraDefaults.syncRetryMaxDelayMs,
+        ),
       };
     }
   }
@@ -1887,6 +2128,8 @@ export function describeConfig(config: ControlPlaneConfig): string {
     `allowedRepositories=${config.allowedRepositories.length}`,
     `publishingEnabled=${config.publishingEnabled}`,
     `jiraEnabled=${config.jira !== undefined}`,
+    `jiraDryRun=${config.jira?.dryRun === true}`,
+    `jiraSyncMode=${config.jira?.syncMode ?? "disabled"}`,
     `heartbeatIntervalMs=${config.heartbeatIntervalMs}`,
     `runnerOfflineTimeoutMs=${config.runnerOfflineTimeoutMs}`,
     `runRetentionDays=${config.runRetentionDays}`,

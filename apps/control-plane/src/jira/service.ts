@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import type { JiraReceiptState } from "@agent-actions-console/protocol";
+import type { JiraReceiptState, JiraSyncTarget } from "@agent-actions-console/protocol";
 import type { JiraConfig, ControlPlaneConfig } from "../config.js";
 import type { AuditRepository } from "../audit.js";
 import type { MetricsRegistry } from "../metrics.js";
@@ -267,6 +267,44 @@ export class JiraService {
 
   private jiraActor(siteKey: string): { type: "jira"; id: string; login: string } {
     return { type: "jira", id: `jira:${siteKey}`, login: `jira-intake:${siteKey}` };
+  }
+
+  private isServiceAccountActor(accountId: string | null, email: string | null): boolean {
+    if (
+      this.jira.serviceAccount.accountId !== undefined &&
+      accountId !== null &&
+      accountId === this.jira.serviceAccount.accountId
+    ) {
+      return true;
+    }
+    return (
+      email !== null &&
+      email.toLowerCase() === this.jira.serviceAccount.email.toLowerCase()
+    );
+  }
+
+  private statusMatchesSyncTarget(
+    status: { id?: string; name?: string } | undefined,
+    projectKey: string | null,
+  ): boolean {
+    if (status === undefined) return false;
+    const targets: JiraSyncTarget[] = [];
+    for (const value of Object.values(this.jira.syncTargets)) {
+      if (value !== undefined) targets.push(value);
+    }
+    for (const mapping of this.jira.projectMappings) {
+      if (projectKey !== null && mapping.projectKey !== projectKey) continue;
+      if (mapping.syncTargets === undefined) continue;
+      for (const value of Object.values(mapping.syncTargets)) {
+        if (value !== undefined) targets.push(value);
+      }
+    }
+    return targets.some((target) => {
+      if (target.statusId !== undefined && typeof status.id === "string" && status.id.length > 0) {
+        return status.id === target.statusId;
+      }
+      return typeof status.name === "string" && status.name === target.statusName;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -804,6 +842,50 @@ export class JiraService {
         mapping: mappingSnapshot,
       }),
     );
+    if (this.jira.dryRun) {
+      await this.completeReceipt(receipt, "dry_run_validated", {
+        dryRun: true,
+        workItemId: null,
+        projectKey,
+        issueRevision,
+        transitionId,
+      });
+      await this.auditIntakeOutcome(
+        receipt,
+        "completed",
+        "dry_run_validated",
+        {
+          dryRun: true,
+          projectKey,
+          repository: `${mapping.repository.owner}/${mapping.repository.name}`,
+          baseRef: mapping.baseRef,
+          model: mapping.model,
+          executionMode: mapping.executionMode,
+          objectiveHash: objectiveResult.objectiveHash,
+          readyTransitionId: transitionId,
+          issueRevision,
+        },
+        null,
+      );
+      await this.audit.recordBestEffort({
+        actor: this.jiraActor(receipt.siteKey),
+        action: "jira_intake_dry_run",
+        target: issue.key,
+        result: "allowed",
+        correlationId: receipt.deliveryId,
+        details: {
+          siteKey: receipt.siteKey,
+          issueId: issue.id,
+          issueKey: issue.key,
+          projectKey,
+          repository: `${mapping.repository.owner}/${mapping.repository.name}`,
+          objectiveHash: objectiveResult.objectiveHash,
+          dryRun: true,
+        },
+      });
+      this.metrics.inc("jira_intake_dry_run_total");
+      return;
+    }
     await this.repo.closeEndedWorkItemsForIssue(this.jira.site.key, issue.id).catch(() => null);
     type IntakeTxResult =
       | { kind: "existing"; workItem: WorkItemRecord }
@@ -854,6 +936,36 @@ export class JiraService {
           );
           if ((resumableCheckpoint.rowCount ?? 0) > 0) {
             return { kind: "existing", workItem: latest };
+          }
+        }
+        if (latest.publicationRef !== null) {
+          return {
+            kind: "rejected",
+            state: "rejected",
+            code: "rejected_verified_publication_conflict",
+          };
+        }
+        if (latest.runId !== null) {
+          const verifiedPublication = await client.query<{ id: string }>(
+            `SELECT id FROM publication_receipts
+             WHERE run_id = $1
+               AND repository_id = $2
+               AND lower(repository_owner) = lower($3)
+               AND lower(repository_name) = lower($4)
+             LIMIT 1`,
+            [
+              latest.runId,
+              latest.repositoryId,
+              latest.repositoryOwner,
+              latest.repositoryName,
+            ],
+          );
+          if ((verifiedPublication.rowCount ?? 0) > 0) {
+            return {
+              kind: "rejected",
+              state: "rejected",
+              code: "rejected_verified_publication_conflict",
+            };
           }
         }
         const latestTime = Date.parse(latest.issueRevision);
@@ -969,6 +1081,42 @@ export class JiraService {
       await this.completeReceipt(receipt, "no_active_work_item", {});
       return;
     }
+    const actorAccountId =
+      typeof receipt.metadata.actorAccountId === "string" && receipt.metadata.actorAccountId.length > 0
+        ? receipt.metadata.actorAccountId
+        : null;
+    const actorEmail =
+      typeof receipt.metadata.actorEmail === "string" && receipt.metadata.actorEmail.length > 0
+        ? receipt.metadata.actorEmail
+        : null;
+    if (actorAccountId !== null || actorEmail !== null) {
+      let serviceAccountLoop = this.isServiceAccountActor(actorAccountId, actorEmail);
+      if (!serviceAccountLoop) {
+        let myself: Awaited<ReturnType<JiraClient["getMyself"]>> | null = null;
+        try {
+          myself = await this.client.getMyself();
+        } catch (error) {
+          if (error instanceof JiraApiError && error.retryable) throw error;
+          myself = null;
+        }
+        if (myself !== null) {
+          serviceAccountLoop =
+            (actorAccountId !== null && actorAccountId === myself.accountId) ||
+            (actorEmail !== null &&
+              myself.emailAddress !== null &&
+              actorEmail.toLowerCase() === myself.emailAddress.toLowerCase());
+        }
+      }
+      if (serviceAccountLoop) {
+        await this.rejectReceipt(
+          receipt,
+          "ignored",
+          "ignored_service_account_loop",
+          "Service account transition cannot withdraw Ready work",
+        );
+        return;
+      }
+    }
     const issue = await this.client.getIssue(receipt.issueId);
     if (issue.id !== receipt.issueId) {
       await this.rejectReceipt(
@@ -981,6 +1129,20 @@ export class JiraService {
     }
     if (!issueSelfMatchesSite(issue, this.jira.site.baseUrl)) {
       await this.rejectReceipt(receipt, "rejected", "rejected_site_mismatch", "Issue site did not match configured Jira site");
+      return;
+    }
+    if (
+      this.statusMatchesSyncTarget(
+        issue.fields?.status,
+        receipt.projectKey ?? issue.fields?.project?.key ?? null,
+      )
+    ) {
+      await this.rejectReceipt(
+        receipt,
+        "ignored",
+        "ignored_automation_status",
+        "Issue is in an automation-managed sync status",
+      );
       return;
     }
     if (statusMatchesConfiguredReady(issue.fields?.status, this.jira)) {
@@ -1588,7 +1750,8 @@ export class JiraService {
       if (
         issue.id !== entry.issueId ||
         !issueSelfMatchesSite(issue, this.jira.site.baseUrl) ||
-        statusMatchesConfiguredReady(issue.fields?.status, this.jira)
+        statusMatchesConfiguredReady(issue.fields?.status, this.jira) ||
+        this.statusMatchesSyncTarget(issue.fields?.status, active.projectKey)
       ) {
         continue;
       }

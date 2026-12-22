@@ -13,6 +13,7 @@ import {
   type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
+  type JiraSyncRunSnapshot,
 } from "@agent-actions-console/protocol";
 
 export class ApiError extends Error {
@@ -58,6 +59,7 @@ export interface RunSummary {
   factoryStateReason?: string | null;
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
+  jiraSync?: JiraSyncRunSnapshot;
 }
 
 export interface RunDetail extends RunSummary {
@@ -84,6 +86,13 @@ export interface SessionRepositoryRole {
   role: "viewer" | "operator" | "approver" | "admin";
 }
 
+export interface RolloutInfo {
+  jiraEnabled: boolean;
+  jiraDryRun: boolean;
+  jiraSyncMode: "disabled" | "dry_run" | "enabled";
+  publishingEnabled: boolean;
+}
+
 export interface OperatorSessionInfo {
   authenticated: boolean;
   authMode?: "github" | "token";
@@ -91,6 +100,7 @@ export interface OperatorSessionInfo {
   user?: { id: string; login: string };
   repositories?: SessionRepositoryRole[];
   canDispatch?: boolean;
+  rollout?: RolloutInfo;
 }
 
 export interface RunEventPage {
@@ -184,6 +194,23 @@ function parseSessionInfo(body: Record<string, unknown>): OperatorSessionInfo {
   }
   if (typeof body.canDispatch === "boolean") {
     result.canDispatch = body.canDispatch;
+  }
+  if (typeof body.rollout === "object" && body.rollout !== null) {
+    const rollout = body.rollout as Record<string, unknown>;
+    const syncMode = rollout.jiraSyncMode;
+    if (
+      typeof rollout.jiraEnabled === "boolean" &&
+      typeof rollout.jiraDryRun === "boolean" &&
+      typeof rollout.publishingEnabled === "boolean" &&
+      (syncMode === "disabled" || syncMode === "dry_run" || syncMode === "enabled")
+    ) {
+      result.rollout = {
+        jiraEnabled: rollout.jiraEnabled,
+        jiraDryRun: rollout.jiraDryRun,
+        jiraSyncMode: syncMode,
+        publishingEnabled: rollout.publishingEnabled,
+      };
+    }
   }
   return result;
 }
@@ -286,9 +313,29 @@ export async function recordVerificationException(
   );
 }
 
-export async function listRuns(limit?: number): Promise<RunSummary[]> {
-  const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
-  const body = await requestJson<{ runs: RunSummary[] }>(`/api/runs${query}`);
+export interface RunListQuery {
+  jiraIssueId?: string;
+  jiraIssueKey?: string;
+  jiraSiteKey?: string;
+}
+
+export async function retryJiraSync(
+  id: string,
+): Promise<{ retried: boolean; sync?: JiraSyncRunSnapshot }> {
+  return requestJson<{ retried: boolean; sync?: JiraSyncRunSnapshot }>(
+    `/api/runs/${encodeURIComponent(id)}/jira-sync/retry`,
+    { method: "POST" },
+  );
+}
+
+export async function listRuns(limit?: number, filter: RunListQuery = {}): Promise<RunSummary[]> {
+  const params = new URLSearchParams();
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (filter.jiraIssueId !== undefined) params.set("jiraIssueId", filter.jiraIssueId);
+  if (filter.jiraIssueKey !== undefined) params.set("jiraIssueKey", filter.jiraIssueKey);
+  if (filter.jiraSiteKey !== undefined) params.set("jiraSiteKey", filter.jiraSiteKey);
+  const query = params.toString();
+  const body = await requestJson<{ runs: RunSummary[] }>(`/api/runs${query ? `?${query}` : ""}`);
   return body.runs;
 }
 

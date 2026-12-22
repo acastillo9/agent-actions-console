@@ -212,6 +212,7 @@ export default withMermaid(
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
               { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
               { text: "Jira intake (Plan 3)", link: "/verification/jira-intake" },
+              { text: "Jira lifecycle sync (Plan 4)", link: "/verification/jira-software-factory" },
             ],
           },
         ],
@@ -237,6 +238,7 @@ export default withMermaid(
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
               { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
               { text: "Jira intake (Plan 3)", link: "/verification/jira-intake" },
+              { text: "Jira lifecycle sync (Plan 4)", link: "/verification/jira-software-factory" },
             ],
           },
         ],
@@ -252,6 +254,7 @@ export default withMermaid(
               { text: "Factory bootstrap (Plan 1)", link: "/verification/factory-bootstrap" },
               { text: "Secure publication (Plan 2)", link: "/verification/secure-publication" },
               { text: "Jira intake (Plan 3)", link: "/verification/jira-intake" },
+              { text: "Jira lifecycle sync (Plan 4)", link: "/verification/jira-software-factory" },
             ],
           },
           {

@@ -75,9 +75,12 @@ import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
 import { PublicationService } from "./publication/service.js";
 import { PublicationError } from "./publication/errors.js";
+import type { JiraSyncRunSnapshot } from "@agent-actions-console/protocol";
 import { JiraClient } from "./jira/client.js";
+import { JiraOutboxRepository } from "./jira/outbox.js";
 import { JiraRepository } from "./jira/repository.js";
 import { JiraService } from "./jira/service.js";
+import { JiraSyncService } from "./jira/sync.js";
 
 export interface ControlPlaneServerOptions {
   config: ControlPlaneConfig;
@@ -147,7 +150,9 @@ export class ControlPlaneServer {
   readonly oidcVerifier?: GitHubOidcVerifier;
   readonly dispatchService: DispatchService;
   readonly jiraRepo: JiraRepository;
+  readonly jiraOutbox: JiraOutboxRepository;
   readonly jiraService: JiraService | null;
+  readonly jiraSyncService: JiraSyncService | null;
   readonly runnerManager: RunnerSocketManager;
   readonly operatorManager: OperatorSocketManager;
   private readonly app: FastifyInstance;
@@ -241,6 +246,9 @@ export class ControlPlaneServer {
     });
     this.publications.setOnRunChanged((runId) => this.orchestration.refreshRun(runId));
     this.jiraRepo = new JiraRepository(this.pool);
+    this.jiraOutbox = new JiraOutboxRepository(this.pool);
+    const jiraClient =
+      this.config.jira !== undefined ? new JiraClient(this.config.jira) : null;
     this.dispatchService = new DispatchService({
       config: this.config,
       pool: this.pool,
@@ -258,17 +266,31 @@ export class ControlPlaneServer {
       now: this.now,
     });
     this.jiraService =
-      this.config.jira !== undefined
+      this.config.jira !== undefined && jiraClient !== null
         ? new JiraService({
             config: this.config,
             pool: this.pool,
             runs: this.runs,
             dispatchService: this.dispatchService,
             jiraRepository: this.jiraRepo,
-            client: new JiraClient(this.config.jira),
+            client: jiraClient,
             audit: this.audit,
             metrics: this.metrics,
             redactor: this.redactor,
+            now: this.now,
+          })
+        : null;
+    this.jiraSyncService =
+      this.config.jira !== undefined && jiraClient !== null
+        ? new JiraSyncService({
+            config: this.config,
+            jira: this.config.jira,
+            pool: this.pool,
+            client: jiraClient,
+            jiraRepository: this.jiraRepo,
+            outbox: this.jiraOutbox,
+            audit: this.audit,
+            metrics: this.metrics,
             now: this.now,
           })
         : null;
@@ -421,6 +443,7 @@ export class ControlPlaneServer {
     this.maintenanceTimer.unref?.();
     void this.runMaintenance();
     this.jiraService?.start();
+    this.jiraSyncService?.start();
 
     return { host: this.config.host, port: this.actualPort, url: this.url };
   }
@@ -440,6 +463,7 @@ export class ControlPlaneServer {
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
       await this.jiraService?.close().catch(() => undefined);
+      await this.jiraSyncService?.close().catch(() => undefined);
       await this.publications.close().catch(() => undefined);
       if (this.listening) {
         try {
@@ -465,6 +489,7 @@ export class ControlPlaneServer {
       await this.orchestration.reconcileActiveAutomaticRuns().catch(() => 0);
       await this.publications.reconcile().catch(() => undefined);
       await this.jiraService?.tick().catch(() => undefined);
+      await this.jiraSyncService?.tick().catch(() => undefined);
       const nowMs = this.now();
       if (nowMs - this.lastPruneAt >= 60_000) {
         this.lastPruneAt = nowMs;
@@ -704,12 +729,34 @@ export class ControlPlaneServer {
   // Routes
   // -------------------------------------------------------------------------
 
+  private rolloutInfo(): {
+    jiraEnabled: boolean;
+    jiraDryRun: boolean;
+    jiraSyncMode: "disabled" | "dry_run" | "enabled";
+    publishingEnabled: boolean;
+  } {
+    return {
+      jiraEnabled: this.config.jira !== undefined,
+      jiraDryRun: this.config.jira?.dryRun === true,
+      jiraSyncMode: this.config.jira?.syncMode ?? "disabled",
+      publishingEnabled: this.config.publishingEnabled,
+    };
+  }
+
+  private enrichJiraSync(
+    sync: JiraSyncRunSnapshot | null | undefined,
+  ): JiraSyncRunSnapshot | undefined {
+    if (sync === null || sync === undefined) return undefined;
+    return { ...sync, mode: this.config.jira?.syncMode ?? "disabled" };
+  }
+
   private registerRoutes(): void {
     this.app.get("/healthz", async () => ({
       ok: true,
       service: "agent-actions-console-control-plane",
       protocolVersion: PROTOCOL_VERSION,
       timestamp: new Date().toISOString(),
+      rollout: this.rolloutInfo(),
     }));
 
     this.app.get("/readyz", async (_request, reply) => {
@@ -733,6 +780,7 @@ export class ControlPlaneServer {
         return {
           authenticated: false,
           authMode,
+          rollout: this.rolloutInfo(),
           ...(this.config.githubOAuth !== undefined
             ? { loginUrl: "/api/auth/github/start" }
             : {}),
@@ -749,6 +797,7 @@ export class ControlPlaneServer {
           role: repo.role,
         })),
         canDispatch: actor.type === "dev-token" || repositories.some((repo) => repo.role === "admin"),
+        rollout: this.rolloutInfo(),
         ...(this.config.githubOAuth !== undefined
           ? { loginUrl: "/api/auth/github/start" }
           : {}),
@@ -1031,7 +1080,12 @@ export class ControlPlaneServer {
     const requireOperator = this.requireOperator;
 
     this.app.get("/api/runs", { preHandler: requireOperator }, async (request, reply) => {
-      const query = request.query as { limit?: unknown };
+      const query = request.query as {
+        limit?: unknown;
+        jiraIssueId?: unknown;
+        jiraIssueKey?: unknown;
+        jiraSiteKey?: unknown;
+      };
       let limit = this.config.defaultPageLimit;
       if (query.limit !== undefined) {
         if (typeof query.limit !== "string" || !/^\d+$/.test(query.limit)) {
@@ -1045,16 +1099,58 @@ export class ControlPlaneServer {
         }
         limit = Math.min(parsed, this.config.maxPageLimit);
       }
+      const jiraFilter: {
+        jiraIssueId?: string;
+        jiraIssueKey?: string;
+        jiraSiteKey?: string;
+      } = {};
+      if (query.jiraIssueId !== undefined) {
+        if (
+          typeof query.jiraIssueId !== "string" ||
+          !/^[A-Za-z0-9_.:-]{1,100}$/.test(query.jiraIssueId)
+        ) {
+          reply.code(400).send({ error: "INVALID_QUERY" });
+          return;
+        }
+        jiraFilter.jiraIssueId = query.jiraIssueId;
+      }
+      if (query.jiraIssueKey !== undefined) {
+        if (
+          typeof query.jiraIssueKey !== "string" ||
+          !/^[A-Za-z0-9_-]{1,100}$/.test(query.jiraIssueKey)
+        ) {
+          reply.code(400).send({ error: "INVALID_QUERY" });
+          return;
+        }
+        jiraFilter.jiraIssueKey = query.jiraIssueKey;
+      }
+      if (query.jiraSiteKey !== undefined) {
+        if (
+          typeof query.jiraSiteKey !== "string" ||
+          !/^[A-Za-z0-9._-]{1,64}$/.test(query.jiraSiteKey)
+        ) {
+          reply.code(400).send({ error: "INVALID_QUERY" });
+          return;
+        }
+        jiraFilter.jiraSiteKey = query.jiraSiteKey;
+      }
+      const enrich = (runs: Awaited<ReturnType<RunsRepository["listSummaries"]>>) =>
+        runs.map((run) => {
+          const enriched = this.enrichJiraSync(run.jiraSync);
+          if (enriched === undefined) return run;
+          return { ...run, jiraSync: enriched };
+        });
       const actor = this.actorOf(request);
       if (actor.type === "dev-token" && !this.config.production) {
-        const runs = await this.runs.listSummaries(limit);
-        return { runs };
+        const runs = await this.runs.listSummaries(limit, jiraFilter);
+        return { runs: enrich(runs) };
       }
       const accessible = await this.viewRepositoriesFor(actor);
       const runs = await this.runs.listSummaries(limit, {
         repositories: accessible.map((repo) => ({ owner: repo.owner, name: repo.name })),
+        ...jiraFilter,
       });
-      return { runs };
+      return { runs: enrich(runs) };
     });
 
     this.app.get(
@@ -1085,9 +1181,11 @@ export class ControlPlaneServer {
         const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id).catch(() => null);
         const orchestration = await this.orchestrationRepo.snapshot(run.id).catch(() => null);
         const publication = await this.publications.snapshotForRun(run.id).catch(() => null);
+        const enrichedSync = this.enrichJiraSync(run.jiraSync);
         return {
           run: {
             ...toRunDetail(run),
+            ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
             orchestration,
             publication,
             checkpoint: checkpoint?.summary ?? null,
@@ -1319,6 +1417,65 @@ export class ControlPlaneServer {
         } catch (error) {
           this.handleDispatchError(reply, error);
         }
+      },
+    );
+
+    this.app.post(
+      "/api/runs/:id/jira-sync/retry",
+      { preHandler: requireOperator },
+      async (request, reply) => {
+        const { id } = request.params as { id?: string };
+        if (id === undefined || !UUID_PATTERN.test(id)) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        const run = await this.runs.findById(id);
+        if (!run) {
+          reply.code(404).send({ error: "RUN_NOT_FOUND" });
+          return;
+        }
+        if (
+          !(await this.requireRole(
+            request,
+            reply,
+            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+            "jira_sync_retry",
+            run.id,
+          ))
+        ) {
+          return;
+        }
+        if (this.config.jira === undefined || this.jiraSyncService === null) {
+          reply.code(404).send({ error: "JIRA_NOT_CONFIGURED" });
+          return;
+        }
+        if (run.workItemId === null) {
+          reply.code(409).send({ error: "JIRA_SYNC_NOT_APPLICABLE" });
+          return;
+        }
+        const actor = this.actorOf(request);
+        const retried = await this.jiraSyncService.retryLatestDeadLetter(run.workItemId, {
+          type: actor.type,
+          id: actor.userId,
+          login: actor.login,
+        });
+        if (retried === null) {
+          reply.code(409).send({ error: "NO_DEAD_LETTER_OPERATION" });
+          return;
+        }
+        const sync = await this.jiraOutbox.syncSnapshotForWorkItem(run.workItemId);
+        const enriched = this.enrichJiraSync(sync);
+        return {
+          retried: true,
+          operation: {
+            id: retried.id,
+            state: retried.state,
+            desiredState: retried.desiredState,
+            desiredVersion: retried.desiredVersion,
+            attempts: retried.attempts,
+          },
+          ...(enriched !== undefined ? { sync: enriched } : {}),
+        };
       },
     );
 

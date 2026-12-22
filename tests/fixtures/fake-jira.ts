@@ -43,6 +43,13 @@ export interface FakeJiraIssueInput {
   actor?: FakeJiraActor;
 }
 
+interface StoredComment {
+  id: string;
+  body: unknown;
+  author: FakeJiraActor;
+  created: string;
+}
+
 interface StoredIssue {
   id: string;
   key: string;
@@ -55,6 +62,7 @@ interface StoredIssue {
   lastUpdatedMs: number;
   extraFields: Record<string, unknown>;
   histories: FakeJiraHistory[];
+  comments: StoredComment[];
 }
 
 export interface FakeJiraRecord {
@@ -114,11 +122,47 @@ export class FakeJiraServer {
   private searchFailureStatus = 503;
   private myselfFailuresRemaining = 0;
   private myselfFailureStatus = 503;
+  private transitionsGetFailuresRemaining = 0;
+  private transitionsGetFailureStatus = 503;
+  private issueGetDelayRemaining = 0;
+  private issueGetDelayMs = 0;
+  private transitionPostFailures: Array<{
+    status: number;
+    retryAfterSeconds?: number;
+    applyFirst?: boolean;
+    issueId?: string;
+  }> = [];
+  private commentListFailuresRemaining = 0;
+  private commentListFailureStatus = 503;
+  private commentCreateFailures: Array<{
+    status: number;
+    retryAfterSeconds?: number;
+    createFirst?: boolean;
+    issueId?: string;
+  }> = [];
+  private nextCommentId = 1;
+  readonly transitionPosts: Array<{
+    issueId: string;
+    transitionId: string;
+    targetStatus: FakeJiraStatus | null;
+    authorization: string | undefined;
+  }> = [];
+  readonly commentCreateRequests: Array<{
+    issueId: string;
+    body: unknown;
+    authorization: string | undefined;
+  }> = [];
+  private readonly transitionAuthor: FakeJiraActor;
 
   constructor(options: FakeJiraOptions) {
     this.serviceAccountEmail = options.serviceAccountEmail;
     this.apiToken = options.apiToken;
     this.serviceAccountAccountId = options.serviceAccountAccountId ?? DEFAULT_JIRA_SERVICE_ACCOUNT.accountId;
+    this.transitionAuthor = {
+      accountId: this.serviceAccountAccountId,
+      displayName: "Jira Service Account",
+      emailAddress: this.serviceAccountEmail,
+    };
     this.readyStatus = options.readyStatus ?? DEFAULT_JIRA_READY_STATUS;
     this.toDoStatus = options.toDoStatus ?? DEFAULT_JIRA_TODO_STATUS;
     this.transitions = options.transitions ?? [
@@ -176,6 +220,7 @@ export class FakeJiraServer {
       lastUpdatedMs: Date.parse(updated) || Date.now(),
       extraFields: { ...(input.extraFields ?? {}) },
       histories: [...(input.histories ?? [])],
+      comments: [],
     };
     this.issues.set(id, stored);
     this.byKey.set(stored.key, id);
@@ -307,6 +352,93 @@ export class FakeJiraServer {
     this.myselfFailureStatus = status;
   }
 
+  failNextTransitionsGets(count: number, status = 503): void {
+    this.transitionsGetFailuresRemaining = count;
+    this.transitionsGetFailureStatus = status;
+  }
+
+  delayNextIssueGets(count: number, delayMs: number): void {
+    this.issueGetDelayRemaining = count;
+    this.issueGetDelayMs = delayMs;
+  }
+
+  failNextTransitionPosts(
+    count: number,
+    status = 503,
+    options: { retryAfterSeconds?: number; applyFirst?: boolean; issueId?: string } = {},
+  ): void {
+    for (let i = 0; i < count; i += 1) {
+      this.transitionPostFailures.push({
+        status,
+        ...(options.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: options.retryAfterSeconds }
+          : {}),
+        ...(options.applyFirst === true ? { applyFirst: true } : {}),
+        ...(options.issueId !== undefined ? { issueId: options.issueId } : {}),
+      });
+    }
+  }
+
+  failNextCommentLists(count: number, status = 503): void {
+    this.commentListFailuresRemaining = count;
+    this.commentListFailureStatus = status;
+  }
+
+  failNextCommentCreates(
+    count: number,
+    status = 503,
+    options: { retryAfterSeconds?: number; createFirst?: boolean; issueId?: string } = {},
+  ): void {
+    for (let i = 0; i < count; i += 1) {
+      this.commentCreateFailures.push({
+        status,
+        ...(options.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: options.retryAfterSeconds }
+          : {}),
+        ...(options.createFirst === true ? { createFirst: true } : {}),
+        ...(options.issueId !== undefined ? { issueId: options.issueId } : {}),
+      });
+    }
+  }
+
+  issueStatus(issueIdOrKey: string): FakeJiraStatus | null {
+    const issue = this.getIssue(issueIdOrKey);
+    return issue ? { ...issue.status } : null;
+  }
+
+  issueComments(issueIdOrKey: string): Array<{ id: string; body: unknown }> {
+    const issue = this.getIssue(issueIdOrKey);
+    if (!issue) throw new Error("Unknown fake Jira issue");
+    return issue.comments.map((comment) => ({ id: comment.id, body: comment.body }));
+  }
+
+  private applyTransition(
+    issue: StoredIssue,
+    transition: { id: string; name: string; to?: FakeJiraStatus },
+    author: FakeJiraActor,
+  ): void {
+    const fromStatus = issue.status;
+    const toStatus = transition.to ?? issue.status;
+    issue.status = { ...toStatus };
+    issue.lastUpdatedMs = Math.max(Date.now(), issue.lastUpdatedMs + 1_000);
+    issue.updated = new Date(issue.lastUpdatedMs).toISOString();
+    issue.histories.push({
+      id: `history-${this.nextHistoryId++}`,
+      created: issue.updated,
+      author,
+      items: [
+        {
+          field: "status",
+          fieldtype: "jira",
+          from: fromStatus.id,
+          fromString: fromStatus.name,
+          to: toStatus.id,
+          toString: toStatus.name,
+        },
+      ],
+    });
+  }
+
   buildIssueForWebhook(
     issueIdOrKey: string,
     overrides: Record<string, unknown> = {},
@@ -389,14 +521,30 @@ export class FakeJiraServer {
     };
   }
 
-  private send(response: ServerResponse, status: number, body?: unknown): void {
+  private send(
+    response: ServerResponse,
+    status: number,
+    body?: unknown,
+    headers?: Record<string, string>,
+  ): void {
     response.statusCode = status;
+    if (headers !== undefined) {
+      for (const [key, value] of Object.entries(headers)) response.setHeader(key, value);
+    }
     if (body === undefined) {
       response.end();
       return;
     }
     response.setHeader("content-type", "application/json");
     response.end(JSON.stringify(body));
+  }
+
+  private failureHeaders(
+    retryAfterSeconds: number | undefined,
+  ): Record<string, string> | undefined {
+    return retryAfterSeconds === undefined
+      ? undefined
+      : { "retry-after": String(retryAfterSeconds) };
   }
 
   private readBody(request: IncomingMessage): Promise<string> {
@@ -444,7 +592,7 @@ export class FakeJiraServer {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const method = request.method ?? "GET";
     const path = url.pathname;
-    await this.readBody(request);
+    const rawBody = await this.readBody(request);
     this.records.push({
       method,
       path,
@@ -531,6 +679,17 @@ export class FakeJiraServer {
         this.send(response, 401, { errorMessages: ["Unauthorized"] });
         return;
       }
+      if (this.transitionsGetFailuresRemaining > 0) {
+        this.transitionsGetFailuresRemaining -= 1;
+        if (this.transitionsGetFailureStatus === 0) {
+          request.socket.destroy();
+          return;
+        }
+        this.send(response, this.transitionsGetFailureStatus, {
+          errorMessages: ["Simulated transitions failure"],
+        });
+        return;
+      }
       const issue = this.getIssue(decodeURIComponent(transitionsMatch[1] ?? ""));
       if (!issue) {
         this.send(response, 404, { errorMessages: ["Issue does not exist"] });
@@ -545,6 +704,161 @@ export class FakeJiraServer {
       });
       return;
     }
+    if (transitionsMatch && method === "POST") {
+      if (!this.authorized(request)) {
+        this.send(response, 401, { errorMessages: ["Unauthorized"] });
+        return;
+      }
+      const identifier = decodeURIComponent(transitionsMatch[1] ?? "");
+      const issue = this.getIssue(identifier);
+      if (!issue) {
+        this.send(response, 404, { errorMessages: ["Issue does not exist"] });
+        return;
+      }
+      let parsed: { transition?: { id?: unknown } } = {};
+      try {
+        parsed = JSON.parse(rawBody || "{}") as { transition?: { id?: unknown } };
+      } catch {
+        this.send(response, 400, { errorMessages: ["Invalid JSON"] });
+        return;
+      }
+      const transitionId =
+        typeof parsed.transition?.id === "string" ? parsed.transition.id : null;
+      if (transitionId === null) {
+        this.send(response, 400, { errorMessages: ["Transition id is required"] });
+        return;
+      }
+      const transition = this.transitions.find((candidate) => candidate.id === transitionId);
+      const failureIndex = this.transitionPostFailures.findIndex(
+        (entry) => entry.issueId === undefined || entry.issueId === issue.id,
+      );
+      const failure =
+        failureIndex >= 0 ? this.transitionPostFailures.splice(failureIndex, 1)[0] : undefined;
+      if (failure !== undefined && failure.status !== 0) {
+        if (failure.applyFirst === true && transition !== undefined) {
+          this.applyTransition(issue, transition, this.transitionAuthor);
+        }
+        this.send(
+          response,
+          failure.status,
+          { errorMessages: ["Simulated transition failure"] },
+          this.failureHeaders(failure.retryAfterSeconds),
+        );
+        return;
+      }
+      if (failure?.status === 0) {
+        request.socket.destroy();
+        return;
+      }
+      if (transition === undefined) {
+        this.send(response, 422, { errorMessages: ["Transition is not valid for this issue"] });
+        return;
+      }
+      this.applyTransition(issue, transition, this.transitionAuthor);
+      this.transitionPosts.push({
+        issueId: issue.id,
+        transitionId,
+        targetStatus: transition.to ? { ...transition.to } : null,
+        authorization: request.headers.authorization,
+      });
+      this.send(response, 204);
+      return;
+    }
+    const commentsMatch = /^\/rest\/api\/3\/issue\/([^/]+)\/comment$/.exec(path);
+    if (commentsMatch && method === "GET") {
+      if (!this.authorized(request)) {
+        this.send(response, 401, { errorMessages: ["Unauthorized"] });
+        return;
+      }
+      if (this.commentListFailuresRemaining > 0) {
+        this.commentListFailuresRemaining -= 1;
+        if (this.commentListFailureStatus === 0) {
+          request.socket.destroy();
+          return;
+        }
+        this.send(response, this.commentListFailureStatus, {
+          errorMessages: ["Simulated comment list failure"],
+        });
+        return;
+      }
+      const issue = this.getIssue(decodeURIComponent(commentsMatch[1] ?? ""));
+      if (!issue) {
+        this.send(response, 404, { errorMessages: ["Issue does not exist"] });
+        return;
+      }
+      const ordered = [...issue.comments].reverse();
+      this.send(response, 200, {
+        comments: ordered.map((comment) => ({
+          id: comment.id,
+          author: comment.author,
+          body: comment.body,
+          created: comment.created,
+        })),
+        total: ordered.length,
+        startAt: 0,
+        maxResults: 100,
+      });
+      return;
+    }
+    if (commentsMatch && method === "POST") {
+      if (!this.authorized(request)) {
+        this.send(response, 401, { errorMessages: ["Unauthorized"] });
+        return;
+      }
+      const issue = this.getIssue(decodeURIComponent(commentsMatch[1] ?? ""));
+      if (!issue) {
+        this.send(response, 404, { errorMessages: ["Issue does not exist"] });
+        return;
+      }
+      let parsed: { body?: unknown } = {};
+      try {
+        parsed = JSON.parse(rawBody || "{}") as { body?: unknown };
+      } catch {
+        this.send(response, 400, { errorMessages: ["Invalid JSON"] });
+        return;
+      }
+      if (parsed.body === undefined) {
+        this.send(response, 400, { errorMessages: ["Comment body is required"] });
+        return;
+      }
+      this.commentCreateRequests.push({
+        issueId: issue.id,
+        body: parsed.body,
+        authorization: request.headers.authorization,
+      });
+      const failureIndex = this.commentCreateFailures.findIndex(
+        (entry) => entry.issueId === undefined || entry.issueId === issue.id,
+      );
+      const failure =
+        failureIndex >= 0 ? this.commentCreateFailures.splice(failureIndex, 1)[0] : undefined;
+      const createComment = (): StoredComment => {
+        const comment: StoredComment = {
+          id: `comment-${this.nextCommentId++}`,
+          body: parsed.body,
+          author: this.transitionAuthor,
+          created: new Date().toISOString(),
+        };
+        issue.comments.push(comment);
+        return comment;
+      };
+      if (failure !== undefined && failure.status !== 0) {
+        if (failure.createFirst === true) createComment();
+        this.send(
+          response,
+          failure.status,
+          { errorMessages: ["Simulated comment create failure"] },
+          this.failureHeaders(failure.retryAfterSeconds),
+        );
+        return;
+      }
+      if (failure?.status === 0) {
+        request.socket.destroy();
+        return;
+      }
+      const comment = createComment();
+      this.send(response, 201, { id: comment.id, body: comment.body });
+      return;
+    }
     const issueMatch = /^\/rest\/api\/3\/issue\/([^/]+)$/.exec(path);
     if (issueMatch && method === "GET") {
       if (!this.authorized(request)) {
@@ -553,6 +867,11 @@ export class FakeJiraServer {
       }
       const identifier = decodeURIComponent(issueMatch[1] ?? "");
       this.issueGets.push(identifier);
+      if (this.issueGetDelayRemaining > 0) {
+        this.issueGetDelayRemaining -= 1;
+        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, this.issueGetDelayMs));
+        if (response.destroyed || request.socket.destroyed) return;
+      }
       if (this.issueGetFailuresRemaining > 0) {
         this.issueGetFailuresRemaining -= 1;
         this.send(response, this.issueGetFailureStatus, { errorMessages: ["Simulated issue failure"] });

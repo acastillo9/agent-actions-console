@@ -6,6 +6,9 @@ outline: deep
 
 # Plan 3 verification — Jira intake, work-item correlation, and dispatch scheduling
 
+> Plan 4 extends this with transactional outbox lifecycle synchronization and rollout; see
+> [Jira lifecycle sync verification](/verification/jira-software-factory).
+
 This report records the Plan 3 implementation built on accepted Plans 1 and 2. All automated tests
 use local fake Jira/GitHub services, disposable PostgreSQL databases, and fake Pi; no real Jira
 transitions/webhooks, GitHub dispatches, paid model calls, or credential changes were made.

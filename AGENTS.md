@@ -30,7 +30,8 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   verification reporting tools, explicit approval dialogs, context injection (including
   compaction-surviving `factory_v1` reporting/approval expectations), finish/cleanup safety guard
   (`src/{index,reporting,approvals,context,validation,types}.ts`).
-- `packages/protocol/` also exports `jira.ts` contracts (Jira receipt/work-item states, source refs).
+- `packages/protocol/` also exports `jira.ts` contracts (Jira receipt/work-item states, source
+  refs, sync categories/outbox states, and the pure durable-state-to-Jira mapping policy).
 - `apps/control-plane/` — Fastify control plane (`src/server.ts`), strict env config
   (`src/config.ts`), PostgreSQL migrations/repositories (`src/db`, `src/runs`, `src/events`,
   `src/commands`), GitHub OAuth/OIDC/App clients + session/role/audit/redaction/metrics
@@ -38,12 +39,15 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   (`src/dispatch/*`), encrypted artifact store/checkpoints/retention (`src/artifacts/store.ts`,
   `src/checkpoints/*`, `src/retention.ts`), durable factory orchestration/bootstrap/approval/
   verification-exception service + repository (`src/orchestration/*`), signed Jira ingress/client/
-  ADF/work-item repository/scheduler service (`src/jira/*`), and operator/runner relay
+  ADF/work-item repository/scheduler service + transactional outbox/lifecycle sync service
+  (`src/jira/{client,service,outbox,sync,repository,webhook,adf}.ts`), and operator/runner relay
   sockets (`src/relay/*`).
 - `apps/web/` — React + Vite UI: run list/detail (`src/pages`), GitHub/token login switch, admin
   `NewRun` (manual/legacy defaults with admin automatic/factory_v1 options), `CheckpointCard`,
-  text-only `OrchestrationCard`, publication candidate preview/binding and verified-vs-reported
-  receipt UI in `FinishCard`/`RunResult`, server-derived Jira source metadata in run list/detail,
+  text-only `OrchestrationCard`, `JiraSyncCard` (desired/applied/outbox state, last transition,
+  retryable/dead-letter errors, verified PR evidence, admin retry), `RolloutBadge`, Jira issue
+  key/id filter, publication candidate preview/binding and verified-vs-reported receipt UI in
+  `FinishCard`/`RunResult`, server-derived Jira source metadata in run list/detail,
   cancel/checkpoint controls, HTTP history client (`src/api/runs.ts`),
   WebSocket client `src/api/socket.ts`, reducer `src/state/run.ts`, sequencing
   `src/state/sequence.ts`, RunResult, Phase 3 workflow components, preserved local Phase 1 console,
@@ -60,7 +64,10 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   tokens for gates/verification/finish variants; fake GitHub adds separate Publisher App keys,
   permission-scoped tokens, branch/PR state, transient failure injection; `fake-jira.ts` is a local
   signed-webhook/authenticated Jira API fixture). Publication tests use
-  disposable Git/bare repositories, temporary PostgreSQL, and `tests/integration/publication.test.ts`; `tests/integration/` tests real bridge,
+  disposable Git/bare repositories, temporary PostgreSQL, and `tests/integration/publication.test.ts`;
+  `tests/integration/jira-lifecycle.test.ts` covers Jira lifecycle sync/outbox/retry/dry-run/
+  lifecycle negatives using fake Jira/GitHub and fake Pi; `tests/fixtures/e2e-jira.ts` is the
+  Playwright Jira-linked run fixture on port 4320 with fake GitHub OAuth roles. `tests/integration/` tests real bridge,
   control-plane/runner, Phase 3 workflow, Phase 4 security/resume, `factory-bootstrap`, and
   `jira-intake` with PostgreSQL; `tests/static/` checks workflow security.
 - `docs/` — VitePress documentation site (rooted at `docs/index.md`, with `.vitepress/` config/theme,
@@ -233,6 +240,41 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   and content-free metrics contain correlation/codes/counts only—no raw issue content, objective
   text, Jira credentials, or webhook secrets in audit/metrics/logs/unauthorized responses. Prompt
   injection is not a sandbox; Jira content remains untrusted prompt text.
+- Jira lifecycle sync (Plan 4): migration 6 adds `jira_work_item_sync_states` and
+  `jira_outbox_operations`; PostgreSQL triggers enqueue a single desired-state `state_sync`
+  operation in the same transaction as causative `work_items`/`runs`/`run_orchestration`/
+  `publication_*`/`work_items` updates (including repository-only transitions, not just broadcast
+  events). Desired state is monotonic per work item (newer version supersedes pending stale ops;
+  stale processing ops are superseded before writes), uses pure mapping policy mirrored in SQL:
+  queued/dispatching -> Agent Queued, dispatched/runner/bootstrap/execution/review ->
+  In Progress, waiting human/dialog/approval -> Waiting for Human, checkpointed -> Agent Paused,
+  cancelled -> Cancelled, dispatch/bootstrap/policy/publication failure ->
+  Agent Failed/configured blocked status, non-publishing keep_branch -> configured Completed (never
+  PR/In Review), and only a correlated `publication_receipts` verified receipt (repository/run/
+  branch/head/candidate match) may transition to In Review with the exact verified PR URL. Never
+  auto-merge, mark Done/resolved, or transition from agent-reported/provisional completion.
+  Safe writes resolve configured per-project target statuses/transition IDs or deterministic unique
+  transition resolution, re-read current issue state before retry and treat already-desired status
+  as success, never force invalid transitions/create statuses; bounded metadata-only comments use
+  deterministic markers + read-before-create/stored IDs (no raw objective/output/logs/secrets),
+  and external transition/comment IDs are audited. Worker uses bounded concurrency, leases,
+  exponential backoff+jitter/Retry-After (bounded), retry ceilings/dead-letter visibility,
+  startup recovery and per-work-item ordering without blocking unrelated issues; due to single
+  site config, site outages/backoff/dead-letter stay visible through admin-only durable retry.
+  Service-account transitions/comments never create/withdraw work (automation-managed target
+  statuses are not treated as Ready withdrawal); Ready withdrawal before dispatch cancels queued
+  work with at most one sync op, after dispatch records conflict without auto-cancel and terminal
+  results remain authoritative. Staged controls: `JIRA_DRY_RUN=true` validates intake without work
+  items/GitHub dispatch/Jira writes; `JIRA_SYNC_MODE=disabled|dry_run|enabled` (dry_run simulates
+  outbox with no Jira calls and is visibly shown in `/api/session` rollout + UI badge); production
+  fails closed when sync is enabled without complete targets/config; disabling intake drops no
+  persisted outbox metadata and disabling sync never cancels active runs. Admin-only
+  `POST /api/runs/:id/jira-sync/retry` re-queues the latest dead-letter operation using durable
+  idempotency/audit without arbitrary payload editing. Run list/detail expose Jira linkage/work-item
+  revision/sync state/last transition/sync error/verified PR evidence and lookup by issue key or
+  immutable id; retention clears terminal outbox payloads after run retention while preserving
+  dedupe key/payload hash/external linkage until work-item retention, and deletes sync state/outbox
+  with old work items. Never call real Jira/GitHub during automated tests or live paid acceptance.
 - Limits/redaction/retention: frames/events/commands/messages/dialogs/artifacts/checkpoints/
   operator+runner queues/rates/dispatch concurrency are bounded with explicit errors/scoped closes;
   central control-plane redaction of configured secret values/common patterns is deterministic on
@@ -273,9 +315,10 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   `tests/fixtures/fake-github.ts` is a local fake GitHub OAuth/API/App/JWKS server for
   security/resume integration tests; OIDC/App keys are generated per test (never real credentials).
 - Playwright starts the built Phase 1 bridge on `127.0.0.1:4317` with fake Pi, `apps/web/dist`, and
-  `.local/e2e-sessions`, plus the control-plane/runner fixture on `127.0.0.1:4318` using PostgreSQL;
-  `reuseExistingServer: false` requires both ports free (plus 4319 for the Phase 3 fixture) and
-  Chromium installed. The e2e fixture creates/drops a temporary database using
+  `.local/e2e-sessions`, plus the control-plane/runner fixture on `127.0.0.1:4318` using PostgreSQL
+  and the Jira lifecycle/UI fixture on `127.0.0.1:4320` with fake Jira/GitHub OAuth roles;
+  `reuseExistingServer: false` requires those ports free (plus 4319 for the Phase 3 fixture, and
+  docs use 4322) and Chromium installed. The e2e fixture creates/drops a temporary database using
   `E2E_ADMIN_DATABASE_URL`/`TEST_DATABASE_URL` or local default. Documentation tests use their own
   root `playwright.docs.config.ts`, preview the built VitePress site on `127.0.0.1:4322`, and need
   no PostgreSQL, GitHub credentials, or model calls. The dev regression uses

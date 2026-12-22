@@ -27,6 +27,7 @@ export type JiraTransitionKind = (typeof JIRA_TRANSITION_KINDS)[number];
 
 export type JiraReceiptOutcome =
   | "work_item_queued"
+  | "dry_run_validated"
   | "existing_work_item"
   | "ignored_event"
   | "ignored_no_ready_transition"
@@ -49,6 +50,7 @@ export type JiraReceiptOutcome =
   | "rejected_acceptance_criteria_missing"
   | "rejected_acceptance_criteria_too_large"
   | "rejected_objective_too_large"
+  | "rejected_verified_publication_conflict"
   | "rejected_queue_full"
   | "rejected_project_queue_full"
   | "rejected_repository_queue_full"
@@ -57,7 +59,9 @@ export type JiraReceiptOutcome =
   | "withdrawal_cancelled_before_dispatch"
   | "withdrawal_requested"
   | "withdrawal_recorded_after_dispatch"
-  | "already_terminal";
+  | "already_terminal"
+  | "ignored_service_account_loop"
+  | "ignored_automation_status";
 
 export interface JiraSourceRef {
   type: "jira";
@@ -72,3 +76,197 @@ export interface JiraSourceRef {
 }
 
 export type RunSourceRef = JiraSourceRef;
+
+export const JIRA_SYNC_CATEGORIES = [
+  "queued",
+  "in_progress",
+  "waiting_for_human",
+  "checkpointed",
+  "cancelled",
+  "failed",
+  "completed",
+  "in_review",
+] as const;
+
+export type JiraSyncCategory = (typeof JIRA_SYNC_CATEGORIES)[number];
+
+export const JIRA_OUTBOX_STATES = [
+  "pending",
+  "processing",
+  "completed",
+  "dead_letter",
+  "superseded",
+  "simulated",
+] as const;
+
+export type JiraOutboxState = (typeof JIRA_OUTBOX_STATES)[number];
+
+export const JIRA_SYNC_OPERATION_KINDS = ["state_sync"] as const;
+
+export type JiraSyncOperationKind = (typeof JIRA_SYNC_OPERATION_KINDS)[number];
+
+export interface JiraSyncTarget {
+  statusName: string;
+  statusId?: string;
+  transitionId?: string;
+}
+
+export interface JiraSyncDesiredProjection {
+  category: JiraSyncCategory;
+  reasonCode: string;
+}
+
+export interface JiraSyncSourceFacts {
+  workItemState: JiraWorkItemState;
+  runId: string | null;
+  runStatus: string | null;
+  runEnded: boolean;
+  runHasResult: boolean;
+  runReason: string | null;
+  bootstrapState: string | null;
+  factoryState: string | null;
+  factoryStateReason: string | null;
+  finishOption: string | null;
+  publicationState: string | null;
+  hasVerifiedPublication: boolean;
+  lastErrorCode: string | null;
+  withdrawnAfterDispatch: boolean;
+}
+
+function sanitizeSyncReason(value: string | null | undefined, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.length === 0) return fallback;
+  const safe = trimmed.replace(/[^a-z0-9_-]/g, "_").slice(0, 64);
+  return safe.length > 0 ? safe : fallback;
+}
+
+/**
+ * Pure durable-state-to-Jira mapping policy. The same decisions are mirrored in
+ * the PostgreSQL trigger function `jira_sync_compute_desired` so outbox rows are
+ * enqueued in the causative transaction; tests compare both implementations.
+ */
+export function mapJiraSyncState(facts: JiraSyncSourceFacts): JiraSyncDesiredProjection {
+  // Terminal non-completion states are authoritative and never turn into In Review.
+  if (facts.workItemState === "failed") {
+    const reason = facts.runEnded && facts.runStatus === "failed"
+      ? facts.runReason
+      : facts.lastErrorCode ?? facts.factoryStateReason ?? facts.runReason;
+    return { category: "failed", reasonCode: sanitizeSyncReason(reason, "failed") };
+  }
+  if (facts.workItemState === "cancelled") {
+    return { category: "cancelled", reasonCode: sanitizeSyncReason(facts.lastErrorCode, "cancelled") };
+  }
+  if (facts.workItemState === "checkpointed") {
+    return { category: "checkpointed", reasonCode: "checkpointed" };
+  }
+  // Only a correlated verified publication receipt may trigger In Review.
+  if (facts.hasVerifiedPublication && facts.runId !== null) {
+    return { category: "in_review", reasonCode: "verified_pr" };
+  }
+  if (facts.workItemState === "queued") {
+    return { category: "queued", reasonCode: "queued" };
+  }
+  if (facts.workItemState === "dispatching") {
+    // A claimed dispatch lease that may still return to the queue maps as
+    // queued; only a confirmed dispatched/linked run is In Progress.
+    return { category: "queued", reasonCode: "queued" };
+  }
+  if (facts.workItemState === "completed") {
+    if (facts.finishOption === "push_pr") {
+      return { category: "failed", reasonCode: "publication_unverified" };
+    }
+    return {
+      category: "completed",
+      reasonCode: facts.finishOption === "keep_branch" ? "keep_branch" : "completed",
+    };
+  }
+  // workItemState === "dispatched" (or an unrecognized active state)
+  if (
+    facts.runStatus === "failed" ||
+    facts.bootstrapState === "failed" ||
+    facts.factoryState === "failed" ||
+    facts.publicationState === "failed" ||
+    facts.factoryStateReason === "publication_failed"
+  ) {
+    let reason: string | null = null;
+    if (facts.bootstrapState === "failed") reason = "bootstrap_failed";
+    else if (facts.publicationState === "failed" || facts.factoryStateReason === "publication_failed") {
+      reason = "publication_failed";
+    } else if (facts.runEnded && facts.runStatus === "failed") reason = facts.runReason;
+    else reason = facts.lastErrorCode ?? facts.factoryStateReason;
+    return { category: "failed", reasonCode: sanitizeSyncReason(reason, "failed") };
+  }
+  if (facts.runStatus === "checkpointed") {
+    return { category: "checkpointed", reasonCode: "checkpointed" };
+  }
+  if (facts.runEnded && facts.runStatus === "cancelled") {
+    return { category: "cancelled", reasonCode: "cancelled" };
+  }
+  if (
+    facts.runStatus === "waiting_for_input" ||
+    facts.factoryState === "waiting_for_human_input" ||
+    facts.factoryState === "waiting_for_approval"
+  ) {
+    return { category: "waiting_for_human", reasonCode: "waiting_for_human" };
+  }
+  if (facts.runEnded && facts.runHasResult && facts.runStatus === "completed") {
+    if (facts.finishOption === "push_pr") {
+      return { category: "failed", reasonCode: "publication_unverified" };
+    }
+    return {
+      category: "completed",
+      reasonCode: facts.finishOption === "keep_branch" ? "keep_branch" : "completed",
+    };
+  }
+  return { category: "in_progress", reasonCode: "in_progress" };
+}
+
+export interface JiraVerifiedPublicationRef {
+  receiptId: string;
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  headSha: string;
+  candidateHash: string;
+  verifiedAt: string;
+}
+
+export interface JiraSyncRunSnapshot {
+  workItemId: string;
+  siteKey: string;
+  siteUrl: string;
+  issueId: string;
+  issueKey: string;
+  projectKey: string;
+  issueUrl: string;
+  workItemState: JiraWorkItemState;
+  issueRevision: string;
+  desiredState: JiraSyncCategory;
+  desiredVersion: number;
+  appliedState: JiraSyncCategory | null;
+  appliedVersion: number | null;
+  operation: {
+    id: string;
+    kind: JiraSyncOperationKind;
+    state: JiraOutboxState;
+    attempts: number;
+    nextAttemptAt: string;
+    lastErrorCategory: string | null;
+    lastErrorCode: string | null;
+  } | null;
+  deadLetterCount: number;
+  lastTransition: {
+    id: string | null;
+    statusName: string | null;
+    at: string;
+  } | null;
+  lastComment: {
+    id: string | null;
+    at: string;
+  } | null;
+  lastErrorCategory: string | null;
+  lastErrorCode: string | null;
+  verifiedPublication: JiraVerifiedPublicationRef | null;
+  mode?: "disabled" | "dry_run" | "enabled";
+}

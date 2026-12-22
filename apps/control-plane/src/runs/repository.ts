@@ -11,6 +11,10 @@ import {
   type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
+  type JiraSyncCategory,
+  type JiraSyncRunSnapshot,
+  type JiraSyncOperationKind,
+  type JiraOutboxState,
 } from "@agent-actions-console/protocol";
 
 export type Queryable = Pool | PoolClient;
@@ -70,6 +74,7 @@ export interface RunRecord {
   workItemId: string | null;
   source: RunSourceRef | null;
   orchestration: RunOrchestrationBase | null;
+  jiraSync: JiraSyncRunSnapshot | null;
 }
 
 export interface RunSummary {
@@ -103,6 +108,7 @@ export interface RunSummary {
   factoryStateReason?: string | null;
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
+  jiraSync?: JiraSyncRunSnapshot;
 }
 
 export interface RunDetail extends RunSummary {
@@ -197,6 +203,33 @@ interface RunRow {
   source_issue_id?: string | null;
   source_issue_key?: string | null;
   source_project_key?: string | null;
+  jira_issue_revision?: string | null;
+  jira_publication_ref?: {
+    receiptId?: unknown;
+    prNumber?: unknown;
+    prUrl?: unknown;
+    branch?: unknown;
+    headSha?: unknown;
+    candidateHash?: unknown;
+    verifiedAt?: unknown;
+  } | null;
+  jira_sync_desired_state?: JiraSyncCategory | null;
+  jira_sync_desired_version?: string | number | null;
+  jira_sync_applied_state?: JiraSyncCategory | null;
+  jira_sync_applied_version?: string | number | null;
+  jira_sync_last_transition_id?: string | null;
+  jira_sync_last_transition_name?: string | null;
+  jira_sync_last_transition_at?: Date | string | null;
+  jira_sync_last_comment_id?: string | null;
+  jira_sync_last_comment_at?: Date | string | null;
+  jira_sync_operation_id?: string | null;
+  jira_sync_operation_state?: JiraOutboxState | null;
+  jira_sync_operation_kind?: JiraSyncOperationKind | null;
+  jira_sync_operation_attempts?: number | null;
+  jira_sync_next_attempt_at?: Date | string | null;
+  jira_sync_last_error_category?: string | null;
+  jira_sync_last_error_code?: string | null;
+  jira_sync_dead_letter_count?: number | string | null;
   orch_start_mode?: StartMode | null;
   orch_supervision_policy?: SupervisionPolicy | null;
   orch_bootstrap_state?: BootstrapState | null;
@@ -209,6 +242,107 @@ interface RunRow {
 function iso(value: Date | string | null): string | null {
   if (value === null) return null;
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function mapJiraSync(row: RunRow): JiraSyncRunSnapshot | null {
+  if (
+    row.jira_work_item_id === undefined ||
+    row.jira_work_item_id === null ||
+    row.source_site_key === undefined ||
+    row.source_site_key === null ||
+    row.source_site_url === undefined ||
+    row.source_site_url === null ||
+    row.source_issue_id === undefined ||
+    row.source_issue_id === null ||
+    row.source_issue_key === undefined ||
+    row.source_issue_key === null ||
+    row.source_project_key === undefined ||
+    row.source_project_key === null ||
+    row.source_state === undefined ||
+    row.source_state === null ||
+    row.jira_sync_desired_state === undefined ||
+    row.jira_sync_desired_state === null ||
+    row.jira_sync_desired_version === undefined ||
+    row.jira_sync_desired_version === null
+  ) {
+    return null;
+  }
+  const pubRef = row.jira_publication_ref;
+  const verifiedPublication =
+    pubRef !== null &&
+    pubRef !== undefined &&
+    typeof pubRef.receiptId === "string" &&
+    typeof pubRef.prUrl === "string" &&
+    pubRef.prUrl.startsWith("https://") &&
+    typeof pubRef.branch === "string" &&
+    typeof pubRef.headSha === "string" &&
+    typeof pubRef.candidateHash === "string" &&
+    typeof pubRef.verifiedAt === "string" &&
+    typeof pubRef.prNumber === "number"
+      ? {
+          receiptId: pubRef.receiptId,
+          prNumber: pubRef.prNumber,
+          prUrl: pubRef.prUrl,
+          branch: pubRef.branch,
+          headSha: pubRef.headSha,
+          candidateHash: pubRef.candidateHash,
+          verifiedAt: pubRef.verifiedAt,
+        }
+      : null;
+  const lastTransitionAt = row.jira_sync_last_transition_at ?? null;
+  const lastCommentAt = row.jira_sync_last_comment_at ?? null;
+  return {
+    workItemId: row.jira_work_item_id,
+    siteKey: row.source_site_key,
+    siteUrl: row.source_site_url,
+    issueId: row.source_issue_id,
+    issueKey: row.source_issue_key,
+    projectKey: row.source_project_key,
+    issueUrl: `${row.source_site_url.replace(/\/$/, "")}/browse/${encodeURIComponent(row.source_issue_key)}`,
+    workItemState: row.source_state as RunSourceRef["state"],
+    issueRevision: row.jira_issue_revision ?? "",
+    desiredState: row.jira_sync_desired_state,
+    desiredVersion: Number(row.jira_sync_desired_version),
+    appliedState: row.jira_sync_applied_state ?? null,
+    appliedVersion:
+      row.jira_sync_applied_version === null || row.jira_sync_applied_version === undefined
+        ? null
+        : Number(row.jira_sync_applied_version),
+    operation:
+      row.jira_sync_operation_id !== undefined &&
+      row.jira_sync_operation_id !== null &&
+      row.jira_sync_operation_state !== undefined &&
+      row.jira_sync_operation_state !== null
+        ? {
+            id: row.jira_sync_operation_id,
+            kind: row.jira_sync_operation_kind ?? "state_sync",
+            state: row.jira_sync_operation_state,
+            attempts: row.jira_sync_operation_attempts ?? 0,
+            nextAttemptAt: iso(row.jira_sync_next_attempt_at ?? new Date(0)) ?? new Date(0).toISOString(),
+            lastErrorCategory: row.jira_sync_last_error_category ?? null,
+            lastErrorCode: row.jira_sync_last_error_code ?? null,
+          }
+        : null,
+    deadLetterCount: Number(row.jira_sync_dead_letter_count ?? 0),
+    lastTransition:
+      lastTransitionAt === null
+        ? null
+        : {
+            id: row.jira_sync_last_transition_id ?? null,
+            statusName: row.jira_sync_last_transition_name ?? null,
+            at: iso(lastTransitionAt) ?? new Date(0).toISOString(),
+          },
+    lastComment:
+      lastCommentAt === null
+        ? null
+        : {
+            id: row.jira_sync_last_comment_id ?? null,
+            at: iso(lastCommentAt) ?? new Date(0).toISOString(),
+          },
+    lastErrorCategory: row.jira_sync_last_error_category ?? null,
+    lastErrorCode: row.jira_sync_last_error_code ?? null,
+    verifiedPublication,
+  };
 }
 
 function mapRunRow(row: RunRow): RunRecord {
@@ -294,6 +428,7 @@ function mapRunRow(row: RunRow): RunRecord {
             finishOption: row.orch_finish_option ?? null,
           }
         : null,
+    jiraSync: mapJiraSync(row),
   };
 }
 
@@ -330,6 +465,7 @@ export function toRunSummary(run: RunRecord): RunSummary {
     resumeFromRunId: run.resumeFromRunId,
     createdBy: run.createdBy,
     ...(run.source !== null ? { source: run.source } : {}),
+    ...(run.jiraSync !== null ? { jiraSync: run.jiraSync } : {}),
     ...(run.orchestration !== null
       ? {
           startMode: run.orchestration.startMode,
@@ -365,6 +501,9 @@ export function toRunDetail(run: RunRecord): RunDetail {
 
 export interface RunListFilter {
   repositories?: Array<{ owner: string; name: string }>;
+  jiraIssueId?: string;
+  jiraIssueKey?: string;
+  jiraSiteKey?: string;
 }
 
 export class RunsRepository {
@@ -380,6 +519,25 @@ export class RunsRepository {
               w.issue_id AS source_issue_id,
               w.issue_key AS source_issue_key,
               w.project_key AS source_project_key,
+              w.issue_revision AS jira_issue_revision,
+              w.publication_ref AS jira_publication_ref,
+              s.desired_state AS jira_sync_desired_state,
+              s.desired_version AS jira_sync_desired_version,
+              s.applied_state AS jira_sync_applied_state,
+              s.applied_version AS jira_sync_applied_version,
+              s.last_transition_id AS jira_sync_last_transition_id,
+              s.last_transition_name AS jira_sync_last_transition_name,
+              s.last_transition_at AS jira_sync_last_transition_at,
+              s.last_comment_id AS jira_sync_last_comment_id,
+              s.last_comment_at AS jira_sync_last_comment_at,
+              lo.id AS jira_sync_operation_id,
+              lo.state AS jira_sync_operation_state,
+              lo.operation_kind AS jira_sync_operation_kind,
+              lo.attempts AS jira_sync_operation_attempts,
+              lo.next_attempt_at AS jira_sync_next_attempt_at,
+              lo.last_error_category AS jira_sync_last_error_category,
+              lo.last_error_code AS jira_sync_last_error_code,
+              dl.dead_letter_count AS jira_sync_dead_letter_count,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -390,6 +548,19 @@ export class RunsRepository {
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
        LEFT JOIN work_items w ON w.id = r.work_item_id
+       LEFT JOIN jira_work_item_sync_states s ON s.work_item_id = w.id
+       LEFT JOIN LATERAL (
+         SELECT id, state, operation_kind, attempts, next_attempt_at,
+                last_error_category, last_error_code
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id
+         ORDER BY o.seq DESC LIMIT 1
+       ) lo ON true
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*)::int AS dead_letter_count
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id AND o.state = 'dead_letter'
+       ) dl ON true
        WHERE r.id = $1`,
       [id],
     );
@@ -412,6 +583,25 @@ export class RunsRepository {
               w.issue_id AS source_issue_id,
               w.issue_key AS source_issue_key,
               w.project_key AS source_project_key,
+              w.issue_revision AS jira_issue_revision,
+              w.publication_ref AS jira_publication_ref,
+              s.desired_state AS jira_sync_desired_state,
+              s.desired_version AS jira_sync_desired_version,
+              s.applied_state AS jira_sync_applied_state,
+              s.applied_version AS jira_sync_applied_version,
+              s.last_transition_id AS jira_sync_last_transition_id,
+              s.last_transition_name AS jira_sync_last_transition_name,
+              s.last_transition_at AS jira_sync_last_transition_at,
+              s.last_comment_id AS jira_sync_last_comment_id,
+              s.last_comment_at AS jira_sync_last_comment_at,
+              lo.id AS jira_sync_operation_id,
+              lo.state AS jira_sync_operation_state,
+              lo.operation_kind AS jira_sync_operation_kind,
+              lo.attempts AS jira_sync_operation_attempts,
+              lo.next_attempt_at AS jira_sync_next_attempt_at,
+              lo.last_error_category AS jira_sync_last_error_category,
+              lo.last_error_code AS jira_sync_last_error_code,
+              dl.dead_letter_count AS jira_sync_dead_letter_count,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -422,6 +612,19 @@ export class RunsRepository {
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
        LEFT JOIN work_items w ON w.id = r.work_item_id
+       LEFT JOIN jira_work_item_sync_states s ON s.work_item_id = w.id
+       LEFT JOIN LATERAL (
+         SELECT id, state, operation_kind, attempts, next_attempt_at,
+                last_error_category, last_error_code
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id
+         ORDER BY o.seq DESC LIMIT 1
+       ) lo ON true
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*)::int AS dead_letter_count
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id AND o.state = 'dead_letter'
+       ) dl ON true
        WHERE r.repository_id = $1 AND r.github_run_id = $2 AND r.github_run_attempt = $3`,
       [repositoryId, githubRunId, githubRunAttempt],
     );
@@ -655,6 +858,25 @@ export class RunsRepository {
               w.issue_id AS source_issue_id,
               w.issue_key AS source_issue_key,
               w.project_key AS source_project_key,
+              w.issue_revision AS jira_issue_revision,
+              w.publication_ref AS jira_publication_ref,
+              s.desired_state AS jira_sync_desired_state,
+              s.desired_version AS jira_sync_desired_version,
+              s.applied_state AS jira_sync_applied_state,
+              s.applied_version AS jira_sync_applied_version,
+              s.last_transition_id AS jira_sync_last_transition_id,
+              s.last_transition_name AS jira_sync_last_transition_name,
+              s.last_transition_at AS jira_sync_last_transition_at,
+              s.last_comment_id AS jira_sync_last_comment_id,
+              s.last_comment_at AS jira_sync_last_comment_at,
+              lo.id AS jira_sync_operation_id,
+              lo.state AS jira_sync_operation_state,
+              lo.operation_kind AS jira_sync_operation_kind,
+              lo.attempts AS jira_sync_operation_attempts,
+              lo.next_attempt_at AS jira_sync_next_attempt_at,
+              lo.last_error_category AS jira_sync_last_error_category,
+              lo.last_error_code AS jira_sync_last_error_code,
+              dl.dead_letter_count AS jira_sync_dead_letter_count,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -662,29 +884,51 @@ export class RunsRepository {
               o.factory_state AS orch_factory_state,
               o.factory_state_reason AS orch_factory_state_reason,
               o.finish_option AS orch_finish_option`;
-    if (repos === undefined) {
-      const result = await this.pool.query<RunRow>(
-        `SELECT ${projection} FROM runs r
-         LEFT JOIN run_orchestration o ON o.run_id = r.id
-         LEFT JOIN work_items w ON w.id = r.work_item_id
-         ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
-        [limit],
-      );
-      return result.rows.map((row) => toRunSummary(mapRunRow(row)));
-    }
-    if (repos.length === 0) return [];
+    if (repos !== undefined && repos.length === 0) return [];
     const params: unknown[] = [limit];
     const clauses: string[] = [];
-    for (const repo of repos) {
-      const ownerParam = params.push(repo.owner.toLowerCase());
-      const nameParam = params.push(repo.name.toLowerCase());
-      clauses.push(`(lower(r.repository_owner) = $${ownerParam} AND lower(r.repository_name) = $${nameParam})`);
+    if (repos !== undefined) {
+      const repoClauses: string[] = [];
+      for (const repo of repos) {
+        const ownerParam = params.push(repo.owner.toLowerCase());
+        const nameParam = params.push(repo.name.toLowerCase());
+        repoClauses.push(
+          `(lower(r.repository_owner) = $${ownerParam} AND lower(r.repository_name) = $${nameParam})`,
+        );
+      }
+      clauses.push(`(${repoClauses.join(" OR ")})`);
     }
+    if (filter.jiraIssueId !== undefined) {
+      const param = params.push(filter.jiraIssueId);
+      clauses.push(`w.issue_id = $${param}`);
+    }
+    if (filter.jiraIssueKey !== undefined) {
+      const param = params.push(filter.jiraIssueKey.toUpperCase());
+      clauses.push(`upper(w.issue_key) = $${param}`);
+    }
+    if (filter.jiraSiteKey !== undefined) {
+      const param = params.push(filter.jiraSiteKey);
+      clauses.push(`w.site_key = $${param}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const result = await this.pool.query<RunRow>(
       `SELECT ${projection} FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
        LEFT JOIN work_items w ON w.id = r.work_item_id
-       WHERE ${clauses.join(" OR ")}
+       LEFT JOIN jira_work_item_sync_states s ON s.work_item_id = w.id
+       LEFT JOIN LATERAL (
+         SELECT id, state, operation_kind, attempts, next_attempt_at,
+                last_error_category, last_error_code
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id
+         ORDER BY o.seq DESC LIMIT 1
+       ) lo ON true
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*)::int AS dead_letter_count
+         FROM jira_outbox_operations o
+         WHERE o.work_item_id = w.id AND o.state = 'dead_letter'
+       ) dl ON true
+       ${where}
        ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
       params,
     );

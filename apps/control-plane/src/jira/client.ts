@@ -4,7 +4,13 @@ export class JiraApiError extends Error {
   constructor(
     message: string,
     readonly status: number = 0,
-    readonly retryable: boolean = status === 0 || status === 429 || status >= 500,
+    readonly retryable: boolean = status === 0 ||
+      status === 408 ||
+      status === 409 ||
+      status === 429 ||
+      status >= 500,
+    readonly retryAfterMs: number | null = null,
+    readonly errorCode: string = status === 0 ? "network" : `http_${status}`,
   ) {
     super(message);
     this.name = "JiraApiError";
@@ -59,6 +65,75 @@ export interface JiraTransitionMetadata {
   id: string;
   name: string;
   to?: { id?: string; name?: string };
+}
+
+export interface JiraIssueComment {
+  id: string;
+  body: unknown;
+}
+
+export interface JiraAdfDocument {
+  type: "doc";
+  version: 1;
+  content: Array<{
+    type: "paragraph";
+    content: Array<{ type: "text"; text: string }>;
+  }>;
+}
+
+function parseRetryAfterMs(value: string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    return Math.min(seconds * 1_000, 3_600_000);
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.min(Math.max(0, parsed - Date.now()), 3_600_000);
+}
+
+/** Flattens bounded Jira ADF comment text without rendering or executing markup. */
+export function jiraCommentText(body: unknown, maxChars: number = 4_000): string {
+  const parts: string[] = [];
+  let total = 0;
+  let visited = 0;
+  const visit = (node: unknown, depth: number): void => {
+    if (visited >= 1_000 || total >= maxChars || depth > 12) return;
+    if (typeof node === "string") {
+      const remaining = maxChars - total;
+      const slice = node.slice(0, remaining);
+      parts.push(slice);
+      total += slice.length;
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, depth + 1);
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    visited += 1;
+    const record = node as Record<string, unknown>;
+    if (record.type === "text" && typeof record.text === "string") {
+      visit(record.text, depth + 1);
+      return;
+    }
+    if (record.type === "hardBreak") {
+      parts.push("\n");
+      total += 1;
+      return;
+    }
+    if (record.type === "mention" && typeof record.attrs === "object" && record.attrs !== null) {
+      const text = (record.attrs as Record<string, unknown>).text;
+      if (typeof text === "string") visit(text, depth + 1);
+      return;
+    }
+    if (record.content !== undefined) visit(record.content, depth + 1);
+  };
+  visit(body, 0);
+  return parts.join("").trim();
 }
 
 interface FetchResponseLike {
@@ -129,13 +204,17 @@ export class JiraClient {
     void options.now;
   }
 
-  private async requestJson(
+  private async request(
+    method: "GET" | "POST" | "PUT",
     path: string,
-    query?: Record<string, string>,
-  ): Promise<unknown> {
+    options: {
+      query?: Record<string, string>;
+      body?: unknown;
+    } = {},
+  ): Promise<Buffer> {
     const url = new URL(`${this.config.site.baseUrl}${path}`);
-    if (query !== undefined) {
-      for (const [key, value] of Object.entries(query)) {
+    if (options.query !== undefined) {
+      for (const [key, value] of Object.entries(options.query)) {
         url.searchParams.set(key, value);
       }
     }
@@ -145,7 +224,7 @@ export class JiraClient {
     let response: FetchResponseLike;
     try {
       response = await this.fetchImpl(url.toString(), {
-        method: "GET",
+        method,
         headers: {
           Accept: "application/json",
           Authorization: basicAuth(
@@ -153,32 +232,49 @@ export class JiraClient {
             this.config.serviceAccount.apiToken,
           ),
           "User-Agent": "agent-actions-console",
+          ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
         },
         redirect: "error",
         signal: controller.signal,
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       });
     } catch {
       clearTimeout(timer);
-      throw new JiraApiError("Jira API request failed", 0, true);
+      throw new JiraApiError("Jira API request failed", 0, true, null, "network");
     }
     try {
       if (!response.ok) {
+        const retryAfterMs = parseRetryAfterMs(response.headers?.get("retry-after") ?? null);
+        const retryable =
+          response.status === 408 ||
+          response.status === 409 ||
+          response.status === 429 ||
+          response.status >= 500;
         throw new JiraApiError(
           `Jira API request failed with HTTP ${response.status}`,
           response.status,
-          response.status === 429 || response.status >= 500,
+          retryable,
+          retryAfterMs,
+          `http_${response.status}`,
         );
       }
-      const raw = await readBoundedBody(response, this.config.maxResponseBytes);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw.toString("utf8"));
-      } catch {
-        throw new JiraApiError("Jira API returned invalid JSON", 0, false);
-      }
-      return parsed;
+      return await readBoundedBody(response, this.config.maxResponseBytes);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  private async requestJson(
+    path: string,
+    query?: Record<string, string>,
+  ): Promise<unknown> {
+    const raw = await this.request("GET", path, {
+      ...(query !== undefined ? { query } : {}),
+    });
+    try {
+      return JSON.parse(raw.toString("utf8")) as unknown;
+    } catch {
+      throw new JiraApiError("Jira API returned invalid JSON", 0, false, null, "invalid_response");
     }
   }
 
@@ -288,6 +384,62 @@ export class JiraClient {
         key: record.key.slice(0, 100),
         updated: typeof fields.updated === "string" ? fields.updated.slice(0, 64) : null,
       });
+    }
+    return result;
+  }
+
+  async transitionIssue(issueIdOrKey: string, transitionId: string): Promise<void> {
+    if (!/^\d{1,32}$/.test(transitionId)) {
+      throw new JiraApiError("Jira transition id was invalid", 0, false, null, "invalid_transition");
+    }
+    await this.request(
+      "POST",
+      `/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/transitions`,
+      { body: { transition: { id: transitionId } } },
+    );
+  }
+
+  async addIssueComment(issueIdOrKey: string, body: JiraAdfDocument): Promise<{ id: string }> {
+    const raw = await this.request(
+      "POST",
+      `/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/comment`,
+      { body: { body } },
+    );
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString("utf8")) as unknown;
+    } catch {
+      throw new JiraApiError("Jira API returned invalid JSON", 0, false, null, "invalid_response");
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new JiraApiError("Jira comment response was invalid", 0, false, null, "invalid_response");
+    }
+    const id = (parsed as Record<string, unknown>).id;
+    if (typeof id !== "string" || id.length === 0 || id.length > 128) {
+      throw new JiraApiError("Jira comment response had no id", 0, false, null, "invalid_response");
+    }
+    return { id };
+  }
+
+  async listIssueComments(issueIdOrKey: string, limit: number = 100): Promise<JiraIssueComment[]> {
+    const maxResults = Math.max(1, Math.min(Math.floor(limit), 100));
+    const parsed = await this.requestJson(
+      `/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/comment`,
+      { maxResults: String(maxResults), orderBy: "-created" },
+    );
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new JiraApiError("Jira comments response was invalid", 0, false, null, "invalid_response");
+    }
+    const comments = (parsed as Record<string, unknown>).comments;
+    if (!Array.isArray(comments)) {
+      throw new JiraApiError("Jira comments response had no comments", 0, false, null, "invalid_response");
+    }
+    const result: JiraIssueComment[] = [];
+    for (const entry of comments.slice(0, 100)) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.id !== "string" || record.id.length === 0) continue;
+      result.push({ id: record.id.slice(0, 128), body: record.body });
     }
     return result;
   }

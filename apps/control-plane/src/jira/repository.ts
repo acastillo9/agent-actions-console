@@ -977,7 +977,6 @@ export class JiraRepository {
          AND (
            r.id IS NULL
            OR r.ended_at IS NOT NULL
-           OR r.status IN ('completed','failed','cancelled','checkpointed')
          )
        ORDER BY w.updated_at ASC LIMIT $1`,
       [Math.max(1, Math.min(limit, 500))],
@@ -1021,10 +1020,11 @@ export class JiraRepository {
       if (row.run_id === null || row.run_status === null) {
         state = "failed";
       } else if (
-        row.run_status === "completed" ||
-        row.run_status === "failed" ||
-        row.run_status === "cancelled" ||
-        row.run_status === "checkpointed"
+        row.run_ended_at !== null &&
+        (row.run_status === "completed" ||
+          row.run_status === "failed" ||
+          row.run_status === "cancelled" ||
+          row.run_status === "checkpointed")
       ) {
         state = row.run_status;
       } else {
@@ -1079,11 +1079,7 @@ export class JiraRepository {
         [active.runId],
       );
       const row = run.rows[0];
-      if (
-        row === undefined ||
-        row.ended_at !== null ||
-        ["completed", "failed", "cancelled", "checkpointed"].includes(row.status)
-      ) {
+      if (row === undefined || row.ended_at !== null) {
         await this.closeEndedWorkItems(100);
         return null;
       }

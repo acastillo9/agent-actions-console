@@ -64,12 +64,16 @@ required security control is missing or unsafe.
 | `DISPATCH_TIMEOUT_MS` | `600000` | Pending GitHub-dispatched run missing its runner → `failed/dispatch_timeout`; control-plane Jira queue waiting is not counted. |
 | `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency and per-human-actor rate limits. |
 
-### Jira Cloud intake (disabled by default)
+### Jira Cloud intake and lifecycle sync (disabled by default)
 
 Jira intake is feature-disabled unless `JIRA_ENABLED=true`; enabling requires complete valid HTTPS
 site, webhook secret, service-account credential, Ready status identity, acceptance field mapping,
-and exact project mappings. Production fails closed on incomplete/insecure values. See the
-[Jira setup guide](/deployment/jira-setup).
+and exact project mappings. Lifecycle writes are additionally controlled by `JIRA_DRY_RUN` and
+`JIRA_SYNC_MODE`; when sync is `enabled` (and in production) all sync target categories must be
+configured with exact status names/ids and transition ids (or uniquely resolvable transitions).
+Production fails closed on incomplete/insecure values. See the
+[Jira setup guide](/deployment/jira-setup) and
+[Jira software factory verification](/verification/jira-software-factory).
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -87,7 +91,12 @@ and exact project mappings. Production fails closed on incomplete/insecure value
 | `JIRA_MAX_DISPATCHES_PER_HOUR` | `20` | Separate Jira machine-actor quota (`jira:<site_key>`), independent of human per-user quota. |
 | `JIRA_SCHEDULER_CONCURRENCY` / `JIRA_SCHEDULER_LEASE_MS` / `JIRA_SCHEDULER_INTERVAL_MS` | `2` / `30000` / `1000` | Bounded worker concurrency, DB lease, worker poll interval. |
 | `JIRA_RETRY_BASE_DELAY_MS` / `JIRA_RETRY_MAX_DELAY_MS` / `JIRA_MAX_DISPATCH_ATTEMPTS` / `JIRA_MAX_INTAKE_ATTEMPTS` | `1000` / `300000` / `20` / `5` | Bounded backoff/jitter and retry budgets; failures never auto-requeue after terminal state. |
-| `JIRA_RECONCILE_INTERVAL_MS` / `JIRA_RECONCILE_LIMIT` | `60000` / `25` | Bounded Ready-JQL reconciliation and active-item withdrawal observation. |
+| `JIRA_RECONCILE_INTERVAL_MS` / `JIRA_RECONCILE_LIMIT` | `60000` / `25` | Bounded Ready-JQL reconciliation and active-item withdrawal observation; automation-managed target statuses are not treated as human withdrawals. |
+| `JIRA_DRY_RUN` | `false` | Validation-only intake mode: validates webhook/issue/mapping/objective and returns receipt outcome `dry_run_validated` with no work item, GitHub dispatch, publication, or Jira write; forces sync mode `dry_run`. |
+| `JIRA_SYNC_MODE` | `disabled` | `disabled` (enqueue durable desired-state metadata but no writes), `dry_run` (simulate outbox operations with no Jira HTTP calls), or `enabled` (perform transitions/comments). Disabling sync never cancels active runs; persisted outbox metadata is retained. |
+| `JIRA_SYNC_TARGETS` | required when sync enabled | Comma-separated `category=StatusName[#statusId][@transitionId]` for `queued,in_progress,waiting_for_human,checkpointed,cancelled,failed,completed,in_review` (also configurable per-project in code); actual transition ids are recommended, otherwise exactly one available transition to the target status is resolved. Production fails closed without complete targets. |
+| `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Bounded outbox worker concurrency, lease, and poll interval. |
+| `JIRA_SYNC_MAX_ATTEMPTS` / `JIRA_SYNC_RETRY_BASE_DELAY_MS` / `JIRA_SYNC_RETRY_MAX_DELAY_MS` | `8` / `1000` / `300000` | Exponential backoff+jitter and retry ceiling; Jira `Retry-After` is honored up to a one-hour hard bound; permanent 400/401/403/404/422 and retry exhaustion become visible dead letters (admin durable retry via `POST /api/runs/:id/jira-sync/retry`). |
 
 ### Relay, history, and rate limits
 

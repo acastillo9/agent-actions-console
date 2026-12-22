@@ -31,6 +31,7 @@ export interface RunWorkspaceProps {
   socketReady: boolean;
   topbarExtra?: ReactNode;
   resultPanel?: ReactNode;
+  jiraSyncPanel?: ReactNode;
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
   orchestration?: RunOrchestrationSnapshot | null;
   publication?: PublicationSnapshot | null;
@@ -55,6 +56,7 @@ export function RunWorkspace({
   socketReady,
   topbarExtra,
   resultPanel,
+  jiraSyncPanel,
   headerInfo,
   orchestration,
   publication,
@@ -220,6 +222,7 @@ export function RunWorkspace({
 
         <aside className="side-column">
           {resultPanel}
+          {jiraSyncPanel}
           <OrchestrationCard orchestration={orchestration} />
 
           <section className="panel workflow-tabs" aria-label="Artifacts and review views" data-testid="workflow-tabs">

@@ -1031,3 +1031,31 @@ ul {
   padding: 0.45rem;
   font-size: 0.76rem;
 }
+
+.jira-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.run-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.75rem;
+}
+
+.run-filter input {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 0.4rem 0.55rem;
+  min-width: 14rem;
+}
+
+.badge-warning {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-color: var(--warning-text);
+}

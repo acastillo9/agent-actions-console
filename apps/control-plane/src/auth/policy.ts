@@ -30,7 +30,8 @@ export type PermissionAction =
   | "audit"
   | "audit_append"
   | "metrics"
-  | "retention";
+  | "retention"
+  | "jira_sync_retry";
 
 const ACTION_ROLE: Record<PermissionAction, Role> = {
   view: "viewer",
@@ -53,6 +54,7 @@ const ACTION_ROLE: Record<PermissionAction, Role> = {
   audit_append: "admin",
   metrics: "admin",
   retention: "admin",
+  jira_sync_retry: "admin",
 };
 
 export function roleAtLeast(role: Role | null, required: Role): boolean {

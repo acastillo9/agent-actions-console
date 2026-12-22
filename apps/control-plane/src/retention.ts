@@ -17,6 +17,9 @@ export interface RetentionCleanupResult {
   deletedAuditRecords: number;
   deletedWorkItems: number;
   deletedJiraReceipts: number;
+  deletedJiraSyncStates: number;
+  deletedJiraOutboxOperations: number;
+  clearedJiraOutboxPayloads: number;
   deletedDispatchRequests: number;
   prunedSessions: number;
   prunedOidcReplays: number;
@@ -87,6 +90,9 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
   let deletedCheckpoints = 0;
   let deletedWorkItems = 0;
   let deletedJiraReceipts = 0;
+  let deletedJiraSyncStates = 0;
+  let deletedJiraOutboxOperations = 0;
+  let clearedJiraOutboxPayloads = 0;
   let deletedDispatchRequests = 0;
   await withTransaction(deps.pool, async (client) => {
     for (const checkpointId of checkpointIds) {
@@ -106,6 +112,45 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
       [runCutoff],
     );
     deletedJiraReceipts = receipts.rowCount ?? 0;
+    const clearedPayloads = await client.query(
+      `UPDATE jira_outbox_operations
+       SET payload = '{}'::jsonb,
+           updated_at = COALESCE(completed_at, updated_at)
+       WHERE state IN ('completed','superseded','simulated')
+         AND payload <> '{}'::jsonb
+         AND COALESCE(completed_at, updated_at) < $1`,
+      [runCutoff],
+    );
+    clearedJiraOutboxPayloads = clearedPayloads.rowCount ?? 0;
+    const oldWorkItems = await client.query<{ id: string }>(
+      `SELECT id FROM work_items
+       WHERE active = false
+         AND COALESCE(closed_at, updated_at) < $1`,
+      [workItemCutoff],
+    );
+    const oldWorkItemIds = oldWorkItems.rows.map((row) => row.id);
+    if (oldWorkItemIds.length > 0) {
+      const deletedOutbox = await client.query(
+        `DELETE FROM jira_outbox_operations WHERE work_item_id = ANY($1::uuid[])`,
+        [oldWorkItemIds],
+      );
+      deletedJiraOutboxOperations = deletedOutbox.rowCount ?? 0;
+      const deletedSyncStates = await client.query(
+        `DELETE FROM jira_work_item_sync_states WHERE work_item_id = ANY($1::uuid[])`,
+        [oldWorkItemIds],
+      );
+      deletedJiraSyncStates = deletedSyncStates.rowCount ?? 0;
+    }
+    const orphanedOutbox = await client.query(
+      `DELETE FROM jira_outbox_operations o
+       WHERE NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = o.work_item_id)`,
+    );
+    deletedJiraOutboxOperations += orphanedOutbox.rowCount ?? 0;
+    const orphanedSyncStates = await client.query(
+      `DELETE FROM jira_work_item_sync_states s
+       WHERE NOT EXISTS (SELECT 1 FROM work_items w WHERE w.id = s.work_item_id)`,
+    );
+    deletedJiraSyncStates += orphanedSyncStates.rowCount ?? 0;
     const workItems = await client.query(
       `DELETE FROM work_items
        WHERE active = false
@@ -142,6 +187,9 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
       deletedAuditRecords,
       deletedWorkItems,
       deletedJiraReceipts,
+      deletedJiraSyncStates,
+      deletedJiraOutboxOperations,
+      clearedJiraOutboxPayloads,
       deletedDispatchRequests,
       prunedSessions: prunedSessions + prunedRunner,
       prunedOidcReplays,
@@ -155,6 +203,9 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     deletedAuditRecords,
     deletedWorkItems,
     deletedJiraReceipts,
+    deletedJiraSyncStates,
+    deletedJiraOutboxOperations,
+    clearedJiraOutboxPayloads,
     deletedDispatchRequests,
     prunedSessions: prunedSessions + prunedRunner,
     prunedOidcReplays,

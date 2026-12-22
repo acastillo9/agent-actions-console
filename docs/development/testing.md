@@ -45,7 +45,7 @@ There is no CI or pre-commit configuration in the repository; run the gate yours
 | `pnpm test` | Unit tests for protocol, bridge, remote runner, Superpowers, pi-extension, control plane, web components/state, and static workflow checks. |
 | `pnpm build` | Compiles packages and builds the production dashboard. |
 | `pnpm test:integration` | Real bridge/control plane/runner with PostgreSQL, fake Pi, and fake GitHub fixtures. |
-| `pnpm --filter @agent-actions-console/web test:e2e` | Playwright application flows on ports 4317, 4318, and 4319. |
+| `pnpm --filter @agent-actions-console/web test:e2e` | Playwright application flows on ports 4317, 4318, 4319, and 4320. |
 | `pnpm docs:build` | Strict VitePress build with dead-link validation and Mermaid rendering. |
 | `pnpm docs:test` | Builds the docs and runs the Playwright preview and dev-server smoke suites on port 4322. |
 | `pnpm docs:test:dev` | Runs only the VitePress dev-server regression suite on port 4322. |
@@ -141,7 +141,7 @@ sensitive content.
 
 - Integration tests use `pool: "forks"` and `fileParallelism: false` because they spawn processes
   and bind ephemeral loopback ports.
-- Playwright requires ports `4317`, `4318`, and `4319` free for application e2e; docs use `4322`.
+- Playwright requires ports `4317`, `4318`, `4319`, and `4320` free for application e2e; docs use `4322`.
 - Control-plane tests use short heartbeat intervals; keep them generous enough for event-loop
   pauses when spawning fake Pi/git processes.
 - The pinned-Pi companion contract test skips cleanly when Pi 1.10.0 is not installed.

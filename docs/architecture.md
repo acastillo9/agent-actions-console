@@ -260,8 +260,10 @@ flowchart LR
   dispatch timeout/concurrency/rate limits, operator/runner rate windows, event-per-run limit,
   artifact store path and active/previous 32-byte AES keys, optional GitHub endpoint overrides
   (HTTPS required except loopback test servers), disabled-by-default strict Jira site/webhook/
-  service-account/Ready/mapping/limits configuration, and work-item retention days. `describeConfig`
-  omits secrets/keys/DB URLs/Jira tokens.
+  service-account/Ready/mapping/limits configuration, staged Jira dry-run/sync mode and per-category
+  target status/id/transition policy, sync worker/retry settings, and work-item retention days.
+  Production fails closed when Jira sync is enabled without complete targets. `describeConfig`
+  omits secrets/keys/DB URLs/Jira tokens and prints safe Jira rollout flags.
 - `auth/github-oidc.ts`: JWKS cache/refresh, RS256 signature verification, issuer/audience/time
   skew claims validation, allowlist/repository/owner/event/ref/workflow/run/attempt/subject
   checks, `validateOidcRegistration` binding and hashed `jti`/token replay repository.
@@ -288,9 +290,10 @@ flowchart LR
   metadata/artifact references; `retention.ts` performs run/artifact/audit/session cleanup and
   supports CLI `--retention-cleanup`.
 - `server.ts`: production GitHub OAuth routes/session cookie/role checks; run list/detail/events
-  authorized per repository (list filtered to accessible allowlisted repos, detail adds source/
-  checkpoint summary/status); admin-only `/api/audit` and `/api/metrics`; admin dispatch/cancel
-  routes; signed raw-buffer Jira webhook route wired to `JiraService`; runner-
+  authorized per repository (list filtered to accessible allowlisted repos + Jira issue key/
+  immutable id lookup, detail adds source/checkpoint summary/status, Jira sync snapshot); admin-only
+  `/api/audit` and `/api/metrics`; admin dispatch/cancel and Jira dead-letter retry routes; signed
+  raw-buffer Jira webhook route wired to `JiraService`; runner-
   session-authenticated encrypted checkpoint upload (safe-boundary run-state check, manifest/hash/
   size validation, idempotent same-manifest retry) and download (resume-bound, repository/expiry/
   hash verification); operator WS prevalidation + per-message role revalidation in
@@ -299,7 +302,10 @@ flowchart LR
 - `db/migrations.ts` migration 2 adds operator/oauth/runner/oidc tables, dispatch requests,
   checkpoints/artifacts, append-only audit trigger, run dispatch/resume/workflow columns and
   `checkpointed` status; pending runs have nullable GitHub run identity until correlated. Migration
-  5 adds Jira receipts/work items and `runs.work_item_id` (see Plan 3 section).
+  5 adds Jira receipts/work items and `runs.work_item_id` (see Plan 3 section); migration 6 adds
+  `jira_work_item_sync_states`, `jira_outbox_operations`, the pure SQL mirror of the durable-state
+  mapping, and transactional triggers on work items/runs/orchestration/publication/checkpoint
+  tables (backfilling existing work items).
 
 ## Phase 4 runner bridge (`packages/runner-bridge`)
 
@@ -556,9 +562,102 @@ flowchart LR
   deletes inactive `work_items`/closed `dispatch_requests` after `WORK_ITEM_RETENTION_DAYS` (default
   365) and processed receipts after run retention (30 default), while preserving active work and
   minimal issue/transition/run/publication linkage during the documented period after raw run purge.
-  Plan 3 performs no outbound Jira transitions; `work_items`, `JiraRepository`, `RunSourceRef`,
-  `JiraClient`, and verified `publication_receipts` are the interfaces Plan 4's transactional
-  outbox must use.
+  Plan 3 itself performs no outbound Jira transitions; Plan 4 extends it as described below.
+
+## Jira lifecycle synchronization and rollout (Plan 4)
+
+```mermaid
+flowchart LR
+  WI["work_items / runs /
+run_orchestration / publication_* / checkpoints"] --> Triggers["PostgreSQL AFTER triggers
+jira_sync_compute_desired + recompute"]
+  Triggers --> Policy["Pure mapping mirrored in SQL
+(protocol mapJiraSyncState)"]
+  Policy --> State[("jira_work_item_sync_states
+monotonic desired_version + applied")]
+  Policy --> Outbox[("jira_outbox_operations
+state_sync dedupe_key/payload_hash/lease")]
+  Outbox --> Worker["JiraSyncService
+bounded concurrency + leases + backoff/Retry-After"]
+  Worker --> Read["Authenticated Jira GET issue/transitions/comments"]
+  Read --> Trans["Configured transition id or unique
+available transition to target status"]
+  Trans --> Comment["Bounded metadata-only ADF comment
+read-before-create deterministic marker"]
+  Worker --> Audit["audit_log jira_sync_* / metrics
+(no issue content or secrets)"]
+  Receipt[("publication_receipts verified
+correlated run/repo/branch/head")] --> Policy
+  UI["Run list/detail JiraSyncCard
+filter/rollout badge/admin retry"] --> State
+```
+
+- **Transactional enqueue:** migration 6 triggers call `jira_sync_compute_desired` and
+  `jira_sync_recompute` in the same transaction as causative `work_items`/`runs`/
+  `run_orchestration`/`publication_requests`/`publication_receipts`/`checkpoints` updates,
+  including queue/dispatch repository-only changes without runner events. A per-work-item monotonic
+  `desired_version` and deterministic `dedupe_key` (`jira-state-sync:<workItemId>:v<N>`) produce one
+  `state_sync` row; newer desired state supersedes pending stale rows, and stale processing rows are
+  superseded before any Jira write. Payloads are bounded non-secret snapshots with SHA-256 hash.
+- **Pure mapping policy:** `packages/protocol/src/jira.ts` `mapJiraSyncState` and the SQL mirror
+  map durable facts to eight categories: `queued` (accepted/dispatching capacity wait), `in_progress`
+  (dispatched/runner/bootstrap/execution/review active), `waiting_for_human` (ordinary dialog or
+  design/plan/finish approval pending), `checkpointed` (Agent Paused, never auto-resume),
+  `cancelled`, `failed` (dispatch/bootstrap/policy/verification/publication failure with bounded
+  reason category), `completed` (non-publishing finish such as `keep_branch`, never PR/In Review),
+  and `in_review` only from a correlated verified `publication_receipts` record matching run/
+  repository/branch/head/PR URL (and `work_items.publication_ref` when present). Provisional
+  transport completion/stopped, prompt acceptance, and agent-reported PR URLs never prove final
+  state. Failure never returns to Ready or auto-dispatches; terminal failure/cancel/checkpoint
+  states never become In Review; never auto-merge or mark Done/resolved.
+- **Safe Jira writes:** `JiraClient` extends Plan 3 reads with bounded `POST` transition/comment and
+  comment listing, error status/Retry-After classification, and no redirects. Per-project/global
+  configured targets specify exact status name/id and optional transition id; otherwise exactly one
+  available transition whose target matches is selected (missing/ambiguous/invalid target fails
+  as a visible dead letter without forcing an invalid transition or creating statuses). Before
+  retry/write the worker fetches current issue state and treats an already-desired status as
+  success; 409 conflict re-reads state. Comments contain only jurisdiction metadata, state
+  category/reason code, console link, branch/commit, verified PR link only for In Review, optional
+  withdrawal conflict note, and a deterministic marker; read-before-create/stored comment id avoids
+  duplicates after uncertain responses. External transition/comment ids/outcomes are persisted and
+  audited with correlation metadata and no secrets/raw content.
+- **Delivery/recovery/isolation:** bounded worker concurrency (`JIRA_SYNC_CONCURRENCY`), leases,
+  exponential backoff+jitter, Jira `Retry-After` (hard one-hour bound), retry ceilings/dead-letter
+  state, expired-lease startup recovery, and per-work-item ordering via
+  `NOT EXISTS` earlier active rows; different work items/issues proceed independently. Permanent
+  400/401/403/404/422 and internal errors dead-letter visibly; retryable 408/409/429/5xx/network
+  retry; failures never block unrelated items. `JIRA_SYNC_MODE=disabled` leaves durable operations
+  pending without writes; `dry_run` simulates operations (`simulated`, dry-run metadata) without
+  Jira calls; enabling reactivates simulated unapplied operations; `JIRA_DRY_RUN=true` intake
+  validates receipts (`dry_run_validated`) with no work item/dispatch/publication/Jira write.
+  Disabling sync never cancels runs; disabling intake retains outbox metadata. `/api/session`
+  rollout flags and dashboard `RolloutBadge` visibly distinguish modes.
+- **External changes/loops:** service-account transitions/comments are ignored by intake and never
+  withdraw work; automation-managed sync target statuses are not treated as human Ready
+  withdrawals. Webhook parsing recognizes departure from Ready or an automation-managed status to
+  an unmanaged status as leave-ready for human withdrawal, while automation-to-automation status
+  changes are ignored events. Ready withdrawal before dispatch cancels queued work with one
+  appropriate sync operation; after dispatch it records a conflict/comment without cancelling live
+  work or overwriting the terminal result; admin cancellation remains explicit. Human requeue follows
+  Plan 3 newer transition/revision rules and never bypasses active runs/checkpoints/conflicting PR
+  receipts.
+- **Console/admin/ops API:** run list/detail include server-derived Jira source plus `jiraSync`
+  snapshot (issue/site, work-item state/revision, desired/applied state and versions, latest outbox
+  operation/attempts/next retry/error category-code, dead-letter count, last transition/comment,
+  verified publication evidence, mode); run list supports `jiraIssueId`/`jiraIssueKey`/
+  `jiraSiteKey` lookup filtered by repository authorization. `POST /api/runs/:id/jira-sync/retry`
+  is admin-only per repository, requeues the latest dead-letter op via durable idempotency, audits
+  actor/context, and exposes no arbitrary transition/comment editing. `JiraSyncCard` and list badges
+  render text-only with HTTPS-only links; `RolloutBadge` shows dry-run/staged mode.
+- **Audit/metrics/retention:** `jira-sync:<site>` actor audits dry-run, transition/comment,
+  retries, dead-letter, manual retry, and completion with IDs/codes/counts only. Content-free metrics
+  cover outbox depth/processing/dead-letter/simulated/oldest age, attempts, completions, retries,
+  dry runs, transitions, comments, operation latency, and verified-PR-to-In-Review lag without
+  issue keys/descriptions/user labels. Retention clears terminal outbox payloads after run
+  retention while preserving dedupe key/hash/external metadata until work-item retention, then
+  deletes sync state/outbox with inactive aged work items (active work preserved); audit stays
+  365 days by default. PostgreSQL backup covers outbox/sync state; restore relies on normal
+  migrations/startup recovery and idempotent Jira markers.
 
 ## Deployment and source layout
 
@@ -576,7 +675,7 @@ apps/control-plane/         Fastify lifecycle/config/auth (OAuth/OIDC/App/Pub Ap
                             PostgreSQL migrations/repositories, dispatch service, audit, redaction,
                             metrics, encrypted artifact store, checkpoint/retention repos,
                             fixed publication publisher/worker/repo, Jira client/intake/scheduler,
-                            relay
+                            transactional outbox/lifecycle sync worker, relay
 packages/protocol/          Shared command/event/relay/run-finalized/workflow/checkpoint/publication/Jira contracts
 packages/runner-bridge/     Phase 1 Pi bridge + remote runner; OIDC auth; checkpoint capture/restore;
                             superpowers projector/parsers/artifact collector/read-only Git status;
@@ -587,7 +686,7 @@ packages/pi-extension/      Companion Pi extension: phase/verification reporting
 scripts/ci/                 Pinned Pi/Superpowers installer
 scripts/ops/                Backup/restore operations scripts
 tests/fixtures/             fake-pi.ts scenarios, disposable repo, dialog extension, fake GitHub API,
-                            CP/Phase 3 e2e fixtures
+                            fake Jira API, CP/Phase 3/Jira e2e fixtures
 tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume + publication
 tests/static/               Workflow/installer security checks
 docs/                       VitePress documentation site, guides, reference, architecture, operations,

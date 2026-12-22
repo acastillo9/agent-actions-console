@@ -29,12 +29,13 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 | `DELETE /api/session` | Optional session | Revoke current session and clear cookie. |
 | `GET /api/auth/github/start` | Public + Origin check | Begin GitHub OAuth with state/nonce. |
 | `GET /api/auth/github/callback` | Public + state/nonce | Complete GitHub OAuth and set session cookie. |
-| `GET /api/runs` | Viewer (list filtered) | List accessible runs. |
-| `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata and bounded `publication` snapshot/receipt. |
+| `GET /api/runs` | Viewer (list filtered) | List accessible runs; optional `jiraIssueId`/`jiraIssueKey`/`jiraSiteKey` lookup filtered by repository authorization. |
+| `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata, bounded `publication` snapshot/receipt, and `jiraSync` snapshot. |
 | `GET /api/runs/:id/events` | Viewer on repository | Bounded durable event history. |
 | `POST /api/runs` | Admin on repository | Dispatch fixed workflow or resume checkpoint (includes optional start mode/supervision policy). |
 | `POST /api/runs/:id/cancel` | Admin on repository | Cancel pending dispatch or GitHub Actions run. |
 | `POST /api/runs/:id/verification-exception` | Approver on repository | Record an audited explicit factory verification exception with a bounded reason. |
+| `POST /api/runs/:id/jira-sync/retry` | Admin on repository | Requeue the latest dead-letter Jira sync operation through durable idempotency; no arbitrary payload editing. |
 | `GET /api/audit` | Admin | Recent audit records, optionally filtered by run. |
 | `GET /api/metrics` | Admin | Content-free metrics as JSON or Prometheus text. |
 | `PUT /api/runner/checkpoints/:checkpointId` | Runner session | Upload encrypted checkpoint artifacts. |
@@ -90,6 +91,12 @@ Returns the detected auth mode and, when authenticated, the operator and accessi
     { "owner": "your-org", "name": "your-repo", "role": "operator" }
   ],
   "canDispatch": false,
+  "rollout": {
+    "jiraEnabled": true,
+    "jiraDryRun": false,
+    "jiraSyncMode": "enabled",
+    "publishingEnabled": true
+  },
   "loginUrl": "/api/auth/github/start"
 }
 ```
@@ -134,30 +141,41 @@ Tokens are never returned in a response body.
 
 ## Runs and history
 
-### `GET /api/runs?limit=N`
+### `GET /api/runs?limit=N&jiraIssueId=...&jiraIssueKey=...&jiraSiteKey=...`
 
 Lists accessible runs. `limit` defaults to `DEFAULT_PAGE_LIMIT` (200), is capped at
 `MAX_PAGE_LIMIT` (500), and must be a positive integer. Production filters by the caller's current
-repository roles. Returns `{ "runs": [...] }`.
+repository roles. Optional Jira filters are validated/bounded (`jiraIssueId`/`jiraIssueKey`/
+`jiraSiteKey`) and always intersected with accessible repositories. Returns `{ "runs": [...] }`.
 
 Run summaries include IDs, repository identity, GitHub run/attempt when correlated, ref, SHA,
 status, model, execution mode, runner connection flag, timestamps, optional dispatch state/error,
-optional resume source, optional creator, optional result branch/PR, and additive host
-orchestration metadata (`startMode`, `supervisionPolicy`, `bootstrapState`, `bootstrapError`,
-`factoryState`, `factoryStateReason`, `finishOption`), and server-derived optional `source`
-(Plan 3 Jira type/work-item id/state/site key+URL/issue id/key/project/link). Browser dispatch never
-accepts Jira source identity.
+optional resume source, optional creator, optional result branch/PR, additive host orchestration
+metadata (`startMode`, `supervisionPolicy`, `bootstrapState`, `bootstrapError`, `factoryState`,
+`factoryStateReason`, `finishOption`), server-derived optional `source` (Jira type/work-item id/
+state/site key+URL/issue id/key/project/link), and optional `jiraSync` (issue/site, work-item
+state/revision, desired/applied category+version, latest outbox operation/attempts/next retry/error
+category-code, dead-letter count, last transition/comment, verified publication evidence, rollout
+mode). Browser dispatch never accepts Jira source identity.
 
 ### `GET /api/runs/:id`
 
 Requires a valid UUID and viewer access to the run's repository. Returns `{ "run": { ... } }` with
 detail fields such as objective, target, workflow identity, latest sequence, result, error summary,
-dispatch/resume/cancel metadata, latest `checkpoint` / `checkpointStatus`, and `orchestration`: the
+dispatch/resume/cancel metadata, latest `checkpoint` / `checkpointStatus`, `orchestration`: the
 bounded host snapshot (policy/version, bootstrap state/error/objective hash/deterministic command
 ids, factory state/reason, gate states including unresolved verification failures, finish/publication
 state, durable approval records with actor role/correlation/revision, and any authorized
-verification exception). Unknown runs return `404 RUN_NOT_FOUND`; unauthorized repository access
-returns `403`.
+verification exception), plus `jiraSync` sync visibility/verified evidence. Unknown runs return
+`404 RUN_NOT_FOUND`; unauthorized repository access returns `403`.
+
+### `POST /api/runs/:id/jira-sync/retry`
+
+Admin-only for the run's repository. When Jira sync is configured, requeues only the latest
+dead-letter operation for the run's work item with durable idempotency and audit (`200
+{ retried, operation, sync? }`); returns `404 JIRA_NOT_CONFIGURED`, `409 JIRA_SYNC_NOT_APPLICABLE`
+or `409 NO_DEAD_LETTER_OPERATION` otherwise. It accepts no transition/comment payload editing;
+viewer/operator roles return `403` and are audited.
 
 ### `GET /api/runs/:id/events?after=N&limit=N`
 

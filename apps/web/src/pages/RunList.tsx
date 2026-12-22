@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, listRuns, type OperatorSessionInfo, type RunSummary } from "../api/runs";
+import {
+  ApiError,
+  listRuns,
+  type OperatorSessionInfo,
+  type RunListQuery,
+  type RunSummary,
+} from "../api/runs";
 import { NewRun } from "../components/NewRun";
+import { RolloutBadge } from "../components/RolloutBadge";
 
 export interface RunListProps {
   onOpen: (runId: string) => void;
@@ -16,10 +23,18 @@ function shortSha(sha: string): string {
 export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListProps) {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [jiraQuery, setJiraQuery] = useState("");
+  const [appliedJiraQuery, setAppliedJiraQuery] = useState("");
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      const next = await listRuns(100);
+      const trimmed = appliedJiraQuery.trim();
+      const filter: RunListQuery = trimmed
+        ? /^\d+$/.test(trimmed)
+          ? { jiraIssueId: trimmed }
+          : { jiraIssueKey: trimmed }
+        : {};
+      const next = await listRuns(100, filter);
       setRuns(next);
       setError(null);
     } catch (caught) {
@@ -29,7 +44,7 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
       }
       setError(caught instanceof Error ? caught.message : "Failed to load runs");
     }
-  }, [onUnauthorized]);
+  }, [onUnauthorized, appliedJiraQuery]);
 
   useEffect(() => {
     void refresh();
@@ -52,6 +67,7 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
               {session.user.login}
             </span>
           ) : null}
+          <RolloutBadge rollout={session?.rollout} />
           <button type="button" data-testid="logout-button" onClick={() => void onLogout()}>
             Sign out
           </button>
@@ -63,6 +79,37 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
         ) : null}
         <section className="panel" aria-label="Runs" data-testid="run-list">
           <h2>Runs</h2>
+          <form
+            className="run-filter"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setAppliedJiraQuery(jiraQuery);
+            }}
+          >
+            <label htmlFor="jira-filter-input">Jira issue key or immutable id</label>
+            <input
+              id="jira-filter-input"
+              data-testid="jira-filter-input"
+              value={jiraQuery}
+              onChange={(event) => setJiraQuery(event.target.value)}
+              placeholder="PROJ-123 or 10001"
+            />
+            <button type="submit" data-testid="jira-filter-submit">
+              Filter
+            </button>
+            {appliedJiraQuery ? (
+              <button
+                type="button"
+                data-testid="jira-filter-clear"
+                onClick={() => {
+                  setJiraQuery("");
+                  setAppliedJiraQuery("");
+                }}
+              >
+                Clear
+              </button>
+            ) : null}
+          </form>
           {error ? (
             <div className="error-banner" role="alert" data-testid="run-list-error">
               {error}
@@ -92,6 +139,29 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
                     <span className="badge" data-testid="run-item-status" data-status={run.status}>
                       {run.status}
                     </span>
+                    {run.factoryState ? (
+                      <span
+                        className="badge"
+                        data-testid="run-item-factory"
+                        data-factory-state={run.factoryState}
+                      >
+                        factory: {run.factoryState}
+                      </span>
+                    ) : null}
+                    {run.jiraSync ? (
+                      <span
+                        className="badge"
+                        data-testid="run-item-jira-sync"
+                        data-desired-state={run.jiraSync.desiredState}
+                        data-applied-state={run.jiraSync.appliedState ?? "none"}
+                        data-operation-state={run.jiraSync.operation?.state ?? "none"}
+                        data-dead-letter={run.jiraSync.deadLetterCount > 0 ? "true" : "false"}
+                      >
+                        Jira sync: {run.jiraSync.desiredState} ·{" "}
+                        {run.jiraSync.operation?.state ?? "none"}
+                        {run.jiraSync.deadLetterCount > 0 ? " · dead-letter" : ""}
+                      </span>
+                    ) : null}
                     <span className="run-meta-line">
                       {run.githubRunId !== null
                         ? `run ${run.githubRunId}.${run.githubRunAttempt ?? 1}`
@@ -116,8 +186,39 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
                     </span>
                     {run.source ? (
                       <span className="run-meta-line muted" data-testid="run-item-source">
-                        Jira: {run.source.issueKey} · {run.source.projectKey} · source state:{" "}
-                        {run.source.state}
+                        Jira:{" "}
+                        {run.source.issueUrl.startsWith("https://") ? (
+                          <a
+                            href={run.source.issueUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            data-testid="run-item-source-link"
+                          >
+                            {run.source.issueKey}
+                          </a>
+                        ) : (
+                          run.source.issueKey
+                        )}{" "}
+                        · {run.source.projectKey} · source state: {run.source.state}
+                        {run.jiraSync
+                          ? ` · applied: ${run.jiraSync.appliedState ?? "none"}`
+                          : ""}
+                      </span>
+                    ) : null}
+                    {run.jiraSync?.verifiedPublication ? (
+                      <span className="run-meta-line muted" data-testid="run-item-verified-pr">
+                        Verified PR #{run.jiraSync.verifiedPublication.prNumber}:{" "}
+                        {run.jiraSync.verifiedPublication.prUrl.startsWith("https://") ? (
+                          <a
+                            href={run.jiraSync.verifiedPublication.prUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                          >
+                            {run.jiraSync.verifiedPublication.prUrl}
+                          </a>
+                        ) : (
+                          run.jiraSync.verifiedPublication.prUrl
+                        )}
                       </span>
                     ) : null}
                     {run.bootstrapError ? (

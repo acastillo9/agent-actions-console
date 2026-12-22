@@ -551,6 +551,473 @@ export const MIGRATIONS: Migration[] = [
         ON work_items (repository_id, state) WHERE active;
     `,
   },
+  {
+    id: 6,
+    name: "jira_lifecycle_outbox_sync",
+    sql: `
+      CREATE TABLE IF NOT EXISTS jira_work_item_sync_states (
+        work_item_id uuid PRIMARY KEY,
+        site_key text NOT NULL,
+        desired_state text NOT NULL CHECK (desired_state IN (
+          'queued','in_progress','waiting_for_human','checkpointed',
+          'cancelled','failed','completed','in_review'
+        )),
+        desired_version bigint NOT NULL CHECK (desired_version >= 1),
+        desired_snapshot jsonb NOT NULL DEFAULT '{}'::jsonb,
+        applied_state text CHECK (applied_state IS NULL OR applied_state IN (
+          'queued','in_progress','waiting_for_human','checkpointed',
+          'cancelled','failed','completed','in_review'
+        )),
+        applied_version bigint,
+        last_transition_id text,
+        last_transition_name text,
+        last_transition_at timestamptz,
+        last_comment_id text,
+        last_comment_at timestamptz,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS jira_sync_states_applied_idx
+        ON jira_work_item_sync_states (work_item_id, desired_version, applied_version);
+
+      CREATE TABLE IF NOT EXISTS jira_outbox_operations (
+        id uuid PRIMARY KEY,
+        seq bigserial NOT NULL,
+        site_key text NOT NULL,
+        work_item_id uuid NOT NULL,
+        run_id uuid,
+        issue_id text NOT NULL,
+        issue_key text NOT NULL,
+        project_key text NOT NULL,
+        operation_kind text NOT NULL DEFAULT 'state_sync'
+          CHECK (operation_kind IN ('state_sync')),
+        desired_state text NOT NULL CHECK (desired_state IN (
+          'queued','in_progress','waiting_for_human','checkpointed',
+          'cancelled','failed','completed','in_review'
+        )),
+        desired_version bigint NOT NULL CHECK (desired_version >= 1),
+        dedupe_key text NOT NULL UNIQUE,
+        payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+        payload_hash text NOT NULL,
+        state text NOT NULL DEFAULT 'pending' CHECK (state IN (
+          'pending','processing','completed','dead_letter','superseded','simulated'
+        )),
+        attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        max_attempts integer NOT NULL DEFAULT 8 CHECK (max_attempts >= 1),
+        lease_owner text,
+        lease_expires_at timestamptz,
+        next_attempt_at timestamptz NOT NULL DEFAULT now(),
+        last_error_category text,
+        last_error_code text,
+        external_result jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        completed_at timestamptz
+      );
+      CREATE INDEX IF NOT EXISTS jira_outbox_worker_idx
+        ON jira_outbox_operations (state, next_attempt_at, seq);
+      CREATE INDEX IF NOT EXISTS jira_outbox_work_item_idx
+        ON jira_outbox_operations (work_item_id, desired_version, seq);
+      CREATE INDEX IF NOT EXISTS jira_outbox_site_idx
+        ON jira_outbox_operations (site_key, state, next_attempt_at);
+
+      CREATE OR REPLACE FUNCTION jira_sync_compute_desired(p_work_item_id uuid)
+      RETURNS jsonb
+      LANGUAGE plpgsql
+      AS $$
+      DECLARE
+        wi record;
+        v_pub_id uuid;
+        v_pub_run_id uuid;
+        v_pub_repository_id bigint;
+        v_pub_pr_number bigint;
+        v_pub_pr_url text;
+        v_pub_branch text;
+        v_pub_head_sha text;
+        v_pub_candidate_hash text;
+        v_pub_verified_at timestamptz;
+        req_failed boolean := false;
+        v_has_pub boolean := false;
+        v_run_ended boolean := false;
+        v_has_result boolean := false;
+        v_run_status text;
+        v_run_reason text;
+        v_bootstrap text;
+        v_factory text;
+        v_factory_reason text;
+        v_finish text;
+        v_category text;
+        v_reason text;
+        v_reason_raw text;
+        v_fallback text := 'failed';
+        v_branch text := NULL;
+        v_commit text := NULL;
+      BEGIN
+        SELECT w.*, r.status AS r_status, r.ended_at AS r_ended_at, r.result AS r_result,
+               r.branch AS r_branch, r.sha AS r_sha,
+               o.bootstrap_state AS o_bootstrap, o.factory_state AS o_factory,
+               o.factory_state_reason AS o_factory_reason, o.finish_option AS o_finish
+          INTO wi
+          FROM work_items w
+          LEFT JOIN runs r ON r.id = w.run_id
+          LEFT JOIN run_orchestration o ON o.run_id = w.run_id
+         WHERE w.id = p_work_item_id;
+        IF NOT FOUND THEN
+          RETURN NULL;
+        END IF;
+
+        IF wi.run_id IS NOT NULL THEN
+          SELECT pr.id, pr.run_id, pr.repository_id, pr.pr_number, pr.pr_url,
+                 pr.branch, pr.head_sha, pr.candidate_hash, pr.verified_at
+            INTO v_pub_id, v_pub_run_id, v_pub_repository_id, v_pub_pr_number,
+                 v_pub_pr_url, v_pub_branch, v_pub_head_sha, v_pub_candidate_hash,
+                 v_pub_verified_at
+            FROM publication_receipts pr
+           WHERE pr.run_id = wi.run_id
+             AND pr.repository_id = wi.repository_id
+             AND lower(pr.repository_owner) = lower(wi.repository_owner)
+             AND lower(pr.repository_name) = lower(wi.repository_name)
+             AND pr.verification_source = 'github_api'
+             AND pr.pr_state = 'open'
+             AND pr.pr_url LIKE 'https://%'
+             AND (
+               wi.publication_ref IS NULL OR (
+                 pr.id::text = COALESCE(wi.publication_ref->>'receiptId', '') AND
+                 pr.branch = COALESCE(wi.publication_ref->>'branch', '') AND
+                 pr.head_sha = COALESCE(wi.publication_ref->>'headSha', '')
+               )
+             )
+           ORDER BY pr.verified_at DESC, pr.id DESC
+           LIMIT 1;
+          IF FOUND THEN
+            v_has_pub := true;
+            v_branch := v_pub_branch;
+            v_commit := v_pub_head_sha;
+          END IF;
+          SELECT EXISTS(
+            SELECT 1 FROM publication_requests pq
+             WHERE pq.run_id = wi.run_id AND pq.status = 'failed'
+          ) INTO req_failed;
+        END IF;
+
+        v_run_ended := wi.run_id IS NOT NULL AND wi.r_ended_at IS NOT NULL;
+        v_has_result := wi.run_id IS NOT NULL AND wi.r_result IS NOT NULL;
+        v_run_status := wi.r_status;
+        v_run_reason := COALESCE(NULLIF(wi.r_result->>'reason', ''), wi.run_reason);
+        v_bootstrap := wi.o_bootstrap;
+        v_factory := wi.o_factory;
+        v_factory_reason := wi.o_factory_reason;
+        v_finish := COALESCE(wi.o_finish, wi.r_result->>'finishOption');
+
+        IF wi.state = 'failed' THEN
+          v_category := 'failed';
+          IF v_run_ended AND v_run_status = 'failed' THEN
+            v_reason_raw := v_run_reason;
+          ELSE
+            v_reason_raw := COALESCE(wi.last_error_code, v_factory_reason, v_run_reason);
+          END IF;
+          v_fallback := 'failed';
+        ELSIF wi.state = 'cancelled' THEN
+          v_category := 'cancelled';
+          v_reason_raw := wi.last_error_code;
+          v_fallback := 'cancelled';
+        ELSIF wi.state = 'checkpointed' THEN
+          v_category := 'checkpointed';
+          v_reason_raw := 'checkpointed';
+          v_fallback := 'checkpointed';
+        ELSIF v_has_pub AND wi.run_id IS NOT NULL THEN
+          v_category := 'in_review';
+          v_reason_raw := 'verified_pr';
+          v_fallback := 'verified_pr';
+        ELSIF wi.state = 'queued' THEN
+          v_category := 'queued';
+          v_reason_raw := 'queued';
+          v_fallback := 'queued';
+        ELSIF wi.state = 'dispatching' THEN
+          v_category := 'queued';
+          v_reason_raw := 'queued';
+          v_fallback := 'queued';
+        ELSIF wi.state = 'completed' THEN
+          IF v_finish = 'push_pr' THEN
+            v_category := 'failed';
+            v_reason_raw := 'publication_unverified';
+            v_fallback := 'publication_unverified';
+          ELSE
+            v_category := 'completed';
+            IF v_finish = 'keep_branch' THEN
+              v_reason_raw := 'keep_branch';
+            ELSE
+              v_reason_raw := 'completed';
+            END IF;
+            v_fallback := 'completed';
+            v_branch := wi.r_branch;
+            v_commit := NULLIF(wi.r_result->>'commit', '');
+          END IF;
+        ELSE
+          -- dispatched or other active state
+          IF v_run_status = 'failed'
+             OR v_bootstrap = 'failed'
+             OR v_factory = 'failed'
+             OR req_failed
+             OR v_factory_reason = 'publication_failed' THEN
+            v_category := 'failed';
+            IF v_bootstrap = 'failed' THEN
+              v_reason_raw := 'bootstrap_failed';
+            ELSIF req_failed OR v_factory_reason = 'publication_failed' THEN
+              v_reason_raw := 'publication_failed';
+            ELSIF v_run_ended AND v_run_status = 'failed' THEN
+              v_reason_raw := v_run_reason;
+            ELSE
+              v_reason_raw := COALESCE(wi.last_error_code, v_factory_reason);
+            END IF;
+            v_fallback := 'failed';
+          ELSIF v_run_status = 'checkpointed' THEN
+            v_category := 'checkpointed';
+            v_reason_raw := 'checkpointed';
+            v_fallback := 'checkpointed';
+          ELSIF v_run_ended AND v_run_status = 'cancelled' THEN
+            v_category := 'cancelled';
+            v_reason_raw := 'cancelled';
+            v_fallback := 'cancelled';
+          ELSIF v_run_status = 'waiting_for_input'
+             OR v_factory IN ('waiting_for_human_input', 'waiting_for_approval') THEN
+            v_category := 'waiting_for_human';
+            v_reason_raw := 'waiting_for_human';
+            v_fallback := 'waiting_for_human';
+          ELSIF v_run_ended AND v_has_result AND v_run_status = 'completed' THEN
+            IF v_finish = 'push_pr' THEN
+              v_category := 'failed';
+              v_reason_raw := 'publication_unverified';
+              v_fallback := 'publication_unverified';
+            ELSE
+              v_category := 'completed';
+              IF v_finish = 'keep_branch' THEN
+                v_reason_raw := 'keep_branch';
+              ELSE
+                v_reason_raw := 'completed';
+              END IF;
+              v_fallback := 'completed';
+              v_branch := wi.r_branch;
+              v_commit := NULLIF(wi.r_result->>'commit', '');
+            END IF;
+          ELSE
+            v_category := 'in_progress';
+            v_reason_raw := 'in_progress';
+            v_fallback := 'in_progress';
+          END IF;
+        END IF;
+
+        v_reason := left(regexp_replace(lower(trim(COALESCE(v_reason_raw, v_fallback))), '[^a-z0-9_-]', '_', 'g'), 64);
+        IF v_reason IS NULL OR v_reason = '' THEN
+          v_reason := v_fallback;
+        END IF;
+
+        RETURN jsonb_build_object(
+          'schemaVersion', 1,
+          'category', v_category,
+          'reasonCode', v_reason,
+          'workItemId', wi.id,
+          'siteKey', wi.site_key,
+          'siteUrl', wi.site_url,
+          'issueId', wi.issue_id,
+          'issueKey', wi.issue_key,
+          'projectKey', wi.project_key,
+          'repositoryId', wi.repository_id,
+          'repositoryOwner', wi.repository_owner,
+          'repositoryName', wi.repository_name,
+          'issueRevision', wi.issue_revision,
+          'runId', CASE WHEN v_category = 'queued' THEN NULL ELSE wi.run_id END,
+          'withdrawnAfterDispatch', wi.withdrawn_after_dispatch_at IS NOT NULL,
+          'branch', v_branch,
+          'commit', v_commit,
+          'publication', CASE
+            WHEN v_has_pub THEN jsonb_build_object(
+              'receiptId', v_pub_id,
+              'runId', v_pub_run_id,
+              'repositoryId', v_pub_repository_id,
+              'prNumber', v_pub_pr_number,
+              'prUrl', v_pub_pr_url,
+              'branch', v_pub_branch,
+              'headSha', v_pub_head_sha,
+              'candidateHash', v_pub_candidate_hash,
+              'verifiedAt', v_pub_verified_at
+            )
+            ELSE NULL
+          END
+        );
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_recompute(p_work_item_id uuid)
+      RETURNS void
+      LANGUAGE plpgsql
+      AS $$
+      DECLARE
+        v_desired jsonb;
+        v_row jira_work_item_sync_states%ROWTYPE;
+        v_version bigint;
+      BEGIN
+        v_desired := jira_sync_compute_desired(p_work_item_id);
+        IF v_desired IS NULL THEN
+          RETURN;
+        END IF;
+        SELECT * INTO v_row
+          FROM jira_work_item_sync_states
+         WHERE work_item_id = p_work_item_id
+         FOR UPDATE;
+        IF FOUND THEN
+          IF v_row.desired_snapshot = v_desired THEN
+            RETURN;
+          END IF;
+          v_version := v_row.desired_version + 1;
+          UPDATE jira_work_item_sync_states
+             SET desired_state = v_desired->>'category',
+                 desired_version = v_version,
+                 desired_snapshot = v_desired,
+                 updated_at = now()
+           WHERE work_item_id = p_work_item_id;
+        ELSE
+          v_version := 1;
+          INSERT INTO jira_work_item_sync_states
+            (work_item_id, site_key, desired_state, desired_version, desired_snapshot)
+          VALUES
+            (p_work_item_id, v_desired->>'siteKey', v_desired->>'category', v_version, v_desired);
+        END IF;
+
+        UPDATE jira_outbox_operations
+           SET state = 'superseded', updated_at = now()
+         WHERE work_item_id = p_work_item_id
+           AND state = 'pending'
+           AND desired_version < v_version;
+
+        INSERT INTO jira_outbox_operations
+          (id, site_key, work_item_id, run_id, issue_id, issue_key, project_key,
+           operation_kind, desired_state, desired_version, dedupe_key, payload, payload_hash)
+        VALUES
+          (gen_random_uuid(), v_desired->>'siteKey', p_work_item_id,
+           NULLIF(v_desired->>'runId', '')::uuid,
+           v_desired->>'issueId', v_desired->>'issueKey', v_desired->>'projectKey',
+           'state_sync', v_desired->>'category', v_version,
+           format('jira-state-sync:%s:v%s', p_work_item_id, v_version),
+           v_desired,
+           encode(sha256(convert_to(v_desired::text, 'UTF8')), 'hex'))
+        ON CONFLICT (dedupe_key) DO NOTHING;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_trigger_work_item() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM jira_sync_recompute(NEW.id);
+        RETURN NEW;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_trigger_run() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      DECLARE
+        v_id uuid;
+      BEGIN
+        FOR v_id IN
+          SELECT DISTINCT id FROM work_items
+           WHERE run_id = NEW.id
+              OR (NEW.work_item_id IS NOT NULL AND id = NEW.work_item_id)
+        LOOP
+          PERFORM jira_sync_recompute(v_id);
+        END LOOP;
+        RETURN NEW;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_trigger_run_id_ref() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      DECLARE
+        v_id uuid;
+      BEGIN
+        FOR v_id IN SELECT id FROM work_items WHERE run_id = NEW.run_id LOOP
+          PERFORM jira_sync_recompute(v_id);
+        END LOOP;
+        RETURN NEW;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_trigger_publication_request() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      DECLARE
+        v_id uuid;
+      BEGIN
+        IF TG_OP = 'UPDATE' AND OLD.status IS NOT DISTINCT FROM NEW.status THEN
+          RETURN NEW;
+        END IF;
+        FOR v_id IN SELECT id FROM work_items WHERE run_id = NEW.run_id LOOP
+          PERFORM jira_sync_recompute(v_id);
+        END LOOP;
+        RETURN NEW;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION jira_sync_trigger_checkpoint() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      DECLARE
+        v_id uuid;
+      BEGIN
+        FOR v_id IN SELECT id FROM work_items WHERE run_id = NEW.source_run_id LOOP
+          PERFORM jira_sync_recompute(v_id);
+        END LOOP;
+        RETURN NEW;
+      END;
+      $$;
+
+      DROP TRIGGER IF EXISTS jira_sync_work_items_trigger ON work_items;
+      CREATE TRIGGER jira_sync_work_items_trigger
+        AFTER INSERT OR UPDATE OF state, active, run_id, dispatch_request_id,
+          withdrawn_after_dispatch_at, publication_ref, last_error_code,
+          run_status, run_reason, closed_at, cancelled_at
+        ON work_items
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_work_item();
+
+      DROP TRIGGER IF EXISTS jira_sync_runs_trigger ON runs;
+      CREATE TRIGGER jira_sync_runs_trigger
+        AFTER INSERT OR UPDATE OF status, ended_at, result, pull_request, branch, sha, work_item_id
+        ON runs
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_run();
+
+      DROP TRIGGER IF EXISTS jira_sync_orchestration_trigger ON run_orchestration;
+      CREATE TRIGGER jira_sync_orchestration_trigger
+        AFTER INSERT OR UPDATE OF bootstrap_state, bootstrap_error, factory_state,
+          factory_state_reason, finish_decision_state, finish_option, publication_state,
+          design_approval_state, plan_approval_state, execution_state, review_state,
+          verification_state, verification_failures
+        ON run_orchestration
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_run_id_ref();
+
+      DROP TRIGGER IF EXISTS jira_sync_publication_receipts_trigger ON publication_receipts;
+      CREATE TRIGGER jira_sync_publication_receipts_trigger
+        AFTER INSERT ON publication_receipts
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_run_id_ref();
+
+      DROP TRIGGER IF EXISTS jira_sync_publication_requests_trigger ON publication_requests;
+      CREATE TRIGGER jira_sync_publication_requests_trigger
+        AFTER INSERT OR UPDATE OF status, run_id
+        ON publication_requests
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_publication_request();
+
+      DROP TRIGGER IF EXISTS jira_sync_checkpoints_trigger ON checkpoints;
+      CREATE TRIGGER jira_sync_checkpoints_trigger
+        AFTER INSERT OR UPDATE OF status
+        ON checkpoints
+        FOR EACH ROW EXECUTE FUNCTION jira_sync_trigger_checkpoint();
+
+      DO $$
+      DECLARE
+        r record;
+      BEGIN
+        FOR r IN SELECT id FROM work_items ORDER BY created_at ASC LOOP
+          PERFORM jira_sync_recompute(r.id);
+        END LOOP;
+      END;
+      $$;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

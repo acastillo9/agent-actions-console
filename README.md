@@ -15,9 +15,12 @@ fixed control-plane Publisher App after candidate-bound one-shot approval, with 
 PR verification and verified receipts (the agent Actions job stays read-only; auto-merge remains
 forbidden). Plan 3 adds signed Jira Cloud webhook intake, authenticated current-issue policy and
 exact project-to-repository mapping, durable work-item correlation/dedupe, bounded capacity-aware
-dispatch scheduling, JQL reconciliation, and per-run workflow concurrency; outbound Jira status
-sync is deferred to Plan 4. Production is a containerized single-node
-deployment behind TLS; multi-instance HA is out of scope. See
+dispatch scheduling, JQL reconciliation, and per-run workflow concurrency. Plan 4 adds the
+transactional Jira lifecycle outbox and safe writes: durable factory state maps to configured Jira
+statuses/comments with markers/idempotency, retries/dead-letter/admin retry, loop prevention, staged
+`JIRA_DRY_RUN`/`JIRA_SYNC_MODE` rollout, console sync visibility, and only independently verified
+GitHub publication receipts move issues to In Review (never auto-merge or Done). Production is a
+containerized single-node deployment behind TLS; multi-instance HA is out of scope. See
 [docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md),
 [docs/operations.md](docs/operations.md), and
 [docs/verification/phase-4.md](docs/verification/phase-4.md).
@@ -103,7 +106,7 @@ What the suites cover:
   revocation, OAuth session/state/rotation/permission cache, encrypted artifact store/key rotation,
   central redaction, append-only audit/retention purge; publication candidate/approval/upload/
   fixed-publisher/PR recovery/conflict/redaction/finalization tests; Jira config/ADF/client/
-  webhook unit tests and migration/retention tests.
+  webhook/sync-mapping unit tests, outbox/retry/config tests, and migration/retention tests.
 - `apps/web/src/**/*.test.ts(x)`: reducer idempotence/delta/replay, dialogs, composer, text-only
   render safety, workflow/approval/finish/task/review/verification/diff views, XSS/remote image
   safety, CheckpointCard/NewRun/Login UI.
@@ -123,13 +126,19 @@ What the suites cover:
   signed Jira ingress/current-issue policy/spoof rejection, exact mapping/objective bounds, durable
   work-item dedupe/reentry, capacity/rate retries, withdrawals, concurrent deliveries/multi-server
   leases, JQL reconciliation/restart recovery, retention, and no secret/content leaks using local
-  fake Jira/GitHub and fake Pi.
+  fake Jira/GitHub and fake Pi; `jira-lifecycle.test.ts` covering transactional outbox/triggers,
+  durable-state mapping, waiting/approved/verified-PR end-to-end path, uncertain retry/idempotency,
+  Retry-After/permanent-vs-retry/dead-letter/admin retry, dry-run/staged rollout/restart recovery,
+  Ready withdrawal/cancel/checkpoint/keep-branch/failure/unverified/publication-failure negatives,
+  service-account loop prevention, and no credential/raw-content leaks.
 - `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/
   Superpowers, contents read + id-token write only, no static runner token, no input/secret shell
   interpolation, bounded artifact upload, no agent-side push/PR or publisher credentials
   (only the separate fixed control-plane publisher may publish after approval).
 - `apps/web/e2e/`: Phase 1 loopback console, Phase 2 control plane login/run list/detail/replay/
-  completion/logout, Phase 3 dashboard full workflow.
+  completion/logout, Phase 3 dashboard full workflow, and Plan 4 Jira-linked list/detail with
+  waiting/sync/dead-letter/verified-PR visibility, lookup filter, OAuth viewer/admin
+  authorization, and admin dead-letter retry.
 
 ## Production deployment (reference)
 
@@ -169,14 +178,21 @@ Configure:
 - **Retention:** default 30 days ended runs/events/checkpoints/artifact blobs, 365 days append-only
   audit metadata, and 365 days inactive Jira work items/closed dispatch requests (processed Jira
   receipts follow run retention); schedule `node apps/control-plane/dist/cli.js --retention-cleanup`.
-- **Jira Cloud intake (optional, disabled by default):** `JIRA_ENABLED=true` requires an HTTPS
-  Jira site, webhook secret, read-only service-account email/API token, exact Ready status
-  identity, allowed issue types/optional actor allowlist, and exact
+- **Jira Cloud intake and lifecycle sync (optional, disabled by default):** `JIRA_ENABLED=true`
+  requires an HTTPS Jira site, webhook secret, service-account email/API token with read+issue
+  transition/comment rights for mapped projects, exact Ready status identity, allowed issue
+  types/optional actor allowlist, and exact
   `JIRA_PROJECT_MAPPINGS=PROJECT=owner/name|baseRef|model|executionMode|acceptanceFieldId` entries
   resolving to allowlisted repositories with immutable ids, configured workflow refs/models,
-  `automatic + factory_v1`, and typed work-item/intake/scheduler behavior. See
-  [docs/deployment/jira-setup.md](docs/deployment/jira-setup.md). Plan 3 has no outbound Jira
-  transitions; Plan 4 owns status sync/outbox.
+  `automatic + factory_v1`, and typed work-item/intake/scheduler behavior. Staged rollout controls:
+  `JIRA_DRY_RUN=true` validates intake with no work items/GitHub dispatch/Jira writes;
+  `JIRA_SYNC_MODE=disabled|dry_run|enabled` with `JIRA_SYNC_TARGETS` per-category status/status-id/
+  transition-id policy (production fails closed when sync is enabled without complete targets).
+  Durable-state-to-Jira synchronization runs through the transactional PostgreSQL outbox with
+  bounded marker-deduplicated comments/transitions, retries/dead-letter visibility/admin retry,
+  and only a correlated verified GitHub publication receipt can move an issue to In Review; it
+  never auto-merges or marks Done. See [docs/deployment/jira-setup.md](docs/deployment/jira-setup.md)
+  and [docs/verification/jira-software-factory.md](docs/verification/jira-software-factory.md).
 - **Backups:** `scripts/ops/backup.sh` (PostgreSQL `pg_dump` + encrypted artifact volume) and
   `scripts/ops/restore.sh <dir>`.
 

@@ -66,6 +66,12 @@ same strict configuration as the server and requires an already-migrated databas
 
 - Deletes ended runs, events, commands, checkpoint rows, and encrypted artifact blobs older than
   `RUN_RETENTION_DAYS` (default 30). Runs without `ended_at` are never deleted.
+- Deletes processed Jira webhook receipts after run retention; clears terminal Jira outbox payloads
+  after run retention while preserving dedupe key/payload hash/externally verified transition or
+  comment metadata.
+- Deletes inactive Jira work items, their sync state, and closed dispatch requests older than
+  `WORK_ITEM_RETENTION_DAYS` (default 365); active work is preserved and meaningful outbox rows are
+  removed only with the linked aged work item.
 - Purges audit rows older than `AUDIT_RETENTION_DAYS` (default 365).
 - Prunes expired operator sessions, OAuth states, runner sessions, and OIDC replay rows.
 - Writes a content-free `retention_cleanup` audit summary and prints JSON counts.
@@ -105,6 +111,9 @@ makes those artifacts unreadable; this is fail-closed, not silently skipped.
 | GitHub App private key | Rotate the App private key in GitHub, update `GITHUB_APP_PRIVATE_KEY`, redeploy, and review dispatch/cancel audit records. |
 | OAuth client secret | Rotate in GitHub, update `GITHUB_OAUTH_CLIENT_SECRET`, redeploy, and revoke sessions. |
 | Model provider credential (`PI_AUTH_JSON`) | Rotate with the provider, update the repository secret, and review runner output and artifacts. |
+| Jira webhook secret | Create a new secret in the Jira admin webhook and `JIRA_WEBHOOK_SECRET`, redeploy atomically, and verify old signatures are rejected. |
+| Jira API token / service account | Rotate the API token in Atlassian and `JIRA_API_TOKEN`, redeploy, verify sync resumes; inspect dead-letter/audit correlation and retry dead-letter operations after credentials are valid. |
+| GitHub Publisher App / OAuth secret | Rotate in GitHub, update `GITHUB_PUBLISHER_APP_PRIVATE_KEY` / `GITHUB_OAUTH_CLIENT_SECRET`, redeploy, and review publication/audit records; existing verified receipts remain authoritative linkage. |
 
 Removing a user's repository access also denies new actions within the permission-cache bound;
 revoke their session explicitly for immediate cut-off.
