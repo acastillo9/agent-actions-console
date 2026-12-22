@@ -13,7 +13,10 @@ store, and safe-boundary cross-run checkpoint/resume. Plan 1 adds automatic fact
 `factory_v1` completion policy; Plan 2 adds secure hosted GitHub PR publication through a separate
 fixed control-plane Publisher App after candidate-bound one-shot approval, with independent GitHub
 PR verification and verified receipts (the agent Actions job stays read-only; auto-merge remains
-forbidden). Production is a containerized single-node
+forbidden). Plan 3 adds signed Jira Cloud webhook intake, authenticated current-issue policy and
+exact project-to-repository mapping, durable work-item correlation/dedupe, bounded capacity-aware
+dispatch scheduling, JQL reconciliation, and per-run workflow concurrency; outbound Jira status
+sync is deferred to Plan 4. Production is a containerized single-node
 deployment behind TLS; multi-instance HA is out of scope. See
 [docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md),
 [docs/operations.md](docs/operations.md), and
@@ -99,7 +102,8 @@ What the suites cover:
   tests for production fail-closed config, OIDC signature/claims/substitution/replay/session
   revocation, OAuth session/state/rotation/permission cache, encrypted artifact store/key rotation,
   central redaction, append-only audit/retention purge; publication candidate/approval/upload/
-  fixed-publisher/PR recovery/conflict/redaction/finalization tests.
+  fixed-publisher/PR recovery/conflict/redaction/finalization tests; Jira config/ADF/client/
+  webhook unit tests and migration/retention tests.
 - `apps/web/src/**/*.test.ts(x)`: reducer idempotence/delta/replay, dialogs, composer, text-only
   render safety, workflow/approval/finish/task/review/verification/diff views, XSS/remote image
   safety, CheckpointCard/NewRun/Login UI.
@@ -115,7 +119,11 @@ What the suites cover:
   once-only answer delivery, lineage/immutable history, no repeated side effects or publication
   replay, and end-to-end deadline/awaiting-human timeouts; `publication.test.ts` covering
   candidate-bound approval, fixed publisher push/PR verification, keep-branch non-publishing,
-  changed-candidate failure, and token/bundle non-leak boundaries.
+  changed-candidate failure, and token/bundle non-leak boundaries; `jira-intake.test.ts` covering
+  signed Jira ingress/current-issue policy/spoof rejection, exact mapping/objective bounds, durable
+  work-item dedupe/reentry, capacity/rate retries, withdrawals, concurrent deliveries/multi-server
+  leases, JQL reconciliation/restart recovery, retention, and no secret/content leaks using local
+  fake Jira/GitHub and fake Pi.
 - `tests/static/`: workflow_dispatch-only input validation, pinned actions/Node/pnpm/Pi/
   Superpowers, contents read + id-token write only, no static runner token, no input/secret shell
   interpolation, bounded artifact upload, no agent-side push/PR or publisher credentials
@@ -159,7 +167,16 @@ Configure:
 - **Encrypted artifact store:** `ARTIFACT_ENCRYPTION_KEY` (32-byte base64/hex), optional previous
   keys for rotation; app-level AES-256-GCM for checkpoint session JSONL/Git/untracked artifacts.
 - **Retention:** default 30 days ended runs/events/checkpoints/artifact blobs, 365 days append-only
-  audit metadata; schedule `node apps/control-plane/dist/cli.js --retention-cleanup`.
+  audit metadata, and 365 days inactive Jira work items/closed dispatch requests (processed Jira
+  receipts follow run retention); schedule `node apps/control-plane/dist/cli.js --retention-cleanup`.
+- **Jira Cloud intake (optional, disabled by default):** `JIRA_ENABLED=true` requires an HTTPS
+  Jira site, webhook secret, read-only service-account email/API token, exact Ready status
+  identity, allowed issue types/optional actor allowlist, and exact
+  `JIRA_PROJECT_MAPPINGS=PROJECT=owner/name|baseRef|model|executionMode|acceptanceFieldId` entries
+  resolving to allowlisted repositories with immutable ids, configured workflow refs/models,
+  `automatic + factory_v1`, and typed work-item/intake/scheduler behavior. See
+  [docs/deployment/jira-setup.md](docs/deployment/jira-setup.md). Plan 3 has no outbound Jira
+  transitions; Plan 4 owns status sync/outbox.
 - **Backups:** `scripts/ops/backup.sh` (PostgreSQL `pg_dump` + encrypted artifact volume) and
   `scripts/ops/restore.sh <dir>`.
 

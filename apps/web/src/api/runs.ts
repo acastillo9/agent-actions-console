@@ -10,6 +10,7 @@ import {
   type RunFinalizedPayload,
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
+  type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
@@ -56,6 +57,7 @@ export interface RunSummary {
   factoryState?: FactoryState;
   factoryStateReason?: string | null;
   finishOption?: FinishOptionId | null;
+  source?: RunSourceRef;
 }
 
 export interface RunDetail extends RunSummary {

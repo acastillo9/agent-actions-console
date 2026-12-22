@@ -159,6 +159,21 @@ tokens, keys, and database URLs.
 | `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher API endpoint override (HTTPS except loopback fixtures) |
 | `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Bounded single-node publisher worker concurrency, DB lease, Git/API timeout, attempt retry bound |
 | `PUBLISHER_TEMP_DIR` | OS temp dir | Isolated per-attempt publisher Git workdirs (bounded/cleaned; crash orphans require operator cleanup) |
+| `JIRA_ENABLED` | `false` | Feature-disabled-by-default signed Jira Cloud intake; production fails closed when enabled with incomplete/insecure config |
+| `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Site identifier and base URL (HTTPS required for non-loopback) |
+| `JIRA_WEBHOOK_SECRET` | required when enabled | HMAC-SHA256 webhook secret (`X-Hub-Signature: sha256=...` over raw bytes); never logged |
+| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` | required when enabled | Dedicated read-only Jira service-account credential; never logged/returned/audited |
+| `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | required/optional | Exact Ready status name and optional numeric status id |
+| `JIRA_ALLOWED_ISSUE_TYPES` / `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | `Task,Story,Bug` / empty | Allowed issue types and optional exact actor account-id allowlist (service account always ignored) |
+| `JIRA_PROJECT_MAPPINGS` | required when enabled | Exact comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; allowlisted immutable repository id + configured workflow ref/model + `automatic + factory_v1` |
+| `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Bounded raw webhook body, Jira API timeout, and response size |
+| `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded content conversion; missing/oversized acceptance criteria or oversized objective reject with typed outcomes |
+| `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Bounded work-item queue limits |
+| `JIRA_MAX_DISPATCHES_PER_HOUR` | `20` | Separate Jira machine-actor (`jira:<site_key>`) dispatch quota |
+| `JIRA_SCHEDULER_CONCURRENCY` / `JIRA_SCHEDULER_LEASE_MS` / `JIRA_SCHEDULER_INTERVAL_MS` | `2` / `30000` / `1000` | Bounded scheduler worker concurrency, DB lease, poll interval |
+| `JIRA_RETRY_BASE_DELAY_MS` / `JIRA_RETRY_MAX_DELAY_MS` / `JIRA_MAX_DISPATCH_ATTEMPTS` / `JIRA_MAX_INTAKE_ATTEMPTS` | `1000` / `300000` / `20` / `5` | Bounded backoff/jitter and retry budgets; terminal failures never auto-requeue |
+| `JIRA_RECONCILE_INTERVAL_MS` / `JIRA_RECONCILE_LIMIT` | `60000` / `25` | Bounded Ready-JQL/active-item reconciliation |
+| `WORK_ITEM_RETENTION_DAYS` | `365` | Inactive Jira work-item/closed dispatch-request retention after raw run history may be purged; active work preserved |
 | `ALLOWED_REPOSITORIES` | required production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty |
 | `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries; only `.github/workflows/superpowers-agent.yml` may dispatch |
 | `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume |
@@ -166,11 +181,11 @@ tokens, keys, and database URLs.
 | `ARTIFACT_STORE_DIR` | required production | Private encrypted local artifact directory (Compose `/var/lib/aac/artifacts`) |
 | `ARTIFACT_ENCRYPTION_KEY` | required production | 32-byte base64 or 64-hex AES-256-GCM active key |
 | `ARTIFACT_ENCRYPTION_PREVIOUS_KEYS` | empty | Comma-separated previous 32-byte keys for read-during-rotation |
-| `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` | `30` / `365` | Ended runs/events/commands/checkpoints/artifact blobs; append-only audit metadata |
+| `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` / `WORK_ITEM_RETENTION_DAYS` | `30` / `365` / `365` | Ended runs/events/commands/checkpoints/artifact blobs; append-only audit metadata; inactive Jira work items/closed dispatch requests (active preserved) |
 | `PERMISSION_CACHE_TTL_MS` | `60000` | Removed repository access denied within bound; max `300000` |
 | `SESSION_TTL_MS` / `OAUTH_STATE_TTL_MS` | 12h / 10m | Browser session and single-use OAuth state lifetimes |
 | `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Short-lived OIDC-exchanged runner sessions and finalization revocation grace |
-| `DISPATCH_TIMEOUT_MS` | `120000` | Pending browser dispatch timeout -> `failed/dispatch_timeout` |
+| `DISPATCH_TIMEOUT_MS` | `600000` | Pending GitHub-dispatched run missing its runner -> `failed/dispatch_timeout`; control-plane Jira queue wait is not counted |
 | `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency/rate limits |
 | `MAX_OPERATOR_MESSAGES_PER_WINDOW` / `MAX_RUNNER_FRAMES_PER_WINDOW` / `RATE_LIMIT_WINDOW_MS` | `120` / `300` / `1000` | Per-connection flood protection |
 | `MAX_EVENTS_PER_RUN` | `100000` | Persisted event limit; overflow closes runner with `OVERLOADED` |
@@ -208,7 +223,9 @@ tokens, keys, and database URLs.
   only the fixed workflow dispatch endpoint and Actions cancel endpoint with validated inputs
   (`target_ref`, bounded objective, allowlisted model, execution mode, resume source, optional
   pending answer) plus `control_plane_run_id`. Duplicate idempotency keys dispatch at most once;
-  missing runners time out. Cancellation is admin-only, audited, and distinct from RPC `abort`.
+  queued control-plane work is not timed out, and GitHub-dispatched runs missing their runner time
+  out after `DISPATCH_TIMEOUT_MS` (default 600000). Cancellation is admin-only, audited, and
+  distinct from RPC `abort`.
 - **Publisher App (hosted GitHub PR publication, optional/disabled by default):** Configure a
   *separate* GitHub App installed only on exact allowlisted repositories with repository permissions
   `contents: write` + `pull-requests: write` (and metadata read; no Actions/Admin/Checks write). Set
@@ -235,13 +252,18 @@ tokens, keys, and database URLs.
   automated Phase 4 drill performs `pg_dump`/`pg_restore` into a fresh disposable database, copies
   the encrypted artifact tree, and verifies run/events/audit and artifact decryption.
 - **Retention cleanup:** Run `node apps/control-plane/dist/cli.js --retention-cleanup` in the
-  control-plane environment/container on a schedule (for example daily). It deletes ended runs,
+  control plane environment/container on a schedule (for example daily). It deletes ended runs,
   events, commands, checkpoint rows, publication request/artifact/receipt metadata (cascading with
   the run), and encrypted artifact blobs (checkpoint + `publications/<requestId>/candidate.bundle`)
   older than `RUN_RETENTION_DAYS` (default 30; active runs with no `ended_at` are never deleted),
+  deletes processed Jira receipts after run retention, inactive Jira work items and closed dispatch
+  requests older than `WORK_ITEM_RETENTION_DAYS` (default 365; active work is never deleted, and
+  minimal issue/transition/run/verified-publication linkage remains during that documented window),
   purges audit rows older than `AUDIT_RETENTION_DAYS` (default 365), prunes expired operator/runner
   sessions/OAuth states/OIDC replay rows, writes a content-free `retention_cleanup` audit summary,
-  and prints JSON counts. Publisher temp workdirs are removed after each attempt; check
+  and prints JSON counts. Work items clear temporary objective text after run linkage so raw issue
+  content follows run retention; Plan 4 outbound status sync must treat the retained work-item/
+  publication linkage as the anti-duplicate/outbound reference. Publisher temp workdirs are removed after each attempt; check
   `PUBLISHER_TEMP_DIR` for crash orphans if the control plane was killed mid-attempt.
   GitHub Actions artifact uploads retain the existing separate 7-day retention.
 - **Artifact key rotation:** Generate a new 32-byte key, set `ARTIFACT_ENCRYPTION_KEY` to it and
@@ -329,8 +351,11 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   trigger rejects UPDATE/DELETE), and `schema_migrations`. Migration 3 adds `run_orchestration`
   (one-to-one policy/bootstrap/factory gate state, backfilled manual/legacy), durable
   `run_approval_records` (decision/choice/actor role/correlation/revision), `run_verification_exceptions`
-  (authorized host-recorded exceptions), and command sender actor columns. Migrations run under an
-  advisory lock and are idempotent.
+  (authorized host-recorded exceptions), and command sender actor columns. Migration 5 adds
+  `runs.work_item_id`, `dispatch_requests` `retrying` state support, `jira_webhook_receipts` (bounded
+  webhook/reconciliation inbox and delivery dedupe), and `work_items` (server-derived Jira identity/
+  mapping/state/retry/lease/run/publication linkage). Migrations run under an advisory lock and are
+  idempotent.
 - Runner events are bounded/validated, centrally redacted deterministically, persisted
   transactionally with run/command state updates, acknowledged, then broadcast. Duplicate
   sequence same-hash retry is idempotent; conflicting/gap/oversized/over-limit events are rejected
@@ -529,6 +554,34 @@ endpoints; restore/download follow the same boundary.
   successful publication and later Jira In Review sync. Agent-reported PR URLs in workflow
   projections are explicitly `reported`/unverified and never sufficient.
 
+## Protected Jira request execution (Plan 3)
+
+The trusted workflow remains `workflow_dispatch`-only; browser/Jira cannot select arbitrary
+workflow YAML. `POST /api/integrations/jira/webhook` is the only Jira ingress route; operator routes
+remain session/role-authorized. See [Jira Cloud intake setup](/deployment/jira-setup) and
+[Plan 3 verification](/verification/jira-intake) for config, Ready policy, setup, webhook/JQL,
+withdrawal, reconciliation, retention, and Plan 4 interface details.
+
+- **Webhook/setup:** signed `jira:issue_updated` admin webhook to
+  `https://<console>/api/integrations/jira/webhook` with `X-Hub-Signature: sha256=...` and bounded
+  unique `X-Atlassian-Webhook-Identifier`; Jira workflow restricts Ready transitions to an
+  authorized group; service account is read-only and excluded from Ready transitions to avoid loops.
+- **Failure semantics:** temporary DB/Jira/GitHub/capacity/rate failures retry with bounded backoff;
+  permanent validation/auth failures and retry exhaustion become terminal typed outcomes; failures
+  never auto-requeue. Old deliveries/stale revisions cannot create attempts; reentry needs a newer
+  Ready transition and revision after terminal work. Ready withdrawal before dispatch cancels queued
+  work; after dispatch it is recorded only and requires explicit admin cancellation. Do not edit
+  work-item/run correlation rows manually; use `GET /api/runs`, run events, admin audit, and
+  content-free metrics to diagnose.
+- **Workflow concurrency:** the agent workflow concurrency group is per validated
+  `control_plane_run_id` (falling back to `github.run_id`) with `cancel-in-progress: false`;
+  control-plane quotas govern capacity. Queued Jira work without a pending run is not subject to
+  `DISPATCH_TIMEOUT_MS` (default 600000); that timeout only covers GitHub-dispatched runs missing
+  their runner.
+- **Plan 4 handoff:** outbound Jira status sync must use `work_items` state/run linkage/publication
+  reference (verified `publication_receipts` only, never reported PR links) and a transactional
+  outbox; Plan 3 performs no Jira writes/transitions.
+
 ## GitHub Actions workflow
 
 `.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only on a trusted same-repository
@@ -537,7 +590,11 @@ ref. Inputs are validated: same-repository `target_ref` (branch/tag/commit SHA),
 `subagent`), validated `start_mode` (`manual`/`automatic`, default `manual`) and
 `supervision_policy` (`legacy`/`factory_v1`, default `legacy`), and optional UUID-or-empty
 `control_plane_run_id`/`resume_from_run_id` correlation. Raw bridge commands, shell inputs, install
-scripts, arbitrary workflows, and fork refs are not accepted.
+scripts, arbitrary workflows, and fork refs are not accepted. Workflow concurrency is a unique
+per-run group from validated `control_plane_run_id` (falling back to `github.run_id`) with
+`cancel-in-progress: false`; repository/Jira quotas govern capacity. `DISPATCH_TIMEOUT_MS` defaults
+to 600000 and applies only to GitHub-dispatched runs missing a runner, not queued control-plane
+Jira work.
 
 Repository configuration:
 

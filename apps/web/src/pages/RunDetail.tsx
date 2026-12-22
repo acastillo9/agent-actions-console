@@ -231,6 +231,20 @@ export function RunDetail({
               resumed from {runRecord.resumeFromRunId}
             </span>
           ) : null}
+          {runRecord.source ? (
+            <span className="muted" data-testid="run-source">
+              Jira:{" "}
+              {runRecord.source.issueUrl.startsWith("https://") ? (
+                <a href={runRecord.source.issueUrl} target="_blank" rel="noreferrer">
+                  {runRecord.source.issueKey}
+                </a>
+              ) : (
+                runRecord.source.issueKey
+              )}
+              {" · "}
+              {runRecord.source.siteKey} · source state: {runRecord.source.state}
+            </span>
+          ) : null}
           {canAdmin ? (
             <>
               <button

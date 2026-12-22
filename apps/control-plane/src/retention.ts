@@ -15,10 +15,14 @@ export interface RetentionCleanupResult {
   deletedCheckpoints: number;
   deletedArtifactFiles: number;
   deletedAuditRecords: number;
+  deletedWorkItems: number;
+  deletedJiraReceipts: number;
+  deletedDispatchRequests: number;
   prunedSessions: number;
   prunedOidcReplays: number;
   runCutoff: string;
   auditCutoff: string;
+  workItemCutoff: string;
 }
 
 export interface RetentionDeps {
@@ -39,8 +43,10 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
   const nowMs = (deps.now ?? Date.now)();
   const runCutoffMs = nowMs - deps.config.runRetentionDays * 24 * 60 * 60 * 1000;
   const auditCutoffMs = nowMs - deps.config.auditRetentionDays * 24 * 60 * 60 * 1000;
+  const workItemCutoffMs = nowMs - deps.config.workItemRetentionDays * 24 * 60 * 60 * 1000;
   const runCutoff = new Date(runCutoffMs).toISOString();
   const auditCutoff = new Date(auditCutoffMs).toISOString();
+  const workItemCutoff = new Date(workItemCutoffMs).toISOString();
   const nowIso = new Date(nowMs).toISOString();
 
   const checkpoints = new CheckpointsRepository(deps.pool);
@@ -79,6 +85,9 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
 
   let deletedRuns = 0;
   let deletedCheckpoints = 0;
+  let deletedWorkItems = 0;
+  let deletedJiraReceipts = 0;
+  let deletedDispatchRequests = 0;
   await withTransaction(deps.pool, async (client) => {
     for (const checkpointId of checkpointIds) {
       const existing = await client.query("SELECT id FROM checkpoints WHERE id = $1", [checkpointId]);
@@ -90,6 +99,27 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
       const result = await client.query("DELETE FROM runs WHERE id = $1", [runId]);
       deletedRuns += result.rowCount ?? 0;
     }
+    const receipts = await client.query(
+      `DELETE FROM jira_webhook_receipts
+       WHERE state IN ('completed','ignored','rejected','superseded')
+         AND COALESCE(processed_at, updated_at) < $1`,
+      [runCutoff],
+    );
+    deletedJiraReceipts = receipts.rowCount ?? 0;
+    const workItems = await client.query(
+      `DELETE FROM work_items
+       WHERE active = false
+         AND COALESCE(closed_at, updated_at) < $1`,
+      [workItemCutoff],
+    );
+    deletedWorkItems = workItems.rowCount ?? 0;
+    const dispatches = await client.query(
+      `DELETE FROM dispatch_requests
+       WHERE state IN ('dispatched','failed','cancelled')
+         AND updated_at < $1`,
+      [workItemCutoff],
+    );
+    deletedDispatchRequests = dispatches.rowCount ?? 0;
   });
 
   const deletedAuditRecords = await deps.audit.purgeOlderThan(auditCutoff);
@@ -110,6 +140,9 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
       deletedCheckpoints,
       deletedArtifactFiles,
       deletedAuditRecords,
+      deletedWorkItems,
+      deletedJiraReceipts,
+      deletedDispatchRequests,
       prunedSessions: prunedSessions + prunedRunner,
       prunedOidcReplays,
     },
@@ -120,10 +153,14 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     deletedCheckpoints,
     deletedArtifactFiles,
     deletedAuditRecords,
+    deletedWorkItems,
+    deletedJiraReceipts,
+    deletedDispatchRequests,
     prunedSessions: prunedSessions + prunedRunner,
     prunedOidcReplays,
     runCutoff,
     auditCutoff,
+    workItemCutoff,
   };
 }
 

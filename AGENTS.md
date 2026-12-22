@@ -30,19 +30,21 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   verification reporting tools, explicit approval dialogs, context injection (including
   compaction-surviving `factory_v1` reporting/approval expectations), finish/cleanup safety guard
   (`src/{index,reporting,approvals,context,validation,types}.ts`).
+- `packages/protocol/` also exports `jira.ts` contracts (Jira receipt/work-item states, source refs).
 - `apps/control-plane/` — Fastify control plane (`src/server.ts`), strict env config
   (`src/config.ts`), PostgreSQL migrations/repositories (`src/db`, `src/runs`, `src/events`,
   `src/commands`), GitHub OAuth/OIDC/App clients + session/role/audit/redaction/metrics
   (`src/auth/*`, `src/audit.ts`, `src/redaction.ts`, `src/metrics.ts`), dispatch service
   (`src/dispatch/*`), encrypted artifact store/checkpoints/retention (`src/artifacts/store.ts`,
   `src/checkpoints/*`, `src/retention.ts`), durable factory orchestration/bootstrap/approval/
-  verification-exception service + repository (`src/orchestration/*`), and operator/runner relay
+  verification-exception service + repository (`src/orchestration/*`), signed Jira ingress/client/
+  ADF/work-item repository/scheduler service (`src/jira/*`), and operator/runner relay
   sockets (`src/relay/*`).
 - `apps/web/` — React + Vite UI: run list/detail (`src/pages`), GitHub/token login switch, admin
   `NewRun` (manual/legacy defaults with admin automatic/factory_v1 options), `CheckpointCard`,
   text-only `OrchestrationCard`, publication candidate preview/binding and verified-vs-reported
-  receipt UI in `FinishCard`/`RunResult`, cancel/checkpoint controls, HTTP history client
-  (`src/api/runs.ts`),
+  receipt UI in `FinishCard`/`RunResult`, server-derived Jira source metadata in run list/detail,
+  cancel/checkpoint controls, HTTP history client (`src/api/runs.ts`),
   WebSocket client `src/api/socket.ts`, reducer `src/state/run.ts`, sequencing
   `src/state/sequence.ts`, RunResult, Phase 3 workflow components, preserved local Phase 1 console,
   Playwright e2e in `e2e/`.
@@ -56,18 +58,19 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
   (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario
   tokens for gates/verification/finish variants; fake GitHub adds separate Publisher App keys,
-  permission-scoped tokens, branch/PR state, uncertain failure injection). Publication tests use
-  disposable Git/bare repositories, temporary PostgreSQL, and `tests/integration/publication.test.ts`. `tests/integration/` tests real bridge,
-  control-plane/runner, Phase 3 workflow, Phase 4 security/resume, and `factory-bootstrap` with
-  PostgreSQL; `tests/static/` checks workflow security.
+  permission-scoped tokens, branch/PR state, transient failure injection; `fake-jira.ts` is a local
+  signed-webhook/authenticated Jira API fixture). Publication tests use
+  disposable Git/bare repositories, temporary PostgreSQL, and `tests/integration/publication.test.ts`; `tests/integration/` tests real bridge,
+  control-plane/runner, Phase 3 workflow, Phase 4 security/resume, `factory-bootstrap`, and
+  `jira-intake` with PostgreSQL; `tests/static/` checks workflow security.
 - `docs/` — VitePress documentation site (rooted at `docs/index.md`, with `.vitepress/` config/theme,
   `public/` assets, `guide/`, `console/`, `deployment/`, `reference/`, `development/` guides,
   `tests/docs/` browser smoke suite via root `playwright.docs.config.ts`) plus canonical
   `docs/threat-model.md`, `docs/architecture.md`, `docs/operations.md`,
-  `docs/verification/phase-{1,2,3,4}.md`, `docs/verification/factory-bootstrap.md`, and
-  `docs/verification/secure-publication.md` (confirmed owner decisions + threat boundaries,
-  env/CLI/limits/workflow, acceptance evidence, residual risks, and unexecuted live acceptance
-  runbook).
+  `docs/verification/phase-{1,2,3,4}.md`, `docs/verification/factory-bootstrap.md`,
+  `docs/verification/secure-publication.md`, and `docs/verification/jira-intake.md` (confirmed owner
+  decisions + threat boundaries, env/CLI/limits/workflow, acceptance evidence, residual risks, and
+  unexecuted live acceptance runbook), plus `docs/deployment/jira-setup.md`.
 
 ## Setup and commands
 
@@ -193,13 +196,53 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   or repeat prior push/PR side effects; optional pending answer is delivered at most once after
   verification; old runs are `checkpointed` with immutable history/lineage; live processes cannot
   resume. Local Phase 1 bridge has no checkpoint storage and fails cleanly.
+- Jira Cloud intake (Plan 3) is feature-disabled by default (`JIRA_ENABLED=false`) and production
+  fails closed when enabled with incomplete/insecure HTTPS site/webhook secret/service-account/API
+  token/Ready status/acceptance field/limit/exact project-mapping config; mappings resolve to
+  exact allowlisted repositories with immutable numeric ids + fixed base ref/model/execution mode
+  and `automatic + factory_v1`, rejecting wildcards/duplicates/unknowns/arbitrary URLs/per-issue
+  infrastructure. `POST /api/integrations/jira/webhook` uses bounded raw-body parsing + timing-safe
+  SHA-256 HMAC (`X-Hub-Signature`) + bounded unique `X-Atlassian-Webhook-Identifier` + strict
+  content-type/schema/site policy, persists durable receipts, and returns quickly. Issue payloads
+  are data, never auth/infrastructure; authenticated service-account reads verify current site,
+  immutable issue id/key, exact project mapping, allowed issue type, exact Ready status, latest
+  authenticated Ready transition, and authorized source actor (service account ignored to prevent
+  loops; optional actor allowlist; Jira workflow group restriction remains required). ADF/plain
+  text is bounded without fetching media/attachments/links; required acceptance criteria are never
+  silently truncated; fixed untrusted-content objective template rejects/ignores arbitrary
+  repository/ref/model/workflow/package/shell/setup fields; prompts are JSONL data, never argv/shell.
+  `work_items`/receipts enforce durable site+immutable-issue identity, one active work item/run per
+  issue, one attempt per Ready transition, same-delivery/different-delivery retries reuse outcomes,
+  old deliveries never create attempts, reentry needs newer transition/revision after terminal work
+  (live run/available checkpoint returns existing linkage rather than auto-start/resume), and
+  failure never auto-requeues. A bounded leased oldest-first scheduler reuses fixed
+  DispatchService/App/OIDC pending-run-before-dispatch/`control_plane_run_id` correlation through a
+  narrow internal Jira machine-actor interface (`jira:<site_key>`; never a generic production
+  bearer principal or fake human admin), respecting repository active-run limits, global/project/
+  repository queue bounds, GitHub limits, and a separate Jira hourly quota; capacity/rate/429/
+  transient 5xx/network errors retry with bounded backoff/jitter; permanent validation/auth errors
+  are terminal typed failures. Ready withdrawal before dispatch cancels queued/pending local work;
+  after dispatch it is recorded (`withdrawn_after_dispatch_at`) but never silently cancels live work.
+  Bounded Ready-JQL/active-item reconciliation and restart recovery recover missed events/queued
+  work without duplicates; interrupted uncertain in-flight GitHub dispatches fail explicitly rather
+  than auto-requeue. Workflow concurrency uses per-run validated `control_plane_run_id` with
+  `github.run_id` fallback and `cancel-in-progress: false`; `DISPATCH_TIMEOUT_MS` (default 600000)
+  covers only GitHub-dispatched runs missing a runner, never control-plane queued work. No outbound
+  Jira writes/transitions in Plan 3; Plan 4 must use `work_items`/`JiraRepository`/`RunSourceRef`/
+  `JiraClient`/verified `publication_receipts` for its transactional outbox. Audit (`jira:<site>`)
+  and content-free metrics contain correlation/codes/counts only—no raw issue content, objective
+  text, Jira credentials, or webhook secrets in audit/metrics/logs/unauthorized responses. Prompt
+  injection is not a sandbox; Jira content remains untrusted prompt text.
 - Limits/redaction/retention: frames/events/commands/messages/dialogs/artifacts/checkpoints/
   operator+runner queues/rates/dispatch concurrency are bounded with explicit errors/scoped closes;
   central control-plane redaction of configured secret values/common patterns is deterministic on
   ingest and applied to persisted/broadcast/audit data (best-effort, never claimed complete secret
   detection, never a security boundary); never stream environments or secrets. Content-free
-  metrics only. Retention deletes ended runs/checkpoints/artifacts after 30 days and audit metadata
-  after 365 days (active runs excluded); backups/restore/key rotation are documented/drilled.
+  metrics only. Retention deletes ended runs/checkpoints/artifacts after 30 days, processed Jira
+  receipts after run retention, inactive Jira work items/closed dispatch requests after
+  `WORK_ITEM_RETENTION_DAYS` (default 365, active preserved, minimal server-derived issue/
+  transition/run/verified-publication linkage kept after raw run purge), and audit metadata after
+  365 days (active runs excluded); backups/restore/key rotation are documented/drilled.
 - Rendering safety: agent output is rendered as text only; ESLint rejects
   `dangerouslySetInnerHTML`/`innerHTML`. Do not add Markdown-to-HTML or raw HTML rendering. PR links
   render only for `https://` URLs. CheckpointCard renders pending questions/metadata as text and

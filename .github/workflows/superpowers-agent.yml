@@ -63,7 +63,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: superpowers-agent-${{ github.ref_name }}
+  # One concurrency group per control-plane run (validated UUID workflow input),
+  # falling back to github.run_id for externally started runs. Capacity is
+  # governed by control-plane repository/Jira quotas, not a shared branch queue.
+  group: superpowers-agent-${{ inputs.control_plane_run_id != '' && inputs.control_plane_run_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:

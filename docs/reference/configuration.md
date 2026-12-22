@@ -60,9 +60,34 @@ required security control is missing or unsafe.
 | `ARTIFACT_STORE_DIR` | Required in production | Private encrypted local artifact directory. Compose uses `/var/lib/aac/artifacts`. |
 | `ARTIFACT_ENCRYPTION_KEY` | Required in production | 32-byte base64 or 64-hex active AES-256-GCM key. |
 | `ARTIFACT_ENCRYPTION_PREVIOUS_KEYS` | Empty | Comma-separated previous 32-byte keys for read-during-rotation. |
-| `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` | `30` / `365` | Ended run/artifact and append-only audit retention. |
-| `DISPATCH_TIMEOUT_MS` | `120000` | Pending browser dispatch timeout → `failed/dispatch_timeout`. |
-| `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency and rate limits. |
+| `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` / `WORK_ITEM_RETENTION_DAYS` | `30` / `365` / `365` | Ended run/artifact retention, append-only audit retention, and Jira work-item/closed-dispatch-request retention (active work preserved; minimal issue/transition/run/publication linkage kept while raw run history may already be purged). |
+| `DISPATCH_TIMEOUT_MS` | `600000` | Pending GitHub-dispatched run missing its runner → `failed/dispatch_timeout`; control-plane Jira queue waiting is not counted. |
+| `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency and per-human-actor rate limits. |
+
+### Jira Cloud intake (disabled by default)
+
+Jira intake is feature-disabled unless `JIRA_ENABLED=true`; enabling requires complete valid HTTPS
+site, webhook secret, service-account credential, Ready status identity, acceptance field mapping,
+and exact project mappings. Production fails closed on incomplete/insecure values. See the
+[Jira setup guide](/deployment/jira-setup).
+
+| Variable | Default | Notes |
+|---|---|---|
+| `JIRA_ENABLED` | `false` | Enables signed webhook/reconciliation intake; `JIRA_PROJECT_MAPPINGS` etc. are ignored while false. |
+| `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Bounded site identifier; HTTPS required for non-loopback Jira endpoints. |
+| `JIRA_WEBHOOK_SECRET` | required when enabled | 16–512 char no-whitespace secret for `X-Hub-Signature: sha256=...` HMAC over raw bytes. |
+| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` / `JIRA_SERVICE_ACCOUNT_ACCOUNT_ID` | email/token required when enabled; account id optional | Dedicated read-only service-account credential; never logged/returned/audited. Account id is an optional fallback loop guard when `/myself` is unavailable. |
+| `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | name required; id optional | Exact Ready status name and optional numeric Jira status id. |
+| `JIRA_ALLOWED_ISSUE_TYPES` | `Task,Story,Bug` | Exact allowed issue type names. |
+| `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | empty | Optional exact actor account-id allowlist; empty relies on Jira workflow group restriction (service account always ignored). |
+| `JIRA_PROJECT_MAPPINGS` / `JIRA_ACCEPTANCE_CRITERIA_FIELD` | mappings required when enabled | Comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; exact allowlisted repo with immutable numeric id, configured workflow ref/model, `inline`/`subagent`, Jira field id. `JIRA_ACCEPTANCE_CRITERIA_FIELD` can supply the field id as a fallback. Wildcards/duplicates/unknowns rejected. |
+| `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Raw webhook body cap, Jira API timeout, and bounded Jira response body. |
+| `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded plain-text conversion limits; missing/oversized acceptance criteria or oversized objectives reject with typed outcomes. |
+| `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Queue bounds for accepted work items. |
+| `JIRA_MAX_DISPATCHES_PER_HOUR` | `20` | Separate Jira machine-actor quota (`jira:<site_key>`), independent of human per-user quota. |
+| `JIRA_SCHEDULER_CONCURRENCY` / `JIRA_SCHEDULER_LEASE_MS` / `JIRA_SCHEDULER_INTERVAL_MS` | `2` / `30000` / `1000` | Bounded worker concurrency, DB lease, worker poll interval. |
+| `JIRA_RETRY_BASE_DELAY_MS` / `JIRA_RETRY_MAX_DELAY_MS` / `JIRA_MAX_DISPATCH_ATTEMPTS` / `JIRA_MAX_INTAKE_ATTEMPTS` | `1000` / `300000` / `20` / `5` | Bounded backoff/jitter and retry budgets; failures never auto-requeue after terminal state. |
+| `JIRA_RECONCILE_INTERVAL_MS` / `JIRA_RECONCILE_LIMIT` | `60000` / `25` | Bounded Ready-JQL reconciliation and active-item withdrawal observation. |
 
 ### Relay, history, and rate limits
 

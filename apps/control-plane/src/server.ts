@@ -75,6 +75,9 @@ import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
 import { PublicationService } from "./publication/service.js";
 import { PublicationError } from "./publication/errors.js";
+import { JiraClient } from "./jira/client.js";
+import { JiraRepository } from "./jira/repository.js";
+import { JiraService } from "./jira/service.js";
 
 export interface ControlPlaneServerOptions {
   config: ControlPlaneConfig;
@@ -143,6 +146,8 @@ export class ControlPlaneServer {
   readonly artifactStore: EncryptedArtifactStore | null;
   readonly oidcVerifier?: GitHubOidcVerifier;
   readonly dispatchService: DispatchService;
+  readonly jiraRepo: JiraRepository;
+  readonly jiraService: JiraService | null;
   readonly runnerManager: RunnerSocketManager;
   readonly operatorManager: OperatorSocketManager;
   private readonly app: FastifyInstance;
@@ -235,6 +240,7 @@ export class ControlPlaneServer {
       now: this.now,
     });
     this.publications.setOnRunChanged((runId) => this.orchestration.refreshRun(runId));
+    this.jiraRepo = new JiraRepository(this.pool);
     this.dispatchService = new DispatchService({
       config: this.config,
       pool: this.pool,
@@ -248,8 +254,24 @@ export class ControlPlaneServer {
       orchestration: this.orchestrationRepo,
       orchestrationService: this.orchestration,
       publications: this.publications,
+      jira: this.jiraRepo,
       now: this.now,
     });
+    this.jiraService =
+      this.config.jira !== undefined
+        ? new JiraService({
+            config: this.config,
+            pool: this.pool,
+            runs: this.runs,
+            dispatchService: this.dispatchService,
+            jiraRepository: this.jiraRepo,
+            client: new JiraClient(this.config.jira),
+            audit: this.audit,
+            metrics: this.metrics,
+            redactor: this.redactor,
+            now: this.now,
+          })
+        : null;
     this.runnerManager = new RunnerSocketManager({
       config: this.config,
       pool: this.pool,
@@ -398,6 +420,7 @@ export class ControlPlaneServer {
     }, maintenanceInterval);
     this.maintenanceTimer.unref?.();
     void this.runMaintenance();
+    this.jiraService?.start();
 
     return { host: this.config.host, port: this.actualPort, url: this.url };
   }
@@ -416,6 +439,7 @@ export class ControlPlaneServer {
       }
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
+      await this.jiraService?.close().catch(() => undefined);
       await this.publications.close().catch(() => undefined);
       if (this.listening) {
         try {
@@ -440,6 +464,7 @@ export class ControlPlaneServer {
       await this.dispatchService.sweepPendingDispatches().catch(() => 0);
       await this.orchestration.reconcileActiveAutomaticRuns().catch(() => 0);
       await this.publications.reconcile().catch(() => undefined);
+      await this.jiraService?.tick().catch(() => undefined);
       const nowMs = this.now();
       if (nowMs - this.lastPruneAt >= 60_000) {
         this.lastPruneAt = nowMs;
@@ -960,6 +985,47 @@ export class ControlPlaneServer {
       });
       reply.code(302).header("location", "/").send();
       return reply;
+    });
+
+    const jiraWebhookBodyLimit = this.config.jira?.maxWebhookBytes ?? 256 * 1024;
+    this.app.register(async (instance) => {
+      instance.addContentTypeParser(
+        "application/json",
+        { parseAs: "buffer", bodyLimit: jiraWebhookBodyLimit },
+        (_request, body, done) => {
+          done(null, body);
+        },
+      );
+      instance.post(
+        "/api/integrations/jira/webhook",
+        { bodyLimit: jiraWebhookBodyLimit },
+        async (request, reply) => {
+          if (this.config.jira === undefined || this.jiraService === null) {
+            reply.code(404).send({ error: "JIRA_NOT_CONFIGURED" });
+            return;
+          }
+          const rawContentType = request.headers["content-type"];
+          const contentType = Array.isArray(rawContentType)
+            ? rawContentType[0]
+            : rawContentType;
+          const mediaType = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+          if (mediaType !== "application/json") {
+            reply.code(415).send({ error: "UNSUPPORTED_MEDIA_TYPE" });
+            return;
+          }
+          if (!Buffer.isBuffer(request.body)) {
+            reply.code(400).send({ error: "INVALID_REQUEST" });
+            return;
+          }
+          const result = await this.jiraService.ingestWebhook({
+            rawBody: request.body,
+            signature: request.headers["x-hub-signature"],
+            deliveryId: request.headers["x-atlassian-webhook-identifier"],
+            contentType: request.headers["content-type"],
+          });
+          reply.code(result.statusCode).send(result.body);
+        },
+      );
     });
 
     const requireOperator = this.requireOperator;

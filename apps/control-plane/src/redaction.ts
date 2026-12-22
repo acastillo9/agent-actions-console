@@ -22,7 +22,7 @@ const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
     replacement: `$1${REDACTED}`,
   },
   {
-    pattern: /(aac_operator_session|aac_oauth_state|set-cookie|cookie)(["']?\s*[:=]\s*["']?)[^\s"',;]+/gi,
+    pattern: /(aac_operator_session|aac_oauth_state|set-cookie|cookie|x-hub-signature)(["']?\s*[:=]\s*["']?)[^\s"',;]+/gi,
     replacement: `$1$2${REDACTED}`,
   },
   {
@@ -65,6 +65,8 @@ export function collectSecretValues(
     add(config.githubOAuth?.clientSecret);
     add(config.githubApp?.privateKeyPem);
     add(config.githubPublisher?.privateKeyPem);
+    add(config.jira?.webhookSecret);
+    add(config.jira?.serviceAccount.apiToken);
     for (const key of config.artifactEncryptionKeys) {
       add(key.toString("base64"));
       add(key.toString("hex"));

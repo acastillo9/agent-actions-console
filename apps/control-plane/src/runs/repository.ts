@@ -8,6 +8,7 @@ import {
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type PublicationSnapshot,
+  type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
@@ -66,6 +67,8 @@ export interface RunRecord {
   resumeAnswer: string | null;
   resumeAnswerDeliveredAt: string | null;
   cancelRequestedAt: string | null;
+  workItemId: string | null;
+  source: RunSourceRef | null;
   orchestration: RunOrchestrationBase | null;
 }
 
@@ -99,6 +102,7 @@ export interface RunSummary {
   factoryState?: FactoryState;
   factoryStateReason?: string | null;
   finishOption?: FinishOptionId | null;
+  source?: RunSourceRef;
 }
 
 export interface RunDetail extends RunSummary {
@@ -140,6 +144,7 @@ export interface CreateRunInput {
   resumeFromRunId?: string;
   resumeFromCheckpointId?: string;
   resumeAnswer?: string;
+  workItemId?: string;
 }
 
 interface RunRow {
@@ -184,6 +189,14 @@ interface RunRow {
   resume_answer: string | null;
   resume_answer_delivered_at: Date | string | null;
   cancel_requested_at: Date | string | null;
+  work_item_id?: string | null;
+  jira_work_item_id?: string | null;
+  source_state?: string | null;
+  source_site_key?: string | null;
+  source_site_url?: string | null;
+  source_issue_id?: string | null;
+  source_issue_key?: string | null;
+  source_project_key?: string | null;
   orch_start_mode?: StartMode | null;
   orch_supervision_policy?: SupervisionPolicy | null;
   orch_bootstrap_state?: BootstrapState | null;
@@ -241,6 +254,34 @@ function mapRunRow(row: RunRow): RunRecord {
     resumeAnswer: row.resume_answer,
     resumeAnswerDeliveredAt: iso(row.resume_answer_delivered_at),
     cancelRequestedAt: iso(row.cancel_requested_at),
+    workItemId: row.work_item_id ?? null,
+    source:
+      row.jira_work_item_id !== undefined &&
+      row.jira_work_item_id !== null &&
+      row.source_site_key !== undefined &&
+      row.source_site_key !== null &&
+      row.source_site_url !== undefined &&
+      row.source_site_url !== null &&
+      row.source_issue_id !== undefined &&
+      row.source_issue_id !== null &&
+      row.source_issue_key !== undefined &&
+      row.source_issue_key !== null &&
+      row.source_project_key !== undefined &&
+      row.source_project_key !== null &&
+      row.source_state !== undefined &&
+      row.source_state !== null
+        ? {
+            type: "jira",
+            workItemId: row.jira_work_item_id,
+            state: row.source_state as RunSourceRef["state"],
+            siteKey: row.source_site_key,
+            siteUrl: row.source_site_url,
+            issueId: row.source_issue_id,
+            issueKey: row.source_issue_key,
+            projectKey: row.source_project_key,
+            issueUrl: `${row.source_site_url.replace(/\/$/, "")}/browse/${encodeURIComponent(row.source_issue_key)}`,
+          }
+        : null,
     orchestration:
       row.orch_start_mode !== undefined && row.orch_start_mode !== null
         ? {
@@ -288,6 +329,7 @@ export function toRunSummary(run: RunRecord): RunSummary {
     dispatchError: run.dispatchError,
     resumeFromRunId: run.resumeFromRunId,
     createdBy: run.createdBy,
+    ...(run.source !== null ? { source: run.source } : {}),
     ...(run.orchestration !== null
       ? {
           startMode: run.orchestration.startMode,
@@ -331,6 +373,13 @@ export class RunsRepository {
   async findById(id: string, queryable: Queryable = this.pool): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
       `SELECT r.*,
+              w.id AS jira_work_item_id,
+              w.state AS source_state,
+              w.site_key AS source_site_key,
+              w.site_url AS source_site_url,
+              w.issue_id AS source_issue_id,
+              w.issue_key AS source_issue_key,
+              w.project_key AS source_project_key,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -340,6 +389,7 @@ export class RunsRepository {
               o.finish_option AS orch_finish_option
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
+       LEFT JOIN work_items w ON w.id = r.work_item_id
        WHERE r.id = $1`,
       [id],
     );
@@ -355,6 +405,13 @@ export class RunsRepository {
   ): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
       `SELECT r.*,
+              w.id AS jira_work_item_id,
+              w.state AS source_state,
+              w.site_key AS source_site_key,
+              w.site_url AS source_site_url,
+              w.issue_id AS source_issue_id,
+              w.issue_key AS source_issue_key,
+              w.project_key AS source_project_key,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -364,6 +421,7 @@ export class RunsRepository {
               o.finish_option AS orch_finish_option
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
+       LEFT JOIN work_items w ON w.id = r.work_item_id
        WHERE r.repository_id = $1 AND r.github_run_id = $2 AND r.github_run_attempt = $3`,
       [repositoryId, githubRunId, githubRunAttempt],
     );
@@ -378,8 +436,8 @@ export class RunsRepository {
          github_run_id, github_run_attempt, ref, sha, target, objective,
          model, execution_mode, status, dispatch_request_id, dispatch_state,
          dispatched_at, created_by, workflow_ref, workflow_sha,
-         resume_from_run_id, resume_from_checkpoint_id, resume_answer
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+         resume_from_run_id, resume_from_checkpoint_id, resume_answer, work_item_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        RETURNING *`,
       [
         input.id,
@@ -404,6 +462,7 @@ export class RunsRepository {
         input.resumeFromRunId ?? null,
         input.resumeFromCheckpointId ?? null,
         input.resumeAnswer ?? null,
+        input.workItemId ?? null,
       ],
     );
     const row = result.rows[0];
@@ -589,6 +648,13 @@ export class RunsRepository {
   async listSummaries(limit: number, filter: RunListFilter = {}): Promise<RunSummary[]> {
     const repos = filter.repositories;
     const projection = `r.*,
+              w.id AS jira_work_item_id,
+              w.state AS source_state,
+              w.site_key AS source_site_key,
+              w.site_url AS source_site_url,
+              w.issue_id AS source_issue_id,
+              w.issue_key AS source_issue_key,
+              w.project_key AS source_project_key,
               o.start_mode AS orch_start_mode,
               o.supervision_policy AS orch_supervision_policy,
               o.bootstrap_state AS orch_bootstrap_state,
@@ -600,6 +666,7 @@ export class RunsRepository {
       const result = await this.pool.query<RunRow>(
         `SELECT ${projection} FROM runs r
          LEFT JOIN run_orchestration o ON o.run_id = r.id
+         LEFT JOIN work_items w ON w.id = r.work_item_id
          ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
         [limit],
       );
@@ -616,6 +683,7 @@ export class RunsRepository {
     const result = await this.pool.query<RunRow>(
       `SELECT ${projection} FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
+       LEFT JOIN work_items w ON w.id = r.work_item_id
        WHERE ${clauses.join(" OR ")}
        ORDER BY r.created_at DESC, r.id DESC LIMIT $1`,
       params,

@@ -259,7 +259,9 @@ flowchart LR
   approver/admin logins, retention days, permission/session/OAuth-state/runner-session TTLs,
   dispatch timeout/concurrency/rate limits, operator/runner rate windows, event-per-run limit,
   artifact store path and active/previous 32-byte AES keys, optional GitHub endpoint overrides
-  (HTTPS required except loopback test servers). `describeConfig` omits secrets/keys/DB URL.
+  (HTTPS required except loopback test servers), disabled-by-default strict Jira site/webhook/
+  service-account/Ready/mapping/limits configuration, and work-item retention days. `describeConfig`
+  omits secrets/keys/DB URLs/Jira tokens.
 - `auth/github-oidc.ts`: JWKS cache/refresh, RS256 signature verification, issuer/audience/time
   skew claims validation, allowlist/repository/owner/event/ref/workflow/run/attempt/subject
   checks, `validateOidcRegistration` binding and hashed `jti`/token replay repository.
@@ -286,8 +288,9 @@ flowchart LR
   metadata/artifact references; `retention.ts` performs run/artifact/audit/session cleanup and
   supports CLI `--retention-cleanup`.
 - `server.ts`: production GitHub OAuth routes/session cookie/role checks; run list/detail/events
-  authorized per repository (list filtered to accessible allowlisted repos, detail adds checkpoint
-  summary/status); admin-only `/api/audit` and `/api/metrics`; admin dispatch/cancel routes; runner-
+  authorized per repository (list filtered to accessible allowlisted repos, detail adds source/
+  checkpoint summary/status); admin-only `/api/audit` and `/api/metrics`; admin dispatch/cancel
+  routes; signed raw-buffer Jira webhook route wired to `JiraService`; runner-
   session-authenticated encrypted checkpoint upload (safe-boundary run-state check, manifest/hash/
   size validation, idempotent same-manifest retry) and download (resume-bound, repository/expiry/
   hash verification); operator WS prevalidation + per-message role revalidation in
@@ -295,7 +298,8 @@ flowchart LR
   `runner-socket.ts`; maintenance sweep for dispatch timeouts/expiry.
 - `db/migrations.ts` migration 2 adds operator/oauth/runner/oidc tables, dispatch requests,
   checkpoints/artifacts, append-only audit trigger, run dispatch/resume/workflow columns and
-  `checkpointed` status; pending runs have nullable GitHub run identity until correlated.
+  `checkpointed` status; pending runs have nullable GitHub run identity until correlated. Migration
+  5 adds Jira receipts/work items and `runs.work_item_id` (see Plan 3 section).
 
 ## Phase 4 runner bridge (`packages/runner-bridge`)
 
@@ -473,6 +477,89 @@ flowchart LR
   exposes bounded `publication`; `RunResult` distinguishes reported vs verified receipts; checkpoint/
   resume never creates/replays publication.
 
+## Jira Cloud intake and dispatch scheduling (Plan 3)
+
+```mermaid
+flowchart LR
+  Jira["Jira Cloud admin webhook\nHMAC-SHA256 signed raw payload"] --> WH["POST /api/integrations/jira/webhook\nbody cap + site policy + delivery dedupe"]
+  WH --> DB[("jira_webhook_receipts\ndurable inbox/outbox receipt")]
+  WH -. "202 quickly" .-> Jira
+  Worker["Jira intake worker\nleases + backoff/jitter"] --> API["Authenticated Jira API\nservice account: myself/issue/changelog/JQL"]
+  DB --> Worker
+  API --> Policy["Site/issue/project/type/Ready status/\nactor loop + actor allowlist + latest transition"]
+  Policy --> Objective["Fixed untrusted-content objective\nbounded ADF/plain text + required AC"]
+  Objective --> WI[("work_items\nunique active/transition identity")]
+  WI --> Sched["Capacity-aware scheduler\noldest-first SKIP LOCKED leases"]
+  Sched --> Dispatch["DispatchService.dispatchSystem\nfixed allowlist/repo/ref/model validation\nJira machine actor + pending run before GitHub"]
+  Dispatch --> GH["GitHub App workflow_dispatch\nstart_mode=automatic, supervision_policy=factory_v1"]
+  Sched --> Rules["Repository active-run limits\nqueue bounds + Jira machine quota\nretry/terminal typed failures"]
+  Recon["Bounded Ready JQL + active-item poll"] --> DB
+  Recon --> API
+```
+
+- **Ingress/trust boundary:** `POST /api/integrations/jira/webhook` is public only behind HMAC-SHA256
+  verification of raw bytes with a configured secret (`X-Hub-Signature: sha256=...`), requires a
+  bounded `X-Atlassian-Webhook-Identifier` unique per site, enforces strict JSON/content-type/body
+  limits, and returns quickly after persisting a durable receipt (`jira_webhook_receipts`). Issue
+  payloads are data, never authentication/authorization or infrastructure configuration. Invalid
+  signatures/schema/body create no receipt/work/GitHub side effect; temporary DB failures return
+  `503` for Jira retry.
+- **Authenticated intake:** after receipt, the service-account `JiraClient` fetches current
+  `myself`/issue/changelog through bounded HTTPS/timeout/response limits (loopback HTTP only for
+  tests) and verifies current site origin, immutable issue id/key, exact server-side project
+  mapping, allowed issue type, exact Ready status identity, and latest authenticated Ready-entering
+  transition. Source actor must exist, must not be the automation service account (loop prevention),
+  and must match an optional exact actor allowlist; Jira workflow group restriction remains part of
+  policy. Wrong site/project/type/actor/stale status/old transition are rejected/superseded/ignored
+  with no work item. ADF/plain text becomes bounded text without fetching media/attachments/links;
+  missing/oversized acceptance criteria and oversized objectives are typed rejections. The prompt is
+  a fixed untrusted-content template with Jira key/link, summary, bounded description, acceptance
+  criteria, delimiter escaping, and anti-infrastructure instructions; Jira content never selects
+  repository/ref/model/workflow/package/shell/setup.
+- **Work-item identity/idempotency:** migration 5 adds `work_items` (`site_key`, immutable
+  `issue_id`, issue key/project, mapped repository id/policy snapshot, source actor, receipt/
+  delivery/Ready-transition id, issue revision, objective/snapshot hashes, queue/dispatch state,
+  typed error, linked run/dispatch request, timestamps, run status/reason, verified publication
+  reference snapshot) and `runs.work_item_id`. Unique indexes enforce one active work item per
+  site+issue and one attempt per site+issue+transition; transaction advisory locks plus request
+  hashes prevent concurrent duplicates. Same-delivery retries/different delivery ids for the same
+  issue return the existing outcome/work item. Reentry requires a newer Ready transition and newer
+  issue revision after terminal work; old deliveries never create attempts; live runs or available
+  checkpoints return existing linkage instead of auto-starting/resuming duplicates. Failure never
+  auto-requeues. Run list/detail DTOs expose server-derived `source` (Jira site/key/link/state) with
+  text/HTTPS-only dashboard rendering; browser dispatch still rejects spoofed Jira fields.
+- **Queue/scheduler:** accepted work is durably queued before GitHub. A bounded leased worker
+  claims oldest-first with `FOR UPDATE SKIP LOCKED`, respects repository active-run limits,
+  global/project/repository queue bounds, GitHub dispatch limits, and a separate machine-actor
+  quota (`jira:<site_key>`). It invokes a narrow internal `DispatchService.dispatchSystem` interface
+  (no production bearer principal or fake human admin) that reuses fixed validation, App/OIDC
+  pending-run-before-dispatch, `control_plane_run_id` correlation, and Plan 1 automatic bootstrap.
+  Capacity/rate/429/transient 5xx/network failures retry with bounded backoff/jitter; permanent
+  validation/auth failures are terminal typed failures. Leaving Ready before dispatch cancels
+  queued/retryable work and pending local runs; leaving Ready after dispatch records
+  `withdrawn_after_dispatch_at` but never silently cancels live work (explicit admin cancellation
+  remains). Bounded Ready-JQL reconciliation recovers missed webhooks; active-item polling observes
+  missed withdrawals; restart recovery resumes queued/confirmed-retryable work and fails uncertain
+  interrupted in-flight GitHub dispatches explicitly rather than duplicating them.
+- **Workflow concurrency/timeouts:** `.github/workflows/superpowers-agent.yml` uses a unique
+  per-run concurrency group from validated `control_plane_run_id` with `github.run_id` fallback for
+  external runs and keeps `cancel-in-progress: false`; repository/Jira quotas govern capacity.
+  `DISPATCH_TIMEOUT_MS` default is 600000 and applies only to GitHub-dispatched runs missing a
+  runner; control-plane queue wait (`work_items` without a run) is not swept. Agent workflow
+  permissions, pinned tooling, trusted ref/repository/OIDC claims, and input validation remain
+  unchanged.
+- **Audit/metrics/retention:** `jira:<site_key>` actor audit covers webhook/intake accepted/
+  rejected/ignored/superseded/duplicate, work-item creation, dispatch attempts/retries/failures/
+  success, correlation, pre/post-dispatch withdrawal, and reconciliation without raw issue content,
+  objective text, credentials, or webhook secrets. Content-free metrics cover webhook, intake,
+  queue depth/oldest age, dispatch, withdrawal, and reconciliation counts. Migration-5 retention
+  deletes inactive `work_items`/closed `dispatch_requests` after `WORK_ITEM_RETENTION_DAYS` (default
+  365) and processed receipts after run retention (30 default), while preserving active work and
+  minimal issue/transition/run/publication linkage during the documented period after raw run purge.
+  Plan 3 performs no outbound Jira transitions; `work_items`, `JiraRepository`, `RunSourceRef`,
+  `JiraClient`, and verified `publication_receipts` are the interfaces Plan 4's transactional
+  outbox must use.
+
 ## Deployment and source layout
 
 ```text
@@ -488,8 +575,9 @@ apps/web/                   React dashboard: RunList/NewRun/RunDetail, HTTP hist
 apps/control-plane/         Fastify lifecycle/config/auth (OAuth/OIDC/App/Pub App/sessions/roles),
                             PostgreSQL migrations/repositories, dispatch service, audit, redaction,
                             metrics, encrypted artifact store, checkpoint/retention repos,
-                            fixed publication publisher/worker/repo, relay
-packages/protocol/          Shared command/event/relay/run-finalized/workflow/checkpoint/publication contracts
+                            fixed publication publisher/worker/repo, Jira client/intake/scheduler,
+                            relay
+packages/protocol/          Shared command/event/relay/run-finalized/workflow/checkpoint/publication/Jira contracts
 packages/runner-bridge/     Phase 1 Pi bridge + remote runner; OIDC auth; checkpoint capture/restore;
                             superpowers projector/parsers/artifact collector/read-only Git status;
                             lifecycle/bounded artifacts

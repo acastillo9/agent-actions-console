@@ -43,6 +43,8 @@ The control plane's application port is not published directly. Only Caddy expos
   verify the stack.
 - [GitHub setup](/deployment/github-setup) — configure OAuth, the GitHub App, OIDC, repository
   variables, and secrets.
+- [Jira Cloud intake setup](/deployment/jira-setup) — configure signed Jira admin webhook ingress,
+  service-account reads, Ready policy, exact project mappings, and safe enablement.
 - [Roles and security](/deployment/security-and-roles) — understand authentication, the capability
   matrix, trust boundaries, redaction, and limits.
 - [Configuration reference](/reference/configuration) — every environment variable, default, and
@@ -65,6 +67,9 @@ control is missing or unsafe:
 - `ALLOWED_WORKFLOW_REFS` is empty, wildcarded, or not an exact `refs/heads/<branch>` entry.
 - `ALLOWED_MODELS` is empty or contains invalid identifiers.
 - The encrypted artifact store path/key is missing, invalid, or the GitHub endpoints are not HTTPS.
+- Jira is enabled (`JIRA_ENABLED=true`) with missing/insecure site URL, webhook secret,
+  service-account/API credential, Ready status, acceptance field mapping, or invalid/wildcard/
+  duplicate project mappings.
 
 Startup diagnostics omit secrets, tokens, keys, and database URLs.
 

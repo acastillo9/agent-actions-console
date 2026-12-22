@@ -109,8 +109,17 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
                       {run.bootstrapState && run.bootstrapState !== "not_required"
                         ? ` · Bootstrap: ${run.bootstrapState}`
                         : ""}
+                      {run.source
+                        ? ` · Source: Jira ${run.source.siteKey} ${run.source.issueKey} (${run.source.state})`
+                        : ""}
                       {run.endedAt ? ` · Ended: ${run.endedAt}` : ` · Updated: ${run.updatedAt}`}
                     </span>
+                    {run.source ? (
+                      <span className="run-meta-line muted" data-testid="run-item-source">
+                        Jira: {run.source.issueKey} · {run.source.projectKey} · source state:{" "}
+                        {run.source.state}
+                      </span>
+                    ) : null}
                     {run.bootstrapError ? (
                       <span className="run-meta-line error" data-testid="run-bootstrap-error">
                         {run.bootstrapError}

@@ -23,6 +23,7 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 |---|---|---|
 | `GET /healthz` | Public | Liveness and protocol metadata. |
 | `GET /readyz` | Public | PostgreSQL readiness. |
+| `POST /api/integrations/jira/webhook` | Public, HMAC-SHA256 signed | Jira Cloud intake receipt ingress when Jira is enabled (`404 JIRA_NOT_CONFIGURED` otherwise). |
 | `GET /api/session` | Optional session | Auth mode and current operator/session info. |
 | `POST /api/session` | Dev token only | Exchange a local development token for a cookie. Disabled in production. |
 | `DELETE /api/session` | Optional session | Revoke current session and clear cookie. |
@@ -45,6 +46,19 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 | `GET /runner` | Runner OIDC or bound session token | Outbound runner WebSocket. |
 
 ## Health
+
+### `POST /api/integrations/jira/webhook` (Jira enabled only)
+
+Raw-body Jira Cloud admin webhook ingress for `jira:issue_updated` events. Requires
+`Content-Type: application/json`, bounded body (`JIRA_MAX_WEBHOOK_BYTES`), valid
+`X-Hub-Signature: sha256=<hex>` HMAC over raw bytes with `JIRA_WEBHOOK_SECRET`, and bounded
+`X-Atlassian-Webhook-Identifier` unique per site. Returns `202` after persisting a durable receipt
+(including `{ accepted, duplicate, receiptId, state, outcome }` for retried delivery ids), `401` for
+missing/malformed/weak/mismatched signatures, `400` for schema/identifier/malformed JSON, `413`
+oversized body, `415` wrong content type, `422` site mismatch, `404 JIRA_NOT_CONFIGURED` when
+disabled, and `503` on temporary DB failure so Jira can retry. Issue content is never fetched from
+the webhook body; authenticated current-issue fetch/policy/scheduling is asynchronous and never
+returns raw issue content or secrets. See [Jira setup](/deployment/jira-setup).
 
 ### `GET /healthz`
 
@@ -130,7 +144,9 @@ Run summaries include IDs, repository identity, GitHub run/attempt when correlat
 status, model, execution mode, runner connection flag, timestamps, optional dispatch state/error,
 optional resume source, optional creator, optional result branch/PR, and additive host
 orchestration metadata (`startMode`, `supervisionPolicy`, `bootstrapState`, `bootstrapError`,
-`factoryState`, `factoryStateReason`, `finishOption`).
+`factoryState`, `factoryStateReason`, `finishOption`), and server-derived optional `source`
+(Plan 3 Jira type/work-item id/state/site key+URL/issue id/key/project/link). Browser dispatch never
+accepts Jira source identity.
 
 ### `GET /api/runs/:id`
 

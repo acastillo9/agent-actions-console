@@ -3,7 +3,7 @@ import { withTransaction } from "./db/migrations.js";
 import type { Redactor } from "./redaction.js";
 
 export interface AuditActor {
-  type: "operator" | "dev-token" | "runner" | "system" | "github";
+  type: "operator" | "dev-token" | "runner" | "system" | "github" | "jira";
   id?: string | null;
   login?: string | null;
 }

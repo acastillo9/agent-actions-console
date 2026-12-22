@@ -4,6 +4,7 @@ export * from "./commands.js";
 export * from "./finalized.js";
 export * from "./events.js";
 export * from "./factory.js";
+export * from "./jira.js";
 export * from "./publication.js";
 export * from "./schemas.js";
 export * from "./relay.js";

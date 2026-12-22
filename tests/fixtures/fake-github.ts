@@ -113,6 +113,8 @@ export class FakeGitHubServer {
   private gitRepos = new Map<string, string>();
   private installationTokens = new Map<string, InstallationTokenRecord>();
   private dispatchStatus = 204;
+  private dispatchFailuresRemaining = 0;
+  private dispatchFailureStatus = 503;
   private cancelStatus = 202;
   private nextInstallationToken = 1;
   private nextPullNumber = 1;
@@ -203,6 +205,11 @@ export class FakeGitHubServer {
 
   setDispatchStatus(status: number): void {
     this.dispatchStatus = status;
+  }
+
+  failNextDispatches(count: number, status = 503): void {
+    this.dispatchFailuresRemaining = count;
+    this.dispatchFailureStatus = status;
   }
 
   setCancelStatus(status: number): void {
@@ -491,6 +498,11 @@ export class FakeGitHubServer {
             : {},
         authorization: request.headers.authorization,
       });
+      if (this.dispatchFailuresRemaining > 0) {
+        this.dispatchFailuresRemaining -= 1;
+        this.send(response, this.dispatchFailureStatus, { message: "simulated transient dispatch failure" });
+        return;
+      }
       this.send(response, this.dispatchStatus, this.dispatchStatus === 204 ? undefined : { message: "dispatch failed" });
       return;
     }

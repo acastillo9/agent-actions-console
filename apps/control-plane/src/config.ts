@@ -40,6 +40,105 @@ export interface GitHubAppConfig {
   apiBaseUrl: string;
 }
 
+export interface JiraSiteConfig {
+  key: string;
+  baseUrl: string;
+}
+
+export interface JiraServiceAccountConfig {
+  email: string;
+  apiToken: string;
+  accountId?: string;
+}
+
+export interface JiraReadyStatusConfig {
+  name: string;
+  id?: string;
+}
+
+export interface JiraProjectMapping {
+  projectKey: string;
+  repository: AllowedRepository & { id: number };
+  baseRef: string;
+  model: string;
+  executionMode: "inline" | "subagent";
+  acceptanceCriteriaFieldId: string;
+}
+
+export interface JiraConfig {
+  site: JiraSiteConfig;
+  webhookSecret: string;
+  serviceAccount: JiraServiceAccountConfig;
+  readyStatus: JiraReadyStatusConfig;
+  allowedIssueTypes: string[];
+  allowedReadyActorAccountIds: string[];
+  projectMappings: JiraProjectMapping[];
+  maxWebhookBytes: number;
+  requestTimeoutMs: number;
+  maxResponseBytes: number;
+  maxSummaryChars: number;
+  maxDescriptionChars: number;
+  maxAcceptanceCriteriaChars: number;
+  maxQueueDepth: number;
+  maxQueuedPerProject: number;
+  maxQueuedPerRepository: number;
+  maxDispatchesPerHour: number;
+  schedulerConcurrency: number;
+  schedulerLeaseMs: number;
+  schedulerIntervalMs: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  maxDispatchAttempts: number;
+  maxIntakeAttempts: number;
+  reconcileIntervalMs: number;
+  reconcileLimit: number;
+}
+
+export interface JiraProjectMappingInput {
+  projectKey: string;
+  repository: string | { owner: string; name: string };
+  baseRef: string;
+  model: string;
+  executionMode: "inline" | "subagent";
+  acceptanceCriteriaFieldId?: string;
+}
+
+export interface JiraConfigInput {
+  enabled?: boolean;
+  siteKey?: string;
+  siteUrl?: string;
+  webhookSecret?: string;
+  serviceAccountEmail?: string;
+  apiToken?: string;
+  serviceAccountAccountId?: string;
+  readyStatusName?: string;
+  readyStatusId?: string;
+  readyStatus?: { name?: string; id?: string };
+  acceptanceCriteriaFieldId?: string;
+  allowedIssueTypes?: string[];
+  allowedReadyActorAccountIds?: string[];
+  projectMappings?: Array<string | JiraProjectMappingInput>;
+  maxWebhookBytes?: number;
+  requestTimeoutMs?: number;
+  maxResponseBytes?: number;
+  maxSummaryChars?: number;
+  maxDescriptionChars?: number;
+  maxAcceptanceCriteriaChars?: number;
+  maxQueueDepth?: number;
+  maxQueuedPerProject?: number;
+  maxQueuedPerRepository?: number;
+  maxDispatchesPerHour?: number;
+  schedulerConcurrency?: number;
+  schedulerLeaseMs?: number;
+  schedulerIntervalMs?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  maxDispatchAttempts?: number;
+  maxIntakeAttempts?: number;
+  reconcileIntervalMs?: number;
+  reconcileLimit?: number;
+}
+
 export interface ControlPlaneConfig {
   host: string;
   port: number;
@@ -73,6 +172,8 @@ export interface ControlPlaneConfig {
   publisherTimeoutMs: number;
   publisherMaxAttempts: number;
   publisherTempDir?: string;
+  /** Jira intake is disabled by default; absent when disabled. */
+  jira?: JiraConfig;
   allowedRepositories: AllowedRepository[];
   allowedWorkflowRefs: string[];
   workflowFile: string;
@@ -83,6 +184,7 @@ export interface ControlPlaneConfig {
   artifactEncryptionKeys: Buffer[];
   runRetentionDays: number;
   auditRetentionDays: number;
+  workItemRetentionDays: number;
   permissionCacheTtlMs: number;
   sessionTtlMs: number;
   oauthStateTtlMs: number;
@@ -126,6 +228,7 @@ export interface ControlPlaneConfigInput {
   publisherTimeoutMs?: number;
   publisherMaxAttempts?: number;
   publisherTempDir?: string;
+  jira?: Partial<JiraConfigInput> | null;
   allowedRepositories?: Array<string | AllowedRepository>;
   allowedWorkflowRefs?: string[];
   workflowFile?: string;
@@ -137,6 +240,7 @@ export interface ControlPlaneConfigInput {
   artifactEncryptionPreviousKeys?: string[];
   runRetentionDays?: number;
   auditRetentionDays?: number;
+  workItemRetentionDays?: number;
   permissionCacheTtlMs?: number;
   sessionTtlMs?: number;
   oauthStateTtlMs?: number;
@@ -169,12 +273,13 @@ const DEFAULTS = {
   maxBufferedOperatorEvents: 5_000,
   runRetentionDays: 30,
   auditRetentionDays: 365,
+  workItemRetentionDays: 365,
   permissionCacheTtlMs: 60_000,
   sessionTtlMs: 12 * 60 * 60 * 1_000,
   oauthStateTtlMs: 10 * 60 * 1_000,
   runnerSessionTtlMs: 15 * 60 * 1_000,
   runnerSessionReconnectGraceMs: 60_000,
-  dispatchTimeoutMs: 120_000,
+  dispatchTimeoutMs: 600_000,
   publisherConcurrency: 1,
   publisherLeaseMs: 60_000,
   publisherTimeoutMs: 60_000,
@@ -185,6 +290,27 @@ const DEFAULTS = {
   maxRunnerFramesPerWindow: 300,
   rateLimitWindowMs: 1_000,
   maxEventsPerRun: 100_000,
+  jira: {
+    maxWebhookBytes: 256 * 1024,
+    requestTimeoutMs: 10_000,
+    maxResponseBytes: 1024 * 1024,
+    maxSummaryChars: 2_000,
+    maxDescriptionChars: 6_000,
+    maxAcceptanceCriteriaChars: 4_000,
+    maxQueueDepth: 100,
+    maxQueuedPerProject: 25,
+    maxQueuedPerRepository: 25,
+    maxDispatchesPerHour: 20,
+    schedulerConcurrency: 2,
+    schedulerLeaseMs: 30_000,
+    schedulerIntervalMs: 1_000,
+    retryBaseDelayMs: 1_000,
+    retryMaxDelayMs: 300_000,
+    maxDispatchAttempts: 20,
+    maxIntakeAttempts: 5,
+    reconcileIntervalMs: 60_000,
+    reconcileLimit: 25,
+  },
 } as const;
 
 function requireInteger(name: string, value: number, min: number, max: number): number {
@@ -483,6 +609,428 @@ function normalizeAllowedModels(models: string[] | undefined): string[] {
   return result;
 }
 
+function normalizeJiraIssueTypes(types: string[] | undefined): string[] {
+  const list = types === undefined || types.length === 0 ? ["Task", "Story", "Bug"] : types;
+  const result: string[] = [];
+  const seen = new Set<string>();
+  if (list.length > 50) {
+    throw new ControlPlaneConfigError("JIRA_ALLOWED_ISSUE_TYPES must contain at most 50 entries");
+  }
+  for (const raw of list) {
+    const name = raw.trim();
+    if (name.length < 1 || name.length > 80 || /[\0\r\n]/.test(name)) {
+      throw new ControlPlaneConfigError("JIRA_ALLOWED_ISSUE_TYPES contains an invalid issue type name");
+    }
+    if (seen.has(name)) continue;
+    seen.add(name);
+    result.push(name);
+  }
+  if (result.length === 0) {
+    throw new ControlPlaneConfigError("JIRA_ALLOWED_ISSUE_TYPES must not be empty when Jira is enabled");
+  }
+  return result;
+}
+
+function normalizeJiraActorIds(ids: string[] | undefined): string[] {
+  if (ids === undefined) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  if (ids.length > 100) {
+    throw new ControlPlaneConfigError("JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS must contain at most 100 entries");
+  }
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (!/^[A-Za-z0-9:_.@-]{1,128}$/.test(id)) {
+      throw new ControlPlaneConfigError(
+        "JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS contains an invalid account id",
+      );
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+function parseJiraMappingString(
+  value: string,
+  fallbackAcceptanceFieldId?: string,
+): JiraProjectMappingInput {
+  const raw = value.trim();
+  if (raw.includes("*") || raw.includes("?")) {
+    throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS must use exact entries, not wildcards");
+  }
+  const eqIndex = raw.indexOf("=");
+  if (eqIndex <= 0) {
+    throw new ControlPlaneConfigError(
+      "JIRA_PROJECT_MAPPINGS entry must be PROJECT=owner/name|baseRef|model|executionMode|acceptanceFieldId",
+    );
+  }
+  const projectKey = raw.slice(0, eqIndex).trim();
+  const fields = raw.slice(eqIndex + 1).split("|");
+  const effectiveFields = fields.length === 4 && fallbackAcceptanceFieldId ? [...fields, fallbackAcceptanceFieldId] : fields;
+  if (effectiveFields.length !== 5) {
+    throw new ControlPlaneConfigError(
+      "JIRA_PROJECT_MAPPINGS entry must be PROJECT=owner/name|baseRef|model|executionMode|acceptanceFieldId",
+    );
+  }
+  const [repository, baseRef, model, executionMode, acceptanceCriteriaFieldId] = effectiveFields;
+  if (
+    repository === undefined ||
+    baseRef === undefined ||
+    model === undefined ||
+    executionMode === undefined ||
+    acceptanceCriteriaFieldId === undefined
+  ) {
+    throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS entry is incomplete");
+  }
+  if (executionMode !== "inline" && executionMode !== "subagent") {
+    throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS executionMode must be inline or subagent");
+  }
+  return {
+    projectKey,
+    repository: repository.trim(),
+    baseRef: baseRef.trim(),
+    model: model.trim(),
+    executionMode,
+    acceptanceCriteriaFieldId: acceptanceCriteriaFieldId.trim(),
+  };
+}
+
+function normalizeJiraConfig(
+  inputJira: Partial<JiraConfigInput> | null | undefined,
+  allowedRepositories: AllowedRepository[],
+  allowedWorkflowRefs: string[],
+  allowedModels: string[],
+  production: boolean,
+): JiraConfig | undefined {
+  if (inputJira === undefined || inputJira === null || inputJira.enabled !== true) {
+    return undefined;
+  }
+  if (production) {
+    // The remaining checks below enforce the full fail-closed Jira configuration.
+    void production;
+  }
+  const siteKey = (inputJira.siteKey ?? "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(siteKey)) {
+    throw new ControlPlaneConfigError(
+      "JIRA_SITE_KEY must be 1-64 characters of letters, digits, dot, underscore or dash",
+    );
+  }
+  if (!inputJira.siteUrl) {
+    throw new ControlPlaneConfigError("JIRA_SITE_URL is required when Jira is enabled");
+  }
+  const siteUrl = validateHttpBaseUrl("JIRA_SITE_URL", inputJira.siteUrl, true);
+  const webhookSecret = requireToken("JIRA_WEBHOOK_SECRET", inputJira.webhookSecret);
+  const serviceAccountEmail = (inputJira.serviceAccountEmail ?? "").trim();
+  if (
+    serviceAccountEmail.length < 3 ||
+    serviceAccountEmail.length > 320 ||
+    !/^[^\s@]+@[^\s@]+$/.test(serviceAccountEmail) ||
+    /[\0\r\n]/.test(serviceAccountEmail)
+  ) {
+    throw new ControlPlaneConfigError(
+      "JIRA_SERVICE_ACCOUNT_EMAIL must be a valid email address when Jira is enabled",
+    );
+  }
+  const apiToken = inputJira.apiToken ?? "";
+  if (
+    apiToken.length < 8 ||
+    apiToken.length > 4096 ||
+    /[\s\0\r\n]/.test(apiToken)
+  ) {
+    throw new ControlPlaneConfigError(
+      "JIRA_API_TOKEN must be 8-4096 non-whitespace characters when Jira is enabled",
+    );
+  }
+  const readyStatusName = (
+    inputJira.readyStatusName ??
+    inputJira.readyStatus?.name ??
+    ""
+  ).trim();
+  if (
+    readyStatusName.length < 1 ||
+    readyStatusName.length > 100 ||
+    /[\0\r\n]/.test(readyStatusName)
+  ) {
+    throw new ControlPlaneConfigError(
+      "JIRA_READY_STATUS must be a non-empty exact status name when Jira is enabled",
+    );
+  }
+  let readyStatusId: string | undefined;
+  const rawReadyStatusId = inputJira.readyStatusId ?? inputJira.readyStatus?.id;
+  if (rawReadyStatusId !== undefined && rawReadyStatusId !== "") {
+    const trimmed = rawReadyStatusId.trim();
+    if (!/^\d{1,32}$/.test(trimmed)) {
+      throw new ControlPlaneConfigError("JIRA_READY_STATUS_ID must be a numeric Jira status id");
+    }
+    readyStatusId = trimmed;
+  }
+  let serviceAccountAccountId: string | undefined;
+  if (inputJira.serviceAccountAccountId !== undefined && inputJira.serviceAccountAccountId !== "") {
+    const trimmed = inputJira.serviceAccountAccountId.trim();
+    if (!/^[A-Za-z0-9:_.@-]{1,128}$/.test(trimmed)) {
+      throw new ControlPlaneConfigError(
+        "JIRA_SERVICE_ACCOUNT_ACCOUNT_ID contains an invalid account id",
+      );
+    }
+    serviceAccountAccountId = trimmed;
+  }
+  const allowedIssueTypes = normalizeJiraIssueTypes(inputJira.allowedIssueTypes);
+  const allowedReadyActorAccountIds = normalizeJiraActorIds(
+    inputJira.allowedReadyActorAccountIds,
+  );
+  const rawMappings = inputJira.projectMappings ?? [];
+  if (rawMappings.length === 0) {
+    throw new ControlPlaneConfigError(
+      "JIRA_PROJECT_MAPPINGS must contain at least one exact project mapping when Jira is enabled",
+    );
+  }
+  if (rawMappings.length > 200) {
+    throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS must contain at most 200 mappings");
+  }
+  const projectMappings: JiraProjectMapping[] = [];
+  const seenProjects = new Set<string>();
+  const seenRepos = new Set<string>();
+  for (const rawMapping of rawMappings) {
+    const mapping =
+      typeof rawMapping === "string"
+        ? parseJiraMappingString(rawMapping, inputJira.acceptanceCriteriaFieldId)
+        : rawMapping;
+    const projectKey = typeof mapping.projectKey === "string" ? mapping.projectKey.trim() : "";
+    if (!/^[A-Z][A-Z0-9_]{0,49}$/.test(projectKey)) {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS projectKey is invalid");
+    }
+    if (seenProjects.has(projectKey)) {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS must not contain duplicate projects");
+    }
+    seenProjects.add(projectKey);
+    const repositoryRaw =
+      typeof mapping.repository === "string"
+        ? mapping.repository.trim()
+        : typeof mapping.repository === "object" && mapping.repository !== null
+          ? `${mapping.repository.owner}/${mapping.repository.name}`
+          : "";
+    if (repositoryRaw.includes("*") || repositoryRaw.includes("?")) {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS repositories must be exact, not wildcards");
+    }
+    const [owner, name, extra] = repositoryRaw.split("/");
+    if (owner === undefined || name === undefined || extra !== undefined) {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS repository must be owner/name");
+    }
+    const allowedRepository = allowedRepositories.find(
+      (repo) =>
+        repo.owner.toLowerCase() === owner.toLowerCase() &&
+        repo.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (allowedRepository === undefined) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS repository must match an exact allowlisted repository",
+      );
+    }
+    if (allowedRepository.id === undefined) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS requires allowlisted repositories with immutable numeric ids",
+      );
+    }
+    const repoKey = `${allowedRepository.owner.toLowerCase()}/${allowedRepository.name.toLowerCase()}`;
+    if (seenRepos.has(repoKey)) {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS must not map duplicate repositories");
+    }
+    seenRepos.add(repoKey);
+    const baseRef = typeof mapping.baseRef === "string" ? mapping.baseRef.trim() : "";
+    if (
+      baseRef.includes("*") ||
+      baseRef.includes("?") ||
+      !allowedWorkflowRefs.includes(baseRef)
+    ) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS baseRef must be an exact configured ALLOWED_WORKFLOW_REFS entry",
+      );
+    }
+    const model = typeof mapping.model === "string" ? mapping.model.trim() : "";
+    if (!allowedModels.includes(model)) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS model must be an exact configured ALLOWED_MODELS entry",
+      );
+    }
+    const executionMode = mapping.executionMode;
+    if (executionMode !== "inline" && executionMode !== "subagent") {
+      throw new ControlPlaneConfigError("JIRA_PROJECT_MAPPINGS executionMode must be inline or subagent");
+    }
+    const acceptanceCriteriaFieldId = (
+      typeof mapping.acceptanceCriteriaFieldId === "string" && mapping.acceptanceCriteriaFieldId.trim().length > 0
+        ? mapping.acceptanceCriteriaFieldId.trim()
+        : (inputJira.acceptanceCriteriaFieldId ?? "").trim()
+    );
+    if (!/^(?:customfield_\d{1,10}|[A-Za-z][A-Za-z0-9_]{1,99})$/.test(acceptanceCriteriaFieldId)) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS acceptanceCriteriaFieldId must be a Jira field id",
+      );
+    }
+    projectMappings.push({
+      projectKey,
+      repository: { owner: allowedRepository.owner, name: allowedRepository.name, id: allowedRepository.id },
+      baseRef,
+      model,
+      executionMode,
+      acceptanceCriteriaFieldId,
+    });
+  }
+
+  const jiraDefaults = DEFAULTS.jira;
+  const maxWebhookBytes = requireInteger(
+    "jira.maxWebhookBytes",
+    inputJira.maxWebhookBytes ?? jiraDefaults.maxWebhookBytes,
+    1_024,
+    1_048_576,
+  );
+  const requestTimeoutMs = requireInteger(
+    "jira.requestTimeoutMs",
+    inputJira.requestTimeoutMs ?? jiraDefaults.requestTimeoutMs,
+    100,
+    60_000,
+  );
+  const maxResponseBytes = requireInteger(
+    "jira.maxResponseBytes",
+    inputJira.maxResponseBytes ?? jiraDefaults.maxResponseBytes,
+    1_024,
+    8 * 1024 * 1024,
+  );
+  const maxSummaryChars = requireInteger(
+    "jira.maxSummaryChars",
+    inputJira.maxSummaryChars ?? jiraDefaults.maxSummaryChars,
+    1,
+    4_000,
+  );
+  const maxDescriptionChars = requireInteger(
+    "jira.maxDescriptionChars",
+    inputJira.maxDescriptionChars ?? jiraDefaults.maxDescriptionChars,
+    100,
+    16_000,
+  );
+  const maxAcceptanceCriteriaChars = requireInteger(
+    "jira.maxAcceptanceCriteriaChars",
+    inputJira.maxAcceptanceCriteriaChars ?? jiraDefaults.maxAcceptanceCriteriaChars,
+    100,
+    8_000,
+  );
+  const maxQueueDepth = requireInteger(
+    "jira.maxQueueDepth",
+    inputJira.maxQueueDepth ?? jiraDefaults.maxQueueDepth,
+    1,
+    10_000,
+  );
+  const maxQueuedPerProject = requireInteger(
+    "jira.maxQueuedPerProject",
+    inputJira.maxQueuedPerProject ?? jiraDefaults.maxQueuedPerProject,
+    1,
+    1_000,
+  );
+  const maxQueuedPerRepository = requireInteger(
+    "jira.maxQueuedPerRepository",
+    inputJira.maxQueuedPerRepository ?? jiraDefaults.maxQueuedPerRepository,
+    1,
+    1_000,
+  );
+  const maxDispatchesPerHour = requireInteger(
+    "jira.maxDispatchesPerHour",
+    inputJira.maxDispatchesPerHour ?? jiraDefaults.maxDispatchesPerHour,
+    1,
+    1_000,
+  );
+  const schedulerConcurrency = requireInteger(
+    "jira.schedulerConcurrency",
+    inputJira.schedulerConcurrency ?? jiraDefaults.schedulerConcurrency,
+    1,
+    10,
+  );
+  const schedulerLeaseMs = requireInteger(
+    "jira.schedulerLeaseMs",
+    inputJira.schedulerLeaseMs ?? jiraDefaults.schedulerLeaseMs,
+    100,
+    600_000,
+  );
+  const schedulerIntervalMs = requireInteger(
+    "jira.schedulerIntervalMs",
+    inputJira.schedulerIntervalMs ?? jiraDefaults.schedulerIntervalMs,
+    50,
+    60_000,
+  );
+  const retryBaseDelayMs = requireInteger(
+    "jira.retryBaseDelayMs",
+    inputJira.retryBaseDelayMs ?? jiraDefaults.retryBaseDelayMs,
+    50,
+    60_000,
+  );
+  const retryMaxDelayMs = requireInteger(
+    "jira.retryMaxDelayMs",
+    inputJira.retryMaxDelayMs ?? jiraDefaults.retryMaxDelayMs,
+    50,
+    3_600_000,
+  );
+  if (retryMaxDelayMs < retryBaseDelayMs) {
+    throw new ControlPlaneConfigError("jira.retryMaxDelayMs must be at least jira.retryBaseDelayMs");
+  }
+  const maxDispatchAttempts = requireInteger(
+    "jira.maxDispatchAttempts",
+    inputJira.maxDispatchAttempts ?? jiraDefaults.maxDispatchAttempts,
+    1,
+    100,
+  );
+  const maxIntakeAttempts = requireInteger(
+    "jira.maxIntakeAttempts",
+    inputJira.maxIntakeAttempts ?? jiraDefaults.maxIntakeAttempts,
+    1,
+    50,
+  );
+  const reconcileIntervalMs = requireInteger(
+    "jira.reconcileIntervalMs",
+    inputJira.reconcileIntervalMs ?? jiraDefaults.reconcileIntervalMs,
+    50,
+    3_600_000,
+  );
+  const reconcileLimit = requireInteger(
+    "jira.reconcileLimit",
+    inputJira.reconcileLimit ?? jiraDefaults.reconcileLimit,
+    1,
+    100,
+  );
+
+  return {
+    site: { key: siteKey, baseUrl: siteUrl },
+    webhookSecret,
+    serviceAccount: {
+      email: serviceAccountEmail,
+      apiToken,
+      ...(serviceAccountAccountId !== undefined ? { accountId: serviceAccountAccountId } : {}),
+    },
+    readyStatus: { name: readyStatusName, ...(readyStatusId !== undefined ? { id: readyStatusId } : {}) },
+    allowedIssueTypes,
+    allowedReadyActorAccountIds,
+    projectMappings,
+    maxWebhookBytes,
+    requestTimeoutMs,
+    maxResponseBytes,
+    maxSummaryChars,
+    maxDescriptionChars,
+    maxAcceptanceCriteriaChars,
+    maxQueueDepth,
+    maxQueuedPerProject,
+    maxQueuedPerRepository,
+    maxDispatchesPerHour,
+    schedulerConcurrency,
+    schedulerLeaseMs,
+    schedulerIntervalMs,
+    retryBaseDelayMs,
+    retryMaxDelayMs,
+    maxDispatchAttempts,
+    maxIntakeAttempts,
+    reconcileIntervalMs,
+    reconcileLimit,
+  };
+}
+
 function validatePrivateKeyPem(
   value: string,
   name: string = "GITHUB_APP_PRIVATE_KEY",
@@ -742,6 +1290,14 @@ export function createControlPlaneConfig(
   if (production && allowedRepositories.length === 0) {
     throw new ControlPlaneConfigError("ALLOWED_REPOSITORIES must contain at least one repository in production");
   }
+  const allowedModels = normalizeAllowedModels(input.allowedModels);
+  const jira = normalizeJiraConfig(
+    input.jira,
+    allowedRepositories,
+    allowedWorkflowRefs,
+    allowedModels,
+    production,
+  );
 
   const approverLogins = normalizeLogins(input.approverLogins, "APPROVER_GITHUB_LOGINS");
   const adminLogins = normalizeLogins(input.adminLogins, "ADMIN_GITHUB_LOGINS");
@@ -852,10 +1408,11 @@ export function createControlPlaneConfig(
     publisherTimeoutMs,
     publisherMaxAttempts,
     ...(publisherTempDir !== undefined ? { publisherTempDir } : {}),
+    ...(jira !== undefined ? { jira } : {}),
     allowedRepositories,
     allowedWorkflowRefs,
     workflowFile: DEFAULT_WORKFLOW_FILE,
-    allowedModels: normalizeAllowedModels(input.allowedModels),
+    allowedModels,
     approverLogins,
     adminLogins,
     ...(artifactStoreDir !== undefined ? { artifactStoreDir } : {}),
@@ -869,6 +1426,12 @@ export function createControlPlaneConfig(
     auditRetentionDays: requireInteger(
       "auditRetentionDays",
       input.auditRetentionDays ?? DEFAULTS.auditRetentionDays,
+      1,
+      3_650,
+    ),
+    workItemRetentionDays: requireInteger(
+      "workItemRetentionDays",
+      input.workItemRetentionDays ?? DEFAULTS.workItemRetentionDays,
       1,
       3_650,
     ),
@@ -1120,6 +1683,11 @@ export function loadControlPlaneConfigFromEnv(
     env.AUDIT_RETENTION_DAYS,
     DEFAULTS.auditRetentionDays,
   );
+  input.workItemRetentionDays = parseIntegerEnv(
+    "WORK_ITEM_RETENTION_DAYS",
+    env.WORK_ITEM_RETENTION_DAYS,
+    DEFAULTS.workItemRetentionDays,
+  );
   input.permissionCacheTtlMs = parseIntegerEnv(
     "PERMISSION_CACHE_TTL_MS",
     env.PERMISSION_CACHE_TTL_MS,
@@ -1176,6 +1744,135 @@ export function loadControlPlaneConfigFromEnv(
     env.MAX_EVENTS_PER_RUN,
     DEFAULTS.maxEventsPerRun,
   );
+  if (env.JIRA_ENABLED !== undefined && env.JIRA_ENABLED !== "") {
+    const jiraEnabled = parseBoolean("JIRA_ENABLED", env.JIRA_ENABLED, false);
+    if (jiraEnabled) {
+      const jiraDefaults = DEFAULTS.jira;
+      const rawMappings = parseListEnv(env.JIRA_PROJECT_MAPPINGS);
+      input.jira = {
+        enabled: true,
+        ...(env.JIRA_SITE_KEY !== undefined ? { siteKey: env.JIRA_SITE_KEY } : {}),
+        ...(env.JIRA_SITE_URL !== undefined ? { siteUrl: env.JIRA_SITE_URL } : {}),
+        ...(env.JIRA_WEBHOOK_SECRET !== undefined ? { webhookSecret: env.JIRA_WEBHOOK_SECRET } : {}),
+        ...(env.JIRA_SERVICE_ACCOUNT_EMAIL !== undefined
+          ? { serviceAccountEmail: env.JIRA_SERVICE_ACCOUNT_EMAIL }
+          : {}),
+        ...(env.JIRA_API_TOKEN !== undefined ? { apiToken: env.JIRA_API_TOKEN } : {}),
+        ...(env.JIRA_SERVICE_ACCOUNT_ACCOUNT_ID !== undefined
+          ? { serviceAccountAccountId: env.JIRA_SERVICE_ACCOUNT_ACCOUNT_ID }
+          : {}),
+        ...(env.JIRA_ACCEPTANCE_CRITERIA_FIELD !== undefined
+          ? { acceptanceCriteriaFieldId: env.JIRA_ACCEPTANCE_CRITERIA_FIELD }
+          : {}),
+        ...(env.JIRA_READY_STATUS !== undefined ? { readyStatusName: env.JIRA_READY_STATUS } : {}),
+        ...(env.JIRA_READY_STATUS_ID !== undefined
+          ? { readyStatusId: env.JIRA_READY_STATUS_ID }
+          : {}),
+        ...(parseListEnv(env.JIRA_ALLOWED_ISSUE_TYPES) !== undefined
+          ? { allowedIssueTypes: parseListEnv(env.JIRA_ALLOWED_ISSUE_TYPES) }
+          : {}),
+        ...(parseListEnv(env.JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS) !== undefined
+          ? { allowedReadyActorAccountIds: parseListEnv(env.JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS) }
+          : {}),
+        ...(rawMappings !== undefined ? { projectMappings: rawMappings } : {}),
+        maxWebhookBytes: parseIntegerEnv(
+          "JIRA_MAX_WEBHOOK_BYTES",
+          env.JIRA_MAX_WEBHOOK_BYTES,
+          jiraDefaults.maxWebhookBytes,
+        ),
+        requestTimeoutMs: parseIntegerEnv(
+          "JIRA_REQUEST_TIMEOUT_MS",
+          env.JIRA_REQUEST_TIMEOUT_MS,
+          jiraDefaults.requestTimeoutMs,
+        ),
+        maxResponseBytes: parseIntegerEnv(
+          "JIRA_MAX_RESPONSE_BYTES",
+          env.JIRA_MAX_RESPONSE_BYTES,
+          jiraDefaults.maxResponseBytes,
+        ),
+        maxSummaryChars: parseIntegerEnv(
+          "JIRA_MAX_SUMMARY_CHARS",
+          env.JIRA_MAX_SUMMARY_CHARS,
+          jiraDefaults.maxSummaryChars,
+        ),
+        maxDescriptionChars: parseIntegerEnv(
+          "JIRA_MAX_DESCRIPTION_CHARS",
+          env.JIRA_MAX_DESCRIPTION_CHARS,
+          jiraDefaults.maxDescriptionChars,
+        ),
+        maxAcceptanceCriteriaChars: parseIntegerEnv(
+          "JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS",
+          env.JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS,
+          jiraDefaults.maxAcceptanceCriteriaChars,
+        ),
+        maxQueueDepth: parseIntegerEnv(
+          "JIRA_MAX_QUEUE_DEPTH",
+          env.JIRA_MAX_QUEUE_DEPTH,
+          jiraDefaults.maxQueueDepth,
+        ),
+        maxQueuedPerProject: parseIntegerEnv(
+          "JIRA_MAX_QUEUED_PER_PROJECT",
+          env.JIRA_MAX_QUEUED_PER_PROJECT,
+          jiraDefaults.maxQueuedPerProject,
+        ),
+        maxQueuedPerRepository: parseIntegerEnv(
+          "JIRA_MAX_QUEUED_PER_REPOSITORY",
+          env.JIRA_MAX_QUEUED_PER_REPOSITORY,
+          jiraDefaults.maxQueuedPerRepository,
+        ),
+        maxDispatchesPerHour: parseIntegerEnv(
+          "JIRA_MAX_DISPATCHES_PER_HOUR",
+          env.JIRA_MAX_DISPATCHES_PER_HOUR,
+          jiraDefaults.maxDispatchesPerHour,
+        ),
+        schedulerConcurrency: parseIntegerEnv(
+          "JIRA_SCHEDULER_CONCURRENCY",
+          env.JIRA_SCHEDULER_CONCURRENCY,
+          jiraDefaults.schedulerConcurrency,
+        ),
+        schedulerLeaseMs: parseIntegerEnv(
+          "JIRA_SCHEDULER_LEASE_MS",
+          env.JIRA_SCHEDULER_LEASE_MS,
+          jiraDefaults.schedulerLeaseMs,
+        ),
+        schedulerIntervalMs: parseIntegerEnv(
+          "JIRA_SCHEDULER_INTERVAL_MS",
+          env.JIRA_SCHEDULER_INTERVAL_MS,
+          jiraDefaults.schedulerIntervalMs,
+        ),
+        retryBaseDelayMs: parseIntegerEnv(
+          "JIRA_RETRY_BASE_DELAY_MS",
+          env.JIRA_RETRY_BASE_DELAY_MS,
+          jiraDefaults.retryBaseDelayMs,
+        ),
+        retryMaxDelayMs: parseIntegerEnv(
+          "JIRA_RETRY_MAX_DELAY_MS",
+          env.JIRA_RETRY_MAX_DELAY_MS,
+          jiraDefaults.retryMaxDelayMs,
+        ),
+        maxDispatchAttempts: parseIntegerEnv(
+          "JIRA_MAX_DISPATCH_ATTEMPTS",
+          env.JIRA_MAX_DISPATCH_ATTEMPTS,
+          jiraDefaults.maxDispatchAttempts,
+        ),
+        maxIntakeAttempts: parseIntegerEnv(
+          "JIRA_MAX_INTAKE_ATTEMPTS",
+          env.JIRA_MAX_INTAKE_ATTEMPTS,
+          jiraDefaults.maxIntakeAttempts,
+        ),
+        reconcileIntervalMs: parseIntegerEnv(
+          "JIRA_RECONCILE_INTERVAL_MS",
+          env.JIRA_RECONCILE_INTERVAL_MS,
+          jiraDefaults.reconcileIntervalMs,
+        ),
+        reconcileLimit: parseIntegerEnv(
+          "JIRA_RECONCILE_LIMIT",
+          env.JIRA_RECONCILE_LIMIT,
+          jiraDefaults.reconcileLimit,
+        ),
+      };
+    }
+  }
   return createControlPlaneConfig(input, baseDir);
 }
 
@@ -1189,6 +1886,7 @@ export function describeConfig(config: ControlPlaneConfig): string {
     `auth=${config.production ? "github-oidc-oauth" : "dev-token"}`,
     `allowedRepositories=${config.allowedRepositories.length}`,
     `publishingEnabled=${config.publishingEnabled}`,
+    `jiraEnabled=${config.jira !== undefined}`,
     `heartbeatIntervalMs=${config.heartbeatIntervalMs}`,
     `runnerOfflineTimeoutMs=${config.runnerOfflineTimeoutMs}`,
     `runRetentionDays=${config.runRetentionDays}`,

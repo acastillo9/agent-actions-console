@@ -452,6 +452,105 @@ export const MIGRATIONS: Migration[] = [
         ON publication_receipts (run_id, verified_at DESC);
     `,
   },
+  {
+    id: 5,
+    name: "jira_intake_work_items_dispatch_scheduling",
+    sql: `
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS work_item_id uuid;
+      CREATE INDEX IF NOT EXISTS runs_work_item_idx ON runs (work_item_id) WHERE work_item_id IS NOT NULL;
+
+      ALTER TABLE dispatch_requests DROP CONSTRAINT IF EXISTS dispatch_requests_state_check;
+      ALTER TABLE dispatch_requests ADD CONSTRAINT dispatch_requests_state_check
+        CHECK (state IN ('pending','retrying','dispatched','failed','cancelled'));
+
+      CREATE TABLE jira_webhook_receipts (
+        id uuid PRIMARY KEY,
+        site_key text NOT NULL,
+        delivery_id text NOT NULL,
+        source text NOT NULL CHECK (source IN ('webhook','reconcile')),
+        webhook_event text NOT NULL,
+        transition_kind text NOT NULL CHECK (transition_kind IN ('enter_ready','leave_ready','ignored')),
+        issue_id text,
+        issue_key text,
+        project_key text,
+        transition_id text,
+        issue_revision text,
+        state text NOT NULL CHECK (state IN ('received','processing','completed','ignored','rejected','superseded')),
+        outcome_code text,
+        error_message text,
+        attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        next_attempt_at timestamptz NOT NULL DEFAULT now(),
+        lease_owner text,
+        lease_expires_at timestamptz,
+        payload_hash text,
+        metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+        received_at timestamptz NOT NULL DEFAULT now(),
+        processed_at timestamptz,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (site_key, delivery_id)
+      );
+      CREATE INDEX jira_webhook_receipts_worker_idx
+        ON jira_webhook_receipts (state, next_attempt_at, received_at);
+
+      CREATE TABLE work_items (
+        id uuid PRIMARY KEY,
+        site_key text NOT NULL,
+        site_url text NOT NULL,
+        issue_id text NOT NULL,
+        issue_key text NOT NULL,
+        project_key text NOT NULL,
+        repository_owner text NOT NULL,
+        repository_name text NOT NULL,
+        repository_id bigint NOT NULL,
+        source_actor_id text,
+        source_actor_login text,
+        delivery_id text,
+        receipt_id uuid,
+        ready_transition_id text,
+        issue_revision text NOT NULL,
+        objective text,
+        objective_hash text NOT NULL,
+        snapshot_hash text NOT NULL,
+        mapping_snapshot jsonb NOT NULL,
+        state text NOT NULL CHECK (state IN (
+          'queued','dispatching','dispatched','completed','failed','cancelled','checkpointed'
+        )),
+        active boolean NOT NULL DEFAULT true,
+        run_id uuid,
+        dispatch_request_id uuid,
+        last_error_code text,
+        last_error_message text,
+        dispatch_attempts integer NOT NULL DEFAULT 0 CHECK (dispatch_attempts >= 0),
+        next_attempt_at timestamptz NOT NULL DEFAULT now(),
+        lease_owner text,
+        lease_expires_at timestamptz,
+        withdraw_requested_at timestamptz,
+        dispatch_started_at timestamptz,
+        withdrawn_after_dispatch_at timestamptz,
+        dispatched_at timestamptz,
+        cancelled_at timestamptz,
+        closed_at timestamptz,
+        run_status text,
+        run_reason text,
+        publication_ref jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX work_items_active_issue_idx
+        ON work_items (site_key, issue_id) WHERE active;
+      CREATE UNIQUE INDEX work_items_transition_idx
+        ON work_items (site_key, issue_id, ready_transition_id)
+        WHERE ready_transition_id IS NOT NULL;
+      CREATE UNIQUE INDEX work_items_run_unique_idx
+        ON work_items (run_id) WHERE run_id IS NOT NULL;
+      CREATE INDEX work_items_queue_idx
+        ON work_items (state, next_attempt_at, created_at) WHERE active;
+      CREATE INDEX work_items_issue_idx
+        ON work_items (site_key, issue_id, created_at DESC);
+      CREATE INDEX work_items_repository_idx
+        ON work_items (repository_id, state) WHERE active;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

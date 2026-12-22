@@ -18,6 +18,7 @@ relevant checks against your own environment and credentials.
 | Phase 4 | Production hardening, GitHub OAuth/OIDC/App, roles, audit, redaction, metrics, retention, encrypted artifacts, checkpoint/resume. | [Phase 4 verification](/verification/phase-4) |
 | Plan 1 | Automatic factory bootstrap, durable orchestration/approval state, `factory_v1` completion gates, authorized verification exception. | [Factory bootstrap verification](/verification/factory-bootstrap) |
 | Plan 2 | Candidate-bound one-shot approval, fixed separate Publisher App, encrypted committed bundle upload, recoverable push/PR creation, independent GitHub verification, verified receipts. | [Secure publication verification](/verification/secure-publication) |
+| Plan 3 | Signed Jira Cloud ingress, authenticated current-issue policy, durable work-item identity/dedupe, capacity-aware dispatch queue/scheduler, Ready withdrawal, bounded JQL reconciliation, per-run workflow concurrency. | [Jira intake verification](/verification/jira-intake) |
 
 ## What the automated suites demonstrate
 

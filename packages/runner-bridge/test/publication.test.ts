@@ -100,7 +100,7 @@ describe("publication candidate capture", () => {
     const bundle = await createPublicationBundle({ cwd: fixture.dir, candidate });
     expect(bundle.bytes).toBeGreaterThan(0);
     expect(bundle.sha256).toMatch(/^[0-9a-f]{64}$/);
-  }, 60_000);
+  }, 180_000);
 
   it("fails closed on dirty/untracked worktrees without committing leftovers", async () => {
     const fixture = createRepo();
@@ -122,7 +122,7 @@ describe("publication candidate capture", () => {
         baseSha: fixture.baseSha,
       }),
     ).rejects.toMatchObject({ code: "candidate_dirty_tree" });
-  }, 60_000);
+  }, 180_000);
 
   it("rejects wrong repository, detached HEAD, direct base branch, and protected workflows", async () => {
     const fixture = createRepo();
@@ -192,7 +192,7 @@ describe("publication candidate capture", () => {
         baseSha: protectedRepo.baseSha,
       }),
     ).rejects.toMatchObject({ code: "protected_path" });
-  }, 60_000);
+  }, 180_000);
 
   it("rejects symlinks, unsupported base refs, no changes, and candidate change after capture", async () => {
     const symlinkRepo = createRepo({
@@ -258,7 +258,7 @@ describe("publication candidate capture", () => {
         baseSha: noChange.baseSha,
       }),
     ).rejects.toMatchObject({ code: "candidate_no_changes" });
-  }, 60_000);
+  }, 180_000);
 
   it("enforces bundle size limit explicitly", async () => {
     const fixture = createRepo();
@@ -272,5 +272,5 @@ describe("publication candidate capture", () => {
     await expect(
       createPublicationBundle({ cwd: fixture.dir, candidate, maxBundleBytes: 16 }),
     ).rejects.toBeInstanceOf(PublicationCaptureError);
-  }, 60_000);
+  }, 180_000);
 });

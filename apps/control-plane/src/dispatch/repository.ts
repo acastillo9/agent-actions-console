@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { Queryable } from "../runs/repository.js";
 
-export type DispatchState = "pending" | "dispatched" | "failed" | "cancelled";
+export type DispatchState = "pending" | "retrying" | "dispatched" | "failed" | "cancelled";
 
 export interface DispatchRequestRecord {
   id: string;

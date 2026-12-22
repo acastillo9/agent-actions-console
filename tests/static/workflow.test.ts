@@ -56,6 +56,10 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).not.toMatch(/command:|bridge_args:|install_script:|shell:/);
     expect(workflow).toMatch(/allowedModels/);
     expect(workflow).toMatch(/allowedModes/);
+    // Per-run concurrency: unique validated control_plane_run_id or github.run_id fallback.
+    expect(workflow).toMatch(/concurrency:\s*\n(?:\s*#.*\n)*\s*group:\s*superpowers-agent-\$\{\{\s*inputs\.control_plane_run_id\s*!=\s*''\s*&&\s*inputs\.control_plane_run_id\s*\|\|\s*github\.run_id\s*\}\}/);
+    expect(workflow).toMatch(/cancel-in-progress:\s*false/);
+    expect(workflow).not.toMatch(/group:\s*superpowers-agent-\$\{\{\s*github\.ref_name\s*\}\}/);
     // User input/secret expressions must never be interpolated into run scripts.
     const lines = workflow.split("\n");
     let runBlockIndent: number | null = null;
