@@ -480,6 +480,7 @@ export async function createProductionHarness(
         privateKeyPem: appKeys.privateKeyPem,
         apiBaseUrl: github.url,
       },
+      githubWorkflowRepository: { owner: "acastillo9", name: "demo", id: 12345 },
       allowedRepositories: [
         { owner: "acastillo9", name: "demo", id: 12345 },
         { owner: "acastillo9", name: "other", id: 67890 },

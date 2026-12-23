@@ -100,6 +100,7 @@ export interface OperatorSessionInfo {
   user?: { id: string; login: string };
   repositories?: SessionRepositoryRole[];
   canDispatch?: boolean;
+  allowedModels?: string[];
   rollout?: RolloutInfo;
 }
 
@@ -194,6 +195,13 @@ function parseSessionInfo(body: Record<string, unknown>): OperatorSessionInfo {
   }
   if (typeof body.canDispatch === "boolean") {
     result.canDispatch = body.canDispatch;
+  }
+  if (Array.isArray(body.allowedModels)) {
+    const models = body.allowedModels.filter(
+      (model): model is string =>
+        typeof model === "string" && /^[A-Za-z0-9._:/@+-]{1,128}$/.test(model),
+    );
+    if (models.length > 0) result.allowedModels = [...new Set(models)].slice(0, 64);
   }
   if (typeof body.rollout === "object" && body.rollout !== null) {
     const rollout = body.rollout as Record<string, unknown>;

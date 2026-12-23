@@ -409,17 +409,17 @@ export function validateOidcRegistration(
   if (allowed.id !== undefined && allowed.id !== registration.repository.id) {
     throw new GitHubOidcError("Registration repository id does not match allowlist");
   }
+  const workflowRepository = config.githubWorkflowRepository;
+  if (workflowRepository === undefined) {
+    throw new GitHubOidcError("Trusted workflow repository is not configured");
+  }
   if (
     claims.repository.toLowerCase() !==
-      `${registration.repository.owner}/${registration.repository.name}`.toLowerCase()
+      `${workflowRepository.owner}/${workflowRepository.name}`.toLowerCase() ||
+    claims.repositoryId !== workflowRepository.id ||
+    claims.repositoryOwner.toLowerCase() !== workflowRepository.owner.toLowerCase()
   ) {
-    throw new GitHubOidcError("OIDC repository does not match registration");
-  }
-  if (claims.repositoryId !== registration.repository.id) {
-    throw new GitHubOidcError("OIDC repository_id does not match registration");
-  }
-  if (claims.repositoryOwner.toLowerCase() !== registration.repository.owner.toLowerCase()) {
-    throw new GitHubOidcError("OIDC repository_owner does not match registration");
+    throw new GitHubOidcError("OIDC repository does not match the trusted workflow repository");
   }
   if (claims.runId !== registration.githubRunId) {
     throw new GitHubOidcError("OIDC run_id does not match registration");

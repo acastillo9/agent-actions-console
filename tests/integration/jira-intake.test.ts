@@ -540,6 +540,7 @@ describe("Jira intake, scheduling, and reconciliation", () => {
         },
       });
       expect(Object.keys(dispatch.inputs).sort()).toEqual([
+        "checkout_nonce",
         "control_plane_run_id",
         "execution_mode",
         "inactivity_timeout_ms",
@@ -549,6 +550,9 @@ describe("Jira intake, scheduling, and reconciliation", () => {
         "start_mode",
         "supervision_policy",
         "target_ref",
+        "target_repository_id",
+        "target_repository_name",
+        "target_repository_owner",
       ]);
       expect(dispatch.inputs.objective).toBe(run.objective);
       expect(dispatch.inputs.objective).not.toContain("attacker.example");

@@ -18,7 +18,7 @@ Recorded in [../threat-model.md](../threat-model.md) before implementation:
 |---|---|
 | Deployment | **Containerized single-node**: control-plane container behind Caddy TLS/WSS proxy, PostgreSQL 18.7 volume/private network, encrypted local artifact volume; no HA. |
 | Artifact storage | **Encrypted local artifact store**: AES-256-GCM local volume + PostgreSQL metadata, key ring rotation, backup/restore with database. |
-| Repository allowlist | **Configurable exact allowlist, fail-closed**: `ALLOWED_REPOSITORIES=owner/name=immutable_id` (no wildcards; empty denies), exact `ALLOWED_WORKFLOW_REFS`, fixed reviewed workflow path; repository A token cannot register B. |
+| Repository allowlist | **Configurable exact allowlist plus central workflow repository, fail-closed**: `GITHUB_WORKFLOW_REPOSITORY=owner/name=immutable_id` hosts the reviewed workflow/runner; exact target `ALLOWED_REPOSITORIES=owner/name=immutable_id` (no wildcards; empty denies), exact central `ALLOWED_WORKFLOW_REFS`; one-time brokered target checkout. Central OIDC cannot skip pending-run/nonce/grant checks for cross-repository targets. |
 | Roles | **GitHub permission + explicit approver/admin lists**: read/triage viewer; write/maintain operator; explicit approver or repo admin approver; explicit admin or repo admin admin; explicit elevations still require current repository access; permission cache bounded and re-checked per WS message. |
 | Retention | **30-day runs/artifacts, 365-day audit**: ended runs/events/commands/checkpoints/artifact blobs vs append-only security audit metadata; scheduled maintenance cleanup; active runs excluded. |
 | Cross-run resume | **Required at safe boundaries**: only at idle `agent_settled` boundary with no active tool/subagent/RPC command/blocking dialog; old run `checkpointed`; encrypted checkpoint; fresh resume workflow restores Git/session, verifies repository/versions/hashes/session/leaf/messages, delivers optional settled answer once; never restores in-flight state, auto-approves/merges, discards uncommitted files, or repeats prior push/PR side effects; immutable lineage. |
@@ -407,6 +407,41 @@ pnpm live:smoke
 # Opt-in Phase 3 design-to-PR live acceptance against a disposable private repository:
 # LIVE3_TARGET_DIR=/path/to/disposable/private/clone LIVE3_GH_REPO=owner/repo pnpm live:phase3
 ```
+
+## Central workflow and brokered target checkout verification (2026-12-23)
+
+The trusted workflow/runner-source repository and target checkout are decoupled:
+
+- **Config/DB:** production fails closed without `GITHUB_WORKFLOW_REPOSITORY` plus immutable ID;
+  migration 7 adds persisted central workflow identity, hashed checkout dispatch binding, central
+  workflow-attempt uniqueness, and one-grant-per-run/attempt `runner_checkout_grants`. Existing
+  runs backfill central identity from their old same-repository target. Target Jira `baseRef` is
+  validated independently of central `ALLOWED_WORKFLOW_REFS`.
+- **Broker:** `POST /api/runner/checkout-grant` validates central workflow OIDC, pending
+  run/dispatch state, deterministic one-time nonce hash, exact target allowlist/ID/ref, and
+  single-use attempt ownership. It returns a short-lived target-scoped `contents:read` App token
+  with `no-store`; tokens are not persisted, audited, or logged. Wrong target/nonce and replay
+  attempts fail without burning a valid token; duplicate attempt issuance fails closed.
+- **Workflow:** `.github/workflows/superpowers-agent.yml` builds `.agent-runner` from trusted
+  `github.sha`, requests the masked broker token through `--checkout-grant`, checks out `target`
+  separately with `persist-credentials:false`, verifies target remote/immutable ID/non-fork/commit,
+  and starts Pi with `--cwd target`. Checkout token and dispatch nonce are absent from the bridge
+  step environment. Central workflow choices and runtime allowlist include `deepseek-v4.1-flash`;
+  the UI obtains models from `/api/session`.
+- **Tests added/updated:** `tests/integration/central-runner.test.ts` proves central dispatch
+  fields/repository, wrong-target/nonce rejection, one-time token issuance and downscoping
+  (`contents:read`, one repository), replay/duplicate rejection, OIDC-granted cross-repository
+  registration, no token in audit rows, central cancellation, and grant bypass rejection.
+  `packages/runner-bridge/test/remote/checkout-grant.test.ts` covers broker client validation,
+  no response-body leakage, masking, and `GITHUB_OUTPUT`. Static workflow tests enforce dual
+  checkouts, broker usage, token/nonce isolation from Pi env, pinned actions, and model options.
+  Integration target dispatch tests now prove no target source/workflow assumption is required by
+  the control plane.
+
+Run the full gate under Node `v22.23.1` after these changes (no paid model calls). Live paid
+acceptance against `acastillo9/lora-marketplace` remains opt-in and requires operator deployment of
+the central workflow and control-plane environment variables; automated tests never call real
+GitHub/Jira/model services.
 
 ## Changed files (summary)
 

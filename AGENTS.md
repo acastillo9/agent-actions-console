@@ -134,8 +134,10 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   `--session-dir` (never `--no-session`). Never route browser input into argv or a shell.
 - Production control plane fails closed: reject shared Phase 2 tokens when
   `NODE_ENV=production`/`CONTROL_PLANE_ENV=production`, require HTTPS `PUBLIC_URL`, Secure cookies,
-  GitHub OAuth/OIDC/App config, exact `ALLOWED_REPOSITORIES=owner/name=immutable_id` (no
-  wildcards), exact `ALLOWED_WORKFLOW_REFS`, fixed reviewed workflow file, `SESSION_SECRET`,
+  GitHub OAuth/OIDC/App config, `GITHUB_WORKFLOW_REPOSITORY=owner/name=immutable_id` for the single
+  central workflow/runner source, exact target `ALLOWED_REPOSITORIES=owner/name=immutable_id` (no
+  wildcards), exact `ALLOWED_WORKFLOW_REFS`, fixed reviewed workflow file, brokered one-time
+  target-scoped `contents:read` checkout grants (no App key/token in the workflow or Pi env), `SESSION_SECRET`,
   artifact store/key, and reject anonymous operator paths. Dev static tokens are local/test only
   and never public. OIDC/session/OAuth tokens never leak to logs, URLs, browser responses, event
   history, audit, or database plaintext; OIDC claims/JWKS/replay/attempt/repository binding and

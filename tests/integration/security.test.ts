@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -137,20 +137,49 @@ async function registerProductionRunner(
   const repoName = input.repoName ?? "demo";
   const repoId = input.repoId ?? (repoName === "other" ? 67890 : 12345);
   const runId = input.runId ?? 1000;
+  const isCrossRepository = repoName !== "demo" || repoId !== 12345;
+  let controlPlaneRunId: string | undefined;
+  const attempt = input.attempt ?? 1;
+  const workflowSha = input.workflowSha ?? "b".repeat(40);
+  if (isCrossRepository) {
+    controlPlaneRunId = randomUUID();
+    await harness.server.runs.create({
+      id: controlPlaneRunId,
+      repository: { owner: "acastillo9", name: repoName, id: repoId },
+      workflowRepository: { owner: "acastillo9", name: "demo", id: 12345 },
+      githubRunId: null,
+      githubRunAttempt: null,
+      ref: "main",
+      sha: "0".repeat(40),
+      status: "queued",
+      dispatchState: "dispatched",
+      workflowRef: "refs/heads/main",
+      workflowSha,
+    });
+    await harness.db.pool.query(
+      `INSERT INTO runner_checkout_grants
+         (id, run_id, workflow_repository_id, github_run_id, github_run_attempt,
+          repository_owner, repository_name, repository_id, ref, expires_at)
+       VALUES ($1,$2,12345,$3,$4,'acastillo9',$5,$6,'main', now() + interval '5 minutes')`,
+      [randomUUID(), controlPlaneRunId, runId, attempt, repoName, repoId],
+    );
+  }
   const token = harness.oidcToken({
-    repoName,
-    repoId,
+    repoName: "demo",
+    repoId: 12345,
     runId,
-    attempt: input.attempt ?? 1,
-    ...(input.workflowSha !== undefined ? { workflowSha: input.workflowSha } : {}),
+    attempt,
+    workflowSha,
   });
   const socket = await harness.connectRunnerSocket(token);
   const frame = await socket.register(
     harness.registration({
       repository: { owner: "acastillo9", name: repoName, id: repoId },
       githubRunId: runId,
-      githubRunAttempt: input.attempt ?? 1,
-      ...(input.workflowSha !== undefined ? { workflowSha: input.workflowSha } : {}),
+      githubRunAttempt: attempt,
+      ...(controlPlaneRunId !== undefined ? { controlPlaneRunId } : {}),
+      workflowRef: "refs/heads/main",
+      workflowSha,
       ...(input.registrationOverrides ?? {}),
     }),
   );
@@ -1248,8 +1277,10 @@ describe("Phase 4 limits, central redaction, retention, load, and drills", () =>
 
     // Retention cleanup: backdate old run/checkpoint/audit; keep active/recent rows.
     const oldRun = await harness.db.pool.query<{ id: string }>(
-      `INSERT INTO runs (id, repository_owner, repository_name, repository_id, ref, sha, status, ended_at, created_at, updated_at)
-       VALUES (gen_random_uuid(), 'acme', 'target', 42, 'main', $1, 'completed', now() - interval '2 days', now() - interval '2 days', now() - interval '2 days')
+      `INSERT INTO runs (id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         ref, sha, status, ended_at, created_at, updated_at)
+       VALUES (gen_random_uuid(), 'acme', 'target', 42, 'acme', 'target', 42, 'main', $1, 'completed', now() - interval '2 days', now() - interval '2 days', now() - interval '2 days')
        RETURNING id`,
       ["b".repeat(40)],
     );
@@ -1294,8 +1325,10 @@ describe("Phase 4 limits, central redaction, retention, load, and drills", () =>
       [oldCheckpointId, storedArtifact.bytes, storedArtifact.sha256, storageKey],
     );
     const activeOldRun = await harness.db.pool.query<{ id: string }>(
-      `INSERT INTO runs (id, repository_owner, repository_name, repository_id, ref, sha, status, created_at, updated_at)
-       VALUES (gen_random_uuid(), 'acme', 'target', 42, 'main', $1, 'running', now() - interval '2 days', now() - interval '2 days')
+      `INSERT INTO runs (id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         ref, sha, status, created_at, updated_at)
+       VALUES (gen_random_uuid(), 'acme', 'target', 42, 'acme', 'target', 42, 'main', $1, 'running', now() - interval '2 days', now() - interval '2 days')
        RETURNING id`,
       ["c".repeat(40)],
     );

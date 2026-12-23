@@ -9,14 +9,17 @@ outline: deep
 Production remote mode uses separate GitHub mechanisms:
 
 1. **OAuth / App user authorization** authenticates human operators.
-2. **A least-privilege dispatch GitHub App** dispatches and cancels the fixed workflow.
-3. **GitHub Actions OIDC** authenticates runners without a static runner token.
+2. **A least-privilege GitHub App** dispatches/cancels the fixed workflow in the central repository
+   and brokers read-only checkout tokens for allowlisted target repositories.
+3. **GitHub Actions OIDC** authenticates central runners without a static runner token.
 4. **An optional, separate least-privilege Publisher App** enables secure hosted PR publication
    (`PUBLISHING_ENABLED=true`); it is never available to the agent workflow.
 
-The trusted workflow lives at `.github/workflows/superpowers-agent.yml` in the allowlisted
-repository. The workflow ref must be allowlisted and trusted; the target ref is a same-repository
-branch, tag, or commit SHA.
+The trusted workflow lives at `.github/workflows/superpowers-agent.yml` in the central
+`GITHUB_WORKFLOW_REPOSITORY`. That repository hosts the reviewed workflow and runner source.
+`ALLOWED_REPOSITORIES` lists the target repositories Pi may work on; target repositories require no
+workflow, runner, or console files. The central workflow first builds trusted source, then brokers
+read-only access to the target and checks it out into a separate directory before Pi starts.
 
 ## 1. Configure operator login (OAuth)
 
@@ -45,26 +48,30 @@ at least one allowlisted repository with a matching immutable ID, encrypts a ser
 the OAuth token for bounded permission re-checks, and issues an opaque session cookie. The browser
 never receives the OAuth token.
 
-## 2. Configure the GitHub App for dispatch and cancel
+## 2. Configure the GitHub App for central dispatch, target checkout, and cancel
 
-Create a GitHub App and install it **only on allowlisted repositories**:
+Create a GitHub App installed on the **central workflow repository and every allowlisted target**:
 
-- Repository permission: **Actions: Read and write** (needed for workflow dispatch and cancelling
-  Actions runs).
+- Repository permission: **Actions: Read and write** (focused use: workflow dispatch and cancelling
+  Actions runs in `GITHUB_WORKFLOW_REPOSITORY`).
+- Repository permission: **Contents: Read-only** (focused use: target metadata and brokered
+  read-only checkout tokens; do not grant write).
 - Repository metadata read is included automatically.
 - Do not grant contents write, pull-request write, or merge permissions. Do not use a broad PAT.
 
-Set:
+Set these **only in the control-plane environment**:
 
 ```dotenv
 GITHUB_APP_ID=123456
 GITHUB_APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
 ```
 
-The control plane signs a short-lived App JWT, resolves the repository installation, caches the
-installation token near expiry, and verifies repository metadata before dispatch. It calls only the
-fixed workflow dispatch and Actions cancel endpoints with validated inputs. Forks, repository ID
-mismatches, disallowed workflow refs, and non-allowlisted models are rejected.
+The control plane signs a short-lived App JWT, resolves each repository installation, and caches
+installation tokens separated by repository scope and permission set. Dispatch/cancel requests
+`actions:write` scoped to the central workflow repository; target metadata and checkout grants
+request only `contents:read` scoped to one exact target repository. No App private key is stored in
+the Actions workflow. Forks, target/repository ID mismatches, disallowed central workflow refs,
+and non-allowlisted models are rejected.
 
 ## 2b. Optional: configure the separate Publisher App for secure hosted PR publication
 
@@ -132,9 +139,10 @@ HTTPS is required except for loopback test fixtures.
 
 ## 4. Configure the trusted workflow repository
 
-The allowlisted repository must contain this project's trusted workflow, runner bridge, companion
-extension, and pinned installer on the allowed workflow ref. Only allowlist refs whose contents you
-trust.
+The central repository named by `GITHUB_WORKFLOW_REPOSITORY` must contain this project's trusted
+workflow, runner bridge, companion extension, and pinned installer on the allowed workflow ref,
+with an immutable repository ID. Only allowlist refs whose contents you trust. Target repositories
+do not need these files.
 
 ### Repository secret
 
@@ -156,40 +164,52 @@ trust.
 
 The fixed workflow accepts only validated inputs:
 
-- `target_ref` — same-repository branch, tag, or commit.
+- `target_repository_owner`, `target_repository_name`, `target_repository_id` — exact allowlisted
+  target checkout identity, verified before Pi starts.
+- `target_ref` — target branch, tag, or commit.
 - `objective` — non-empty, bounded objective.
-- `model` — currently `kimi-k3.1-pro` in the reviewed workflow. Changing it requires updating both
-  the workflow allowlist and the control plane `ALLOWED_MODELS`.
+- `model` — `kimi-k3.1-pro` or `deepseek-v4.1-flash` in the reviewed central workflow. Enabling a
+  model requires updating the central workflow choice/runtime allowlist and control-plane
+  `ALLOWED_MODELS`; target repositories need no change. Confirm your Pi provider credentials accept
+  the exact model identifier.
 - `execution_mode` — `inline` or `subagent`.
-- `control_plane_run_id` — optional correlation UUID supplied by browser dispatch.
-- `resume_from_run_id` — optional checkpointed source run UUID; requires `control_plane_run_id`.
-- `inactivity_timeout_ms` — optional bounded override for manual dispatch.
+- `control_plane_run_id` — required pending run UUID supplied by control-plane dispatch.
+- `checkout_nonce` — required deterministic one-time binding from control-plane dispatch, used only
+  by the trusted pre-agent checkout broker step and never passed to Pi.
+- `resume_from_run_id` — optional checkpointed source run UUID.
+- `inactivity_timeout_ms` — optional bounded override.
 
 Arbitrary workflow files, shell commands, package URLs, setup scripts, and fork refs are not
-accepted.
+accepted. Target checkout uses a separate `contents:read` installation token issued by
+`POST /api/runner/checkout-grant`; App keys remain in the control plane and the token is never
+persisted, logged, or put in Pi's environment.
 
 ## 5. Configure repository allowlists
 
 Use exact entries with immutable numeric IDs:
 
 ```dotenv
-ALLOWED_REPOSITORIES=your-org/your-repo=123456789,another-org/other=987654321
+GITHUB_WORKFLOW_REPOSITORY=your-org/agent-actions-console=123456788
+ALLOWED_REPOSITORIES=your-org/lora-marketplace=123456789,another-org/other=987654321
 ALLOWED_WORKFLOW_REFS=refs/heads/main
-ALLOWED_MODELS=kimi-k3.1-pro
+ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash
 ```
 
-Find the immutable repository ID with:
+Find immutable repository IDs with:
 
 ```bash
-gh api repos/your-org/your-repo --jq .id
+gh api repos/your-org/agent-actions-console --jq .id
+gh api repos/your-org/lora-marketplace --jq .id
 ```
 
 Rules:
 
 - No wildcards, duplicates, or name-only entries in production.
-- Workflow refs must be exact `refs/heads/<branch>` values; the reviewed workflow file is fixed.
-- The target repository must be the same repository as the workflow run, not a fork.
-- The GitHub App must be installed on each allowlisted repository.
+- `GITHUB_WORKFLOW_REPOSITORY` is the single central workflow/runner source; its ID is required.
+- `ALLOWED_REPOSITORIES` are targets. They need no `.github/workflows`, runner packages, or console
+  integration files; only allowlist repositories whose code you trust in the runner.
+- Workflow refs must be exact `refs/heads/<branch>` values for the central repository.
+- The GitHub App must be installed on the central repository and each allowlisted target.
 - Add optional explicit elevations only for users who still have current repository access:
 
 ```dotenv
@@ -205,8 +225,14 @@ The reviewed workflow intentionally:
 - Grants only `contents: read` and `id-token: write`.
 - Uses pinned action commits, Node from `.nvmrc`, pnpm `11.5.3`, Pi `1.10.0`, and Superpowers
   `7.1.0` at commit `522986dabe61efd8bee711a6ffe30df679cf6195`.
-- Installs from the lockfile and verifies the resolved checkout commit and same-repository remote.
-- Does not interpolate inputs or secrets into shell scripts.
+- Checks out its own trusted source at `github.sha` and builds from the central lockfile before any
+  target code is present.
+- Brokers a masked, one-time, target-scoped `contents:read` token via central OIDC + pending run +
+  checkout nonce; checks out the target separately with `persist-credentials:false`.
+- Verifies the resolved central commit, target remote, immutable repository ID, non-fork identity,
+  and target commit before starting Pi with the target as `--cwd`.
+- Does not expose checkout token, App key, or dispatch nonce to Pi, and does not interpolate inputs
+  or secrets into shell scripts.
 - Uploads only bounded, redacted runner artifacts for 7 days.
 - Never carries `GH_TOKEN`/publisher credentials and never lets the agent push, create a pull
   request, or merge. Only the separate fixed control-plane publisher may publish the exact approved
@@ -219,8 +245,11 @@ The reviewed workflow intentionally:
 - A viewer can read but not prompt; an operator can prompt and answer ordinary dialogs; only an
   approver can approve finish or security-sensitive decisions; only an admin can dispatch, cancel,
   checkpoint, or resume.
-- A repository A OIDC token cannot register repository B or another run/attempt.
-- A fork or mismatched repository ID cannot be dispatched.
+- A central OIDC token cannot register a cross-repository target without a valid pending run,
+  checkout nonce, and one-time checkout grant; replay or duplicate grant issuance fails closed.
+- A fork or mismatched target ID cannot be dispatched or checked out.
+- Target code cannot mint a second checkout grant after Pi starts; cross-repository path/run
+  mismatches fail closed.
 - Removing repository access denies subsequent WebSocket commands within the permission-cache
   bound.
 - Audit records contain actor, action, target, result, and correlation without tokens or prompt

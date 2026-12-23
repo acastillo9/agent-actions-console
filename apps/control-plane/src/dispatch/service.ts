@@ -20,6 +20,7 @@ import type { RunRecord, RunsRepository } from "../runs/repository.js";
 import type { GitHubClient } from "../auth/github-api.js";
 import { GitHubApiError } from "../auth/github-api.js";
 import { sha256Hex } from "../auth/crypto.js";
+import { checkoutNonceForRun } from "../auth/dispatch-binding.js";
 import { findAllowedRepository } from "../auth/policy.js";
 import { toRunDetail, type RunDetail } from "../runs/repository.js";
 import type { OrchestrationRepository } from "../orchestration/repository.js";
@@ -243,6 +244,14 @@ export class DispatchService {
     if (this.deps.config.githubApp === undefined) {
       throw new DispatchError(503, "DISPATCH_NOT_CONFIGURED", "GitHub App is not configured");
     }
+    const workflowRepository = this.deps.config.githubWorkflowRepository;
+    if (workflowRepository === undefined) {
+      throw new DispatchError(
+        503,
+        "DISPATCH_NOT_CONFIGURED",
+        "Trusted workflow repository is not configured",
+      );
+    }
 
     // Resolve resume source/metadata before idempotency hashing so identical
     // requests hash identically and invalid resume sources never create runs.
@@ -334,6 +343,8 @@ export class DispatchService {
 
     const requestSummary = {
       repository: `${owner}/${name}`,
+      workflowRepository: `${workflowRepository.owner}/${workflowRepository.name}`,
+      workflowRepositoryId: workflowRepository.id,
       targetRef,
       objective,
       model,
@@ -418,6 +429,10 @@ export class DispatchService {
 
     const newRunId = randomUUID();
     const dispatchId = randomUUID();
+    const checkoutNonce = checkoutNonceForRun(
+      this.deps.config.sessionSecret,
+      newRunId,
+    );
     const nowIso = new Date(this.now()).toISOString();
     const inserted = await withTransaction(this.deps.pool, async (client) => {
       // Serialize per-repository active count and actor rate-limit checks.
@@ -464,6 +479,7 @@ export class DispatchService {
         {
           id: newRunId,
           repository: { owner, name, id: repositoryId },
+          workflowRepository,
           githubRunId: null,
           githubRunAttempt: null,
           ref: targetRef,
@@ -478,6 +494,7 @@ export class DispatchService {
           dispatchedAt: nowIso,
           createdBy: actor.login,
           workflowRef,
+          checkoutBindingHash: sha256Hex(checkoutNonce),
           ...(resumeFromRunId !== null ? { resumeFromRunId } : {}),
           ...(checkpointId !== null ? { resumeFromCheckpointId: checkpointId } : {}),
           ...(pendingAnswer !== null ? { resumeAnswer: pendingAnswer } : {}),
@@ -528,6 +545,9 @@ export class DispatchService {
 
     const run = inserted.run;
     const inputs: Record<string, string> = {
+      target_repository_owner: owner,
+      target_repository_name: name,
+      target_repository_id: String(repositoryId),
       target_ref: targetRef,
       objective,
       model,
@@ -535,12 +555,18 @@ export class DispatchService {
       start_mode: startMode,
       supervision_policy: supervisionPolicy,
       control_plane_run_id: run.id,
+      checkout_nonce: checkoutNonce,
       resume_from_run_id: resumeFromRunId ?? "",
       inactivity_timeout_ms:
         input.inactivityTimeoutMs !== undefined ? String(input.inactivityTimeoutMs) : "",
     };
     try {
-      await this.deps.github.dispatchWorkflow(owner, name, workflowRef, inputs);
+      await this.deps.github.dispatchWorkflow(
+        workflowRepository.owner,
+        workflowRepository.name,
+        workflowRef,
+        inputs,
+      );
     } catch {
       const errorMessage = "GitHub workflow dispatch failed";
       await this.deps.runs.updateDispatchState(run.id, "failed", errorMessage).catch(() => undefined);
@@ -588,6 +614,7 @@ export class DispatchService {
       correlationId: idempotencyKey,
       details: {
         repository: `${owner}/${name}`,
+        workflowRepository: `${workflowRepository.owner}/${workflowRepository.name}`,
         workflowRef,
         model,
         executionMode,
@@ -668,6 +695,15 @@ export class DispatchService {
         retryable: false,
       });
     }
+    const workflowRepository = this.deps.config.githubWorkflowRepository;
+    if (workflowRepository === undefined) {
+      throw new DispatchError(
+        503,
+        "DISPATCH_NOT_CONFIGURED",
+        "Trusted workflow repository is not configured",
+        { retryable: false },
+      );
+    }
     const targetRef = validateTargetRef(parsedInput.targetRef ?? "");
     const objective = validateObjective(parsedInput.objective ?? "");
     const model = parsedInput.model ?? "";
@@ -681,6 +717,8 @@ export class DispatchService {
     const supervisionPolicy: SupervisionPolicy = "factory_v1";
     const requestSummary = {
       repository: `${owner}/${name}`,
+      workflowRepository: `${workflowRepository.owner}/${workflowRepository.name}`,
+      workflowRepositoryId: workflowRepository.id,
       targetRef,
       objective,
       model,
@@ -795,6 +833,10 @@ export class DispatchService {
       }
       const newRunId = randomUUID();
       const newDispatchId = randomUUID();
+      const checkoutNonce = checkoutNonceForRun(
+        this.deps.config.sessionSecret,
+        newRunId,
+      );
       const nowIso = new Date(this.now()).toISOString();
       const inserted = await withTransaction(this.deps.pool, async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
@@ -857,6 +899,7 @@ export class DispatchService {
           {
             id: newRunId,
             repository: { owner, name, id: repositoryId },
+            workflowRepository,
             githubRunId: null,
             githubRunAttempt: null,
             ref: targetRef,
@@ -871,6 +914,7 @@ export class DispatchService {
             dispatchedAt: nowIso,
             createdBy: actor.login,
             workflowRef,
+            checkoutBindingHash: sha256Hex(checkoutNonce),
             workItemId: input.workItemId,
           },
           client,
@@ -967,6 +1011,9 @@ export class DispatchService {
     }
 
     const inputs: Record<string, string> = {
+      target_repository_owner: owner,
+      target_repository_name: name,
+      target_repository_id: String(repositoryId),
       target_ref: targetRef,
       objective,
       model,
@@ -974,11 +1021,17 @@ export class DispatchService {
       start_mode: startMode,
       supervision_policy: supervisionPolicy,
       control_plane_run_id: run.id,
+      checkout_nonce: checkoutNonceForRun(this.deps.config.sessionSecret, run.id),
       resume_from_run_id: "",
       inactivity_timeout_ms: "",
     };
     try {
-      await this.deps.github.dispatchWorkflow(owner, name, workflowRef, inputs);
+      await this.deps.github.dispatchWorkflow(
+        workflowRepository.owner,
+        workflowRepository.name,
+        workflowRef,
+        inputs,
+      );
     } catch (error) {
       const status = error instanceof GitHubApiError ? error.status : 0;
       const retryable = isRetryableGitHubStatus(status);
@@ -1040,6 +1093,7 @@ export class DispatchService {
       correlationId: idempotencyKey,
       details: {
         repository: `${owner}/${name}`,
+        workflowRepository: `${workflowRepository.owner}/${workflowRepository.name}`,
         workflowRef,
         model,
         executionMode,
@@ -1158,12 +1212,22 @@ export class DispatchService {
       throw new DispatchError(503, "CANCEL_NOT_CONFIGURED", "GitHub App is not configured");
     }
     try {
+      const workflowRepository =
+        run.workflowRepository ?? this.deps.config.githubWorkflowRepository;
+      if (workflowRepository === undefined) {
+        throw new DispatchError(
+          503,
+          "CANCEL_NOT_CONFIGURED",
+          "Trusted workflow repository is not configured",
+        );
+      }
       await this.deps.github.cancelWorkflowRun(
-        run.repositoryOwner,
-        run.repositoryName,
+        workflowRepository.owner,
+        workflowRepository.name,
         run.githubRunId,
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof DispatchError) throw error;
       await this.deps.audit.recordBestEffort({
         actor: { type: actor.type, id: actor.id, login: actor.login },
         runId: run.id,

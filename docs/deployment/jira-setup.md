@@ -30,8 +30,11 @@ explicit operator-only runbook in
    and add/read issue comments. Do not grant project administration, issue deletion, or arbitrary
    edit rights beyond these mapped workflows. Jira issue content is **data**, never authentication,
    authorization, or infrastructure configuration.
-3. Exact allowlisted repositories in `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id`, exact
-   `ALLOWED_WORKFLOW_REFS`, and exact `ALLOWED_MODELS`.
+3. Exact allowlisted target repositories in `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id`,
+   the central trusted workflow repository and exact refs in
+   `GITHUB_WORKFLOW_REPOSITORY` / `ALLOWED_WORKFLOW_REFS`, and exact `ALLOWED_MODELS`. The GitHub
+   App must be installed on the central workflow repository and each allowlisted target with
+   Actions read/write and Contents read so the control plane can broker private target checkout.
 4. A Jira custom field id for acceptance criteria (for example `customfield_10042`) containing
    bounded plain text or ADF rich text. Missing/oversized acceptance criteria are typed rejections
    and are never silently truncated.
@@ -86,9 +89,11 @@ JIRA_SYNC_RETRY_MAX_DELAY_MS=300000
 Mapping rules:
 
 - Project keys are exact; wildcards, duplicate projects/repositories, unknown repositories, missing
-  immutable repository ids, unconfigured refs/models, arbitrary URLs, and per-issue infrastructure
+  immutable repository ids, invalid/unknown models, arbitrary URLs, and per-issue infrastructure
   overrides are rejected at startup. Every mapped project dispatches the fixed reviewed workflow
-  with `start_mode=automatic` and `supervision_policy=factory_v1`.
+  from `GITHUB_WORKFLOW_REPOSITORY` with `start_mode=automatic` and
+  `supervision_policy=factory_v1`. A mapping’s `baseRef` is an exact target branch/tag/commit ref,
+  independent of the central workflow’s `ALLOWED_WORKFLOW_REFS`.
 - One Jira site is configured initially; work-item identity is `(site_key, immutable issue_id)` so
   additional sites can be added later without changing run identity.
 - `JIRA_SYNC_TARGETS` is required for every category when sync is `enabled` (per-project overrides

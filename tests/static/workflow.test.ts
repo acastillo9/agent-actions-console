@@ -31,7 +31,7 @@ describe("trusted GitHub Actions workflow and installer", () => {
     }
     expect(workflow).toContain("EXPECTED_REMOTE=\"https://github.com/${GITHUB_REPOSITORY}\"");
     expect(workflow).toContain("repository: ${{ github.repository }}");
-    expect(workflow).toContain("node-version-file: .nvmrc");
+    expect(workflow).toContain("node-version-file: .agent-runner/.nvmrc");
     expect(workflow).toContain("version: 11.5.3");
     expect(workflow).toContain("pnpm install --frozen-lockfile");
     expect(workflow).not.toContain("--no-session");
@@ -126,8 +126,32 @@ describe("trusted GitHub Actions workflow and installer", () => {
       '--extension "${COMPANION_EXTENSION}"',
     );
     expect(workflow).toContain(
-      'COMPANION_EXTENSION="${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"',
+      'COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"',
     );
+    expect(workflow).toContain("path: .agent-runner");
+    expect(workflow).toContain("path: target");
+    expect(workflow).toContain("--checkout-grant");
+    expect(workflow).toContain("token: ${{ steps.checkout_grant.outputs.token }}");
+    expect(workflow).toContain("persist-credentials: false");
+    expect(workflow).toContain("--cwd \"${TARGET_DIR}\"");
+    expect(workflow).toContain("--run-sha \"$RESOLVED_TARGET_SHA\"");
+    expect(workflow).toContain("deepseek-v4.1-flash");
+    expect(workflow).toContain("target_repository_id:");
+    expect(workflow).toContain("Request one-time target checkout grant");
+    // The workflow holds no checkout App key; the control plane brokers the
+    // scoped token and does not place it in the Pi bridge job environment.
+    expect(workflow).not.toMatch(/TARGET_CHECKOUT_APP|CHECKOUT_APP_PRIVATE_KEY/);
+    const bridgeStep = workflow.slice(
+      workflow.indexOf("- name: Start remote Pi bridge"),
+      workflow.indexOf("- name: Upload bounded redacted run artifacts"),
+    );
+    expect(bridgeStep).not.toMatch(/\btoken:\s*\$\{\{/);
+    expect(bridgeStep).not.toContain("TARGET_CHECKOUT_TOKEN");
+    expect(bridgeStep).not.toContain("CHECKOUT_NONCE");
+    expect(bridgeStep).not.toContain("RUN_CHECKOUT_NONCE");
+    expect(workflow).toMatch(/RUN_CHECKOUT_NONCE:\s*\$\{\{\s*inputs\.checkout_nonce\s*\}\}/);
+    expect(workflow).toMatch(/RUN_REPOSITORY_OWNER:\s*\$\{\{\s*inputs\.target_repository_owner\s*\}\}/);
+    expect(workflow).toMatch(/RUN_REPOSITORY_ID:\s*\$\{\{\s*inputs\.target_repository_id\s*\}\}/);
     // Finish publishing stays disabled by default in the trusted read-only workflow.
     expect(workflow).not.toContain("--allow-finish-publish");
     expect(workflow).not.toContain("RUN_FINISH_PUBLISH_ENABLED");

@@ -708,8 +708,10 @@ describe("Jira lifecycle synchronization and rollout", () => {
     const harness = await createLifecycleHarness({ maxRunsPerRepository: 1 });
     // Occupy the only repository slot so intake remains durably queued.
     await harness.db.pool.query(
-      `INSERT INTO runs (id, repository_owner, repository_name, repository_id, ref, sha, status)
-       VALUES ($1, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
+      `INSERT INTO runs (id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         ref, sha, status)
+       VALUES ($1, 'acme', 'target', 42, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
       [randomUUID(), "b".repeat(40)],
     );
     const issue = addIssue(harness, { key: "PROJ-201" });
@@ -1207,8 +1209,10 @@ describe("Jira lifecycle synchronization and rollout", () => {
       },
     });
     await harness.db.pool.query(
-      `INSERT INTO runs (id, repository_owner, repository_name, repository_id, ref, sha, status)
-       VALUES ($1, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
+      `INSERT INTO runs (id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         ref, sha, status)
+       VALUES ($1, 'acme', 'target', 42, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
       [randomUUID(), "c".repeat(40)],
     );
     const issue = addIssue(harness, { key: "PROJ-501" });
@@ -1543,8 +1547,10 @@ describe("Jira lifecycle synchronization and rollout", () => {
     });
     const blockerId = randomUUID();
     await harness.db.pool.query(
-      `INSERT INTO runs (id, repository_owner, repository_name, repository_id, ref, sha, status)
-       VALUES ($1, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
+      `INSERT INTO runs (id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         ref, sha, status)
+       VALUES ($1, 'acme', 'target', 42, 'acme', 'target', 42, 'refs/heads/main', $2, 'running')`,
       [blockerId, "d".repeat(40)],
     );
 

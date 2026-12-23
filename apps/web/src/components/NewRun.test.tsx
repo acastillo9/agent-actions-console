@@ -94,6 +94,40 @@ describe("NewRun", () => {
     );
   });
 
+  it("uses server-provided allowlisted models for new dispatches", async () => {
+    mocks.dispatchRun.mockResolvedValue({
+      run: { id: "33333333-3333-4333-8333-333333333333" },
+      dispatch: { id: "d3", state: "dispatched", idempotentReplay: false },
+    });
+    render(
+      <NewRun
+        repositories={[{ owner: "acastillo9", name: "lora-marketplace", role: "admin" }]}
+        allowedModels={["kimi-k3.1-pro", "deepseek-v4.1-flash"]}
+      />,
+    );
+    const model = screen.getByTestId("new-run-model") as HTMLSelectElement;
+    expect([...model.options].map((option) => option.value)).toEqual([
+      "kimi-k3.1-pro",
+      "deepseek-v4.1-flash",
+    ]);
+    fireEvent.change(model, { target: { value: "deepseek-v4.1-flash" } });
+    fireEvent.change(screen.getByTestId("new-run-objective"), {
+      target: { value: "Use the centrally configured model" },
+    });
+    fireEvent.click(screen.getByTestId("new-run-submit"));
+    await waitFor(() => expect(mocks.dispatchRun).toHaveBeenCalledTimes(1));
+    expect(mocks.dispatchRun).toHaveBeenCalledWith(
+      {
+        repository: "acastillo9/lora-marketplace",
+        targetRef: "main",
+        objective: "Use the centrally configured model",
+        model: "deepseek-v4.1-flash",
+        executionMode: "inline",
+      },
+      expect.stringMatching(/^ui-/),
+    );
+  });
+
   it("renders nothing without admin repository access and shows dispatch errors", async () => {
     const { container, rerender } = render(
       <NewRun repositories={[{ owner: "acastillo9", name: "demo", role: "operator" }]} />,

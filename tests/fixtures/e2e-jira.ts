@@ -234,12 +234,13 @@ async function seedRun(
     const githubRunId = 7000 + (Number.parseInt(input.runId.slice(0, 4), 16) % 9000);
     await client.query(
       `INSERT INTO runs (
-         id, repository_owner, repository_name, repository_id, github_run_id,
-         github_run_attempt, ref, sha, objective, model, execution_mode, status,
+         id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
+         github_run_id, github_run_attempt, ref, sha, objective, model, execution_mode, status,
          dispatch_state, dispatched_at, created_by, workflow_ref, pull_request,
          result, error_summary, ended_at, work_item_id, created_at, updated_at
        ) VALUES (
-         $1,'acme','target',42,$9,1,'main',$2,'seeded objective','fake-model','inline',$3,
+         $1,'acme','target',42,'acme','target',42,$9,1,'main',$2,'seeded objective','fake-model','inline',$3,
          'dispatched',now(),'jira-intake:primary','refs/heads/main',$4::jsonb,$5::jsonb,
          $6,$7,$8, now() - interval '5 minutes', now()
        )`,

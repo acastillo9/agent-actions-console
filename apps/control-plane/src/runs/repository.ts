@@ -34,6 +34,7 @@ export interface RunRecord {
   repositoryOwner: string;
   repositoryName: string;
   repositoryId: number;
+  workflowRepository?: { owner: string; name: string; id: number };
   githubRunId: number | null;
   githubRunAttempt: number | null;
   ref: string;
@@ -66,6 +67,7 @@ export interface RunRecord {
   createdBy: string | null;
   workflowRef: string | null;
   workflowSha: string | null;
+  checkoutBindingHash: string | null;
   resumeFromRunId: string | null;
   resumeFromCheckpointId: string | null;
   resumeAnswer: string | null;
@@ -112,6 +114,7 @@ export interface RunSummary {
 }
 
 export interface RunDetail extends RunSummary {
+  workflowRepository: { owner: string; name: string; id: number };
   target: string | null;
   objective: string | null;
   piSessionFile: string | null;
@@ -132,6 +135,7 @@ export interface RunDetail extends RunSummary {
 export interface CreateRunInput {
   id: string;
   repository: { owner: string; name: string; id: number };
+  workflowRepository?: { owner: string; name: string; id: number };
   githubRunId?: number | null;
   githubRunAttempt?: number | null;
   ref: string;
@@ -147,6 +151,7 @@ export interface CreateRunInput {
   createdBy?: string;
   workflowRef?: string;
   workflowSha?: string;
+  checkoutBindingHash?: string;
   resumeFromRunId?: string;
   resumeFromCheckpointId?: string;
   resumeAnswer?: string;
@@ -158,6 +163,9 @@ interface RunRow {
   repository_owner: string;
   repository_name: string;
   repository_id: string | number;
+  workflow_repository_owner?: string | null;
+  workflow_repository_name?: string | null;
+  workflow_repository_id?: string | number | null;
   github_run_id: string | number | null;
   github_run_attempt: number | null;
   ref: string;
@@ -190,6 +198,7 @@ interface RunRow {
   created_by: string | null;
   workflow_ref: string | null;
   workflow_sha: string | null;
+  checkout_binding_hash?: string | null;
   resume_from_run_id: string | null;
   resume_from_checkpoint_id: string | null;
   resume_answer: string | null;
@@ -351,6 +360,11 @@ function mapRunRow(row: RunRow): RunRecord {
     repositoryOwner: row.repository_owner,
     repositoryName: row.repository_name,
     repositoryId: Number(row.repository_id),
+    workflowRepository: {
+      owner: row.workflow_repository_owner ?? row.repository_owner,
+      name: row.workflow_repository_name ?? row.repository_name,
+      id: Number(row.workflow_repository_id ?? row.repository_id),
+    },
     githubRunId: row.github_run_id === null ? null : Number(row.github_run_id),
     githubRunAttempt: row.github_run_attempt,
     ref: row.ref,
@@ -383,6 +397,7 @@ function mapRunRow(row: RunRow): RunRecord {
     createdBy: row.created_by,
     workflowRef: row.workflow_ref,
     workflowSha: row.workflow_sha,
+    checkoutBindingHash: row.checkout_binding_hash ?? null,
     resumeFromRunId: row.resume_from_run_id,
     resumeFromCheckpointId: row.resume_from_checkpoint_id,
     resumeAnswer: row.resume_answer,
@@ -483,6 +498,11 @@ export function toRunSummary(run: RunRecord): RunSummary {
 export function toRunDetail(run: RunRecord): RunDetail {
   return {
     ...toRunSummary(run),
+    workflowRepository: run.workflowRepository ?? {
+      owner: run.repositoryOwner,
+      name: run.repositoryName,
+      id: run.repositoryId,
+    },
     target: run.target,
     objective: run.objective,
     piSessionFile: run.piSessionFile,
@@ -625,7 +645,7 @@ export class RunsRepository {
          FROM jira_outbox_operations o
          WHERE o.work_item_id = w.id AND o.state = 'dead_letter'
        ) dl ON true
-       WHERE r.repository_id = $1 AND r.github_run_id = $2 AND r.github_run_attempt = $3`,
+       WHERE r.workflow_repository_id = $1 AND r.github_run_id = $2 AND r.github_run_attempt = $3`,
       [repositoryId, githubRunId, githubRunAttempt],
     );
     const row = result.rows[0];
@@ -636,17 +656,22 @@ export class RunsRepository {
     const result = await queryable.query<RunRow>(
       `INSERT INTO runs (
          id, repository_owner, repository_name, repository_id,
+         workflow_repository_owner, workflow_repository_name, workflow_repository_id,
          github_run_id, github_run_attempt, ref, sha, target, objective,
          model, execution_mode, status, dispatch_request_id, dispatch_state,
          dispatched_at, created_by, workflow_ref, workflow_sha,
+         checkout_binding_hash,
          resume_from_run_id, resume_from_checkpoint_id, resume_answer, work_item_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
        RETURNING *`,
       [
         input.id,
         input.repository.owner,
         input.repository.name,
         input.repository.id,
+        (input.workflowRepository ?? input.repository).owner,
+        (input.workflowRepository ?? input.repository).name,
+        (input.workflowRepository ?? input.repository).id,
         input.githubRunId ?? null,
         input.githubRunAttempt ?? null,
         input.ref,
@@ -662,6 +687,7 @@ export class RunsRepository {
         input.createdBy ?? null,
         input.workflowRef ?? null,
         input.workflowSha ?? null,
+        input.checkoutBindingHash ?? null,
         input.resumeFromRunId ?? null,
         input.resumeFromCheckpointId ?? null,
         input.resumeAnswer ?? null,
@@ -673,6 +699,47 @@ export class RunsRepository {
     return mapRunRow(row);
   }
 
+  async bindWorkflowAttempt(
+    runId: string,
+    identity: {
+      githubRunId: number;
+      githubRunAttempt: number;
+      workflowRef: string;
+      workflowSha: string;
+      workflowRepository: { owner: string; name: string; id: number };
+    },
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord | null> {
+    const result = await queryable.query<RunRow>(
+      `UPDATE runs SET
+         github_run_id = COALESCE(github_run_id, $2),
+         github_run_attempt = COALESCE(github_run_attempt, $3),
+         workflow_ref = $4,
+         workflow_sha = $5,
+         workflow_repository_owner = $6,
+         workflow_repository_name = $7,
+         workflow_repository_id = $8,
+         updated_at = now()
+       WHERE id = $1
+         AND workflow_repository_id = $8
+         AND (github_run_id IS NULL OR github_run_id = $2)
+         AND (github_run_attempt IS NULL OR github_run_attempt = $3)
+       RETURNING *`,
+      [
+        runId,
+        identity.githubRunId,
+        identity.githubRunAttempt,
+        identity.workflowRef,
+        identity.workflowSha,
+        identity.workflowRepository.owner,
+        identity.workflowRepository.name,
+        identity.workflowRepository.id,
+      ],
+    );
+    const row = result.rows[0];
+    return row ? mapRunRow(row) : null;
+  }
+
   async bindDispatchedIdentity(
     runId: string,
     identity: {
@@ -682,6 +749,7 @@ export class RunsRepository {
       sha: string;
       workflowRef?: string;
       workflowSha?: string;
+      workflowRepository: { owner: string; name: string; id: number };
     },
     queryable: Queryable = this.pool,
   ): Promise<RunRecord | null> {
@@ -693,8 +761,12 @@ export class RunsRepository {
          sha = $5,
          workflow_ref = COALESCE($6, workflow_ref),
          workflow_sha = COALESCE($7, workflow_sha),
+         workflow_repository_owner = $8,
+         workflow_repository_name = $9,
+         workflow_repository_id = $10,
          updated_at = now()
        WHERE id = $1
+         AND workflow_repository_id = $10
        RETURNING *`,
       [
         runId,
@@ -704,6 +776,9 @@ export class RunsRepository {
         identity.sha,
         identity.workflowRef ?? null,
         identity.workflowSha ?? null,
+        identity.workflowRepository.owner,
+        identity.workflowRepository.name,
+        identity.workflowRepository.id,
       ],
     );
     const row = result.rows[0];

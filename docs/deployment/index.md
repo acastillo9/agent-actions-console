@@ -62,8 +62,10 @@ control is missing or unsafe:
 - `PUBLIC_URL` is not `https://`, contains credentials/query/fragment, or `COOKIE_SECURE` is off.
 - `DATABASE_URL`, `SESSION_SECRET`, OAuth client credentials, OIDC audience, or GitHub App
   credentials are missing.
+- `GITHUB_WORKFLOW_REPOSITORY` is missing, lacks an immutable numeric ID, or differs from the
+  target repository without valid App checkout permissions.
 - `ALLOWED_REPOSITORIES` is empty, uses wildcards, contains duplicates, or omits immutable numeric
-  repository IDs.
+  repository IDs for target repositories.
 - `ALLOWED_WORKFLOW_REFS` is empty, wildcarded, or not an exact `refs/heads/<branch>` entry.
 - `ALLOWED_MODELS` is empty or contains invalid identifiers.
 - The encrypted artifact store path/key is missing, invalid, or the GitHub endpoints are not HTTPS.

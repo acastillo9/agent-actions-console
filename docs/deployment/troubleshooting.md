@@ -37,12 +37,14 @@ inspect audit records (`GET /api/audit`) and content-free metrics (`GET /api/met
 |---|---|---|
 | `DISPATCH_NOT_CONFIGURED` | GitHub App or dispatch prerequisites absent | Check `GITHUB_APP_ID`, private key, installation, allowlists, and workflow refs. |
 | `REPOSITORY_NOT_ALLOWED` | Repository not in exact allowlist | Add the exact `owner/name=id` entry and install the App there. |
-| `REPOSITORY_FORK_NOT_ALLOWED` | Target repository is a fork | Use the trusted same-repository ref. |
+| `REPOSITORY_FORK_NOT_ALLOWED` | Target repository is a fork | Use a non-fork allowlisted target repository with its exact immutable ID. |
 | `MODEL_NOT_ALLOWED` | Model is not in `ALLOWED_MODELS` | Select an allowlisted model and keep the workflow allowlist aligned. |
 | `IDEMPOTENCY_CONFLICT` | Same idempotency key with a different request | Start a new request; do not reuse a key for changed inputs. |
 | `DISPATCH_RATE_LIMITED` / `TOO_MANY_ACTIVE_RUNS` | Rate or concurrency limit reached | Wait for active runs to finish or adjust documented limits deliberately. |
 | Run stuck pending, then `failed/dispatch_timeout` | Workflow never started or runner never registered | Check GitHub Actions, `CONTROL_PLANE_URL`, OIDC audience variable, workflow permissions (`id-token: write`), allowlists, and runner logs. |
-| `INVALID_REGISTRATION` | OIDC/registration identity does not match | Verify repository ID, workflow ref/SHA, run ID/attempt, control-plane run ID, and allowlists. |
+| `CHECKOUT_BINDING_INVALID` / `CHECKOUT_GRANT_ALREADY_USED` | Dispatch nonce mismatch or checkout token already granted for the workflow attempt | Start a fresh dispatch; never reuse a run ID/nonce or retry a consumed grant. Check `GITHUB_WORKFLOW_REPOSITORY`, target allowlist/ID/ref, and central OIDC workflow/run attempt. |
+| `INVALID_REGISTRATION` | Central OIDC, target identity, or checkout grant does not match | Verify central workflow repository/ID/ref/SHA, target owner/name/ID/ref/SHA, run/attempt, control-plane run ID, broker grant, and allowlists. |
+| `CHECKOUT_GRANT_FAILED` | Control plane could not mint the target read token | Install the GitHub App on the target with Contents read-only; check App credentials/API connectivity. |
 | `RUN_ALREADY_CONNECTED` | Another active runner writer owns the attempt | Do not run duplicate attempts; inspect existing runner sessions. |
 | `RUN_ALREADY_FINISHED` | Late registration after terminal state | Start a new run or resume from an available checkpoint. |
 | `failed/runner_unreachable` | Runner missed heartbeat/offline timeout | Check control-plane reachability, proxy, runner logs, and network. |

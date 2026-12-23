@@ -7,8 +7,11 @@ import {
 
 export interface NewRunProps {
   repositories: SessionRepositoryRole[];
+  allowedModels?: string[];
   onCreated?: (runId: string) => void;
 }
+
+const DEFAULT_MODELS = ["kimi-k3.1-pro"];
 
 function newIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -17,15 +20,17 @@ function newIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function NewRun({ repositories, onCreated }: NewRunProps) {
+export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) {
   const adminRepos = repositories.filter((repo) => repo.role === "admin");
+  const models =
+    allowedModels !== undefined && allowedModels.length > 0 ? allowedModels : DEFAULT_MODELS;
   const [repository, setRepository] = useState(() => {
     const first = adminRepos[0];
     return first ? `${first.owner}/${first.name}` : "";
   });
   const [targetRef, setTargetRef] = useState("main");
   const [objective, setObjective] = useState("");
-  const [model, setModel] = useState("kimi-k3.1-pro");
+  const [model, setModel] = useState(() => models[0] ?? "kimi-k3.1-pro");
   const [executionMode, setExecutionMode] = useState<"inline" | "subagent">("inline");
   const [startMode, setStartMode] = useState<"manual" | "automatic">("manual");
   const [supervisionPolicy, setSupervisionPolicy] = useState<"legacy" | "factory_v1">("legacy");
@@ -40,6 +45,12 @@ export function NewRun({ repositories, onCreated }: NewRunProps) {
       setRepository(available[0] ?? "");
     }
   }, [adminRepos, repository]);
+
+  useEffect(() => {
+    if (!models.includes(model)) {
+      setModel(models[0] ?? "kimi-k3.1-pro");
+    }
+  }, [model, models]);
 
   if (adminRepos.length === 0) return null;
 
@@ -127,14 +138,19 @@ export function NewRun({ repositories, onCreated }: NewRunProps) {
           maxLength={16000}
         />
         <label htmlFor="new-run-model">Model</label>
-        <input
+        <select
           id="new-run-model"
           data-testid="new-run-model"
           value={model}
           onChange={(event) => setModel(event.target.value)}
           disabled={busy}
-          maxLength={128}
-        />
+        >
+          {models.map((candidate) => (
+            <option key={candidate} value={candidate}>
+              {candidate}
+            </option>
+          ))}
+        </select>
         <label htmlFor="new-run-mode">Execution mode</label>
         <select
           id="new-run-mode"

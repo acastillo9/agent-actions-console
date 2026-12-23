@@ -1,5 +1,6 @@
 export * from "./auth.js";
 export * from "./auth/crypto.js";
+export * from "./auth/dispatch-binding.js";
 export * from "./auth/github-api.js";
 export * from "./auth/github-oidc.js";
 export * from "./auth/operator-session.js";
@@ -8,6 +9,7 @@ export * from "./auth/run-session.js";
 export * from "./audit.js";
 export * from "./artifacts/store.js";
 export * from "./checkpoints/repository.js";
+export * from "./checkout/grants.js";
 export * from "./commands/repository.js";
 export * from "./config.js";
 export * from "./db/migrations.js";

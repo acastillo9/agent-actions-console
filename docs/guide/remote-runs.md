@@ -42,10 +42,11 @@ sequenceDiagram
 
 The browser calls `POST /api/runs` with:
 
-- `repository`: an allowlisted `owner/name` with an immutable numeric ID configured on the server.
-- `targetRef`: a same-repository branch, tag, or commit SHA.
+- `repository`: an allowlisted target `owner/name` with an immutable numeric ID configured on the
+  server.
+- `targetRef`: a branch, tag, or commit SHA in the selected target repository.
 - `objective`: bounded, non-empty text.
-- `model`: one of the server's allowlisted models.
+- `model`: one of the server's allowlisted models exposed to the UI.
 - `executionMode`: `inline` or `subagent` metadata.
 - Optional `startMode`: `manual` (default) or `automatic`; automatic runs are bootstrapped by the
   control plane once after runner registration (start then objective prompt) with no browser Start/
@@ -60,10 +61,12 @@ The admin `NewRun` form defaults to manual/legacy and exposes the automatic/fact
 selection is convenience only—server validation and stored policy are authoritative. Future Jira
 source identity is intentionally not a browser input.
 
-The control plane creates a durable pending run and dispatch request **before** calling GitHub. The
-GitHub App has only the permissions needed for the fixed workflow dispatch and cancellation path.
-The control plane never accepts arbitrary workflow files, YAML, shell commands, package names, or
-setup fields from the browser.
+The control plane creates a durable pending run and dispatch request **before** calling GitHub. It
+dispatches the fixed reviewed workflow in the central `GITHUB_WORKFLOW_REPOSITORY` with exact
+allowlisted target identity inputs. The GitHub App has only the permissions needed for that fixed
+central dispatch/cancel path plus read-only target checkout brokering. The control plane never
+accepts arbitrary workflow files, YAML, shell commands, package names, or setup fields from the
+browser.
 
 ## Runner identity and reconnect
 
@@ -75,15 +78,20 @@ The control plane verifies:
 
 - RS256 signature against GitHub's JWKS, issuer, audience, and time claims.
 - Single-use `jti` replay protection.
-- Repository owner, name, immutable repository ID, ref, workflow ref/SHA, event, run ID, and run
-  attempt.
-- The allowlisted repository, workflow ref, and reviewed workflow identity.
+- The configured central trusted workflow repository, workflow ref, reviewed workflow identity,
+  and run/attempt.
+- The allowlisted target repository identity/ref/SHA separately for registration and checkout.
+
+For a private target, the trusted workflow first calls the control-plane checkout broker with
+central OIDC, pending run ID, and one-time dispatch nonce. The broker issues a single-use
+target-scoped `contents:read` installation token; the trusted workflow checks out the target into a
+separate directory and never passes that token to Pi.
 
 A valid OIDC token is exchanged for a short-lived opaque runner session token bound to the run and
 attempt. Reconnects use that session token; a `401` triggers one fresh OIDC request. Runner
 sessions are revoked on finalization, cancellation, or offline timeout with a bounded reconnect
-grace. OIDC and session tokens never enter event history, browser responses, URLs, logs, or database
-plaintext.
+grace. OIDC, checkout, and session tokens never enter event history, browser responses, URLs, logs,
+or database plaintext.
 
 ## Durable events and reconnect behavior
 
@@ -100,15 +108,19 @@ Only one active runner writer is allowed per run attempt. There is no implicit t
 
 ## Runner environment and workflow
 
-The reviewed workflow lives at `.github/workflows/superpowers-agent.yml`. It is
-`workflow_dispatch`-only and runs on a trusted same-repository ref with:
+The reviewed workflow lives at `.github/workflows/superpowers-agent.yml` in the central
+`GITHUB_WORKFLOW_REPOSITORY`. It is `workflow_dispatch`-only on an allowed central ref with:
 
 - Pinned actions, Node, pnpm, Pi `1.10.0`, and Superpowers `7.1.0`.
-- `contents: read` and `id-token: write`; no static runner token secret.
-- Validated inputs and a 330-minute job timeout.
-- Ephemeral model credentials from the `PI_AUTH_JSON` repository secret, written with mode `0600`.
+- `contents: read` and `id-token: write`; no static runner token secret and no App private key.
+- Separate central source and target checkouts; target access comes only from the one-time
+  brokered `contents:read` token returned to the pre-Pi step and is never persisted.
+- Validated inputs including target owner/name/immutable ID, target ref, bounded objective,
+  allowlisted model, control-plane run ID, and one-time dispatch nonce; 330-minute job timeout.
+- Ephemeral model credentials from the central `PI_AUTH_JSON` repository secret, written mode 0600.
 - Bounded, redacted `run-summary.json` and `events.jsonl` artifacts retained for seven days.
-- No automatic push, pull request, merge, or finish-publish option.
+- No automatic push, pull request, merge, or finish-publish option. Target repositories need no
+  `.github/workflows`, runner packages, or console integration files.
 
 The runner's default deadline is 325 minutes, below the workflow timeout. Inactivity and
 awaiting-human timeouts default to 30 minutes each. Awaiting-human timeouts never auto-approve.

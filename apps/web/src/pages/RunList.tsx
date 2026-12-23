@@ -75,7 +75,11 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
       </header>
       <main className="run-list-main">
         {session?.repositories !== undefined && session.canDispatch === true ? (
-          <NewRun repositories={session.repositories} onCreated={onOpen} />
+          <NewRun
+            repositories={session.repositories}
+            allowedModels={session.allowedModels}
+            onCreated={onOpen}
+          />
         ) : null}
         <section className="panel" aria-label="Runs" data-testid="run-list">
           <h2>Runs</h2>

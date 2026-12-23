@@ -36,10 +36,12 @@ operator cannot view returns `403`.
 Operators with an **admin** role on an allowlisted repository also see the **Dispatch trusted
 workflow** form. It accepts only:
 
-- Repository — selected from the admin-authorized allowlist.
-- Target ref — a same-repository branch, tag, or commit.
+- Repository — selected from the admin-authorized target allowlist; target repositories need no
+  workflow or runner files.
+- Target ref — a branch, tag, or commit in the selected target repository.
 - Objective — bounded text.
-- Model — must match the server allowlist.
+- Model — selected from `ALLOWED_MODELS` exposed by `/api/session` (for example Kimi and
+  DeepSeek when configured).
 - Execution mode — `inline` or `subagent` metadata.
 
 Each submission generates an idempotency key so retrying the same browser request cannot dispatch

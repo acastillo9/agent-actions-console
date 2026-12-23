@@ -86,6 +86,14 @@ class RunEventLimitError extends Error {
   }
 }
 
+function claimRepository(auth: Extract<RunnerAuthContext, { kind: "oidc" }>): string {
+  return `${auth.claims.repositoryOwner}/${auth.claims.repository.split("/")[1] ?? ""}`.toLowerCase();
+}
+
+function registrationRepository(registration: RunnerRegistration): string {
+  return `${registration.repository.owner}/${registration.repository.name}`.toLowerCase();
+}
+
 function identityMatches(run: RunRecord, registration: RunnerRegistration): boolean {
   return (
     run.repositoryOwner === registration.repository.owner &&
@@ -408,7 +416,6 @@ export class RunnerSocketManager {
         }
         throw error;
       }
-      await this.consumeOidcReplay(record);
     } else {
       const session = record.auth.session;
       if (registration.runId === undefined || registration.runId !== session.runId) {
@@ -463,6 +470,14 @@ export class RunnerSocketManager {
     let run: RunRecord | null = null;
     let wasExisting = false;
     const controlPlaneRunId = registration.controlPlaneRunId;
+    const oidcWorkflowRepository =
+      record.auth.kind === "oidc"
+        ? {
+            owner: record.auth.claims.repositoryOwner,
+            name: record.auth.claims.repository.split("/")[1] ?? "",
+            id: record.auth.claims.repositoryId,
+          }
+        : null;
     if (controlPlaneRunId !== undefined) {
       if (registration.runId !== undefined && registration.runId !== controlPlaneRunId) {
         throw new RegistrationRejection(
@@ -507,6 +522,30 @@ export class RunnerSocketManager {
         );
       }
       if (
+        record.auth.kind === "oidc" &&
+        (run.workflowRepository === undefined ||
+          run.workflowRepository.owner.toLowerCase() !==
+            record.auth.claims.repositoryOwner.toLowerCase() ||
+          run.workflowRepository.name.toLowerCase() !==
+            (record.auth.claims.repository.split("/")[1] ?? "").toLowerCase() ||
+          run.workflowRepository.id !== record.auth.claims.repositoryId)
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "OIDC workflow repository does not match pending run",
+        );
+      }
+      if (
+        record.auth.kind === "oidc" &&
+        run.workflowSha !== null &&
+        run.workflowSha !== record.auth.claims.sha
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "OIDC workflow SHA does not match pending run",
+        );
+      }
+      if (
         run.workflowRef !== null &&
         registration.workflowRef !== undefined &&
         registration.workflowRef !== run.workflowRef
@@ -516,17 +555,88 @@ export class RunnerSocketManager {
           "Registration workflowRef does not match pending run",
         );
       }
+      const workflowRepository =
+        oidcWorkflowRepository ??
+        run.workflowRepository ??
+        config.githubWorkflowRepository ??
+        registration.repository;
+      if (
+        record.auth.kind === "oidc" &&
+        (claimRepository(record.auth) !== registrationRepository(registration) ||
+          record.auth.claims.repositoryId !== registration.repository.id)
+      ) {
+        const grant = await this.deps.pool.query<{ ok: number }>(
+          `SELECT 1 AS ok
+             FROM runner_checkout_grants
+            WHERE run_id = $1
+              AND workflow_repository_id = $2
+              AND github_run_id = $3
+              AND github_run_attempt = $4
+              AND repository_id = $5
+              AND ref = $6
+              AND expires_at > $7
+            LIMIT 1`,
+          [
+            run.id,
+            record.auth.claims.repositoryId,
+            registration.githubRunId,
+            registration.githubRunAttempt,
+            registration.repository.id,
+            registration.ref,
+            new Date(this.now()).toISOString(),
+          ],
+        );
+        if ((grant.rowCount ?? 0) !== 1) {
+          throw new RegistrationRejection(
+            "INVALID_REGISTRATION",
+            "Cross-repository runner registration requires an issued checkout grant",
+          );
+        }
+      }
+      const targetShaPending =
+        run.resumeFromCheckpointId === null &&
+        /^0{40}$/.test(run.sha) &&
+        run.ref === registration.ref;
       if (run.githubRunId !== null) {
         if (
           run.githubRunId !== registration.githubRunId ||
           run.githubRunAttempt !== registration.githubRunAttempt ||
           run.ref !== registration.ref ||
-          run.sha !== registration.sha
+          (!targetShaPending && run.sha !== registration.sha)
         ) {
           throw new RegistrationRejection(
             "INVALID_REGISTRATION",
             "Registration does not match the existing run identity",
           );
+        }
+        if (targetShaPending) {
+          try {
+            const bound = await this.deps.runs.bindDispatchedIdentity(run.id, {
+              githubRunId: registration.githubRunId,
+              githubRunAttempt: registration.githubRunAttempt,
+              ref: registration.ref,
+              sha: registration.sha,
+              ...(registration.workflowRef !== undefined
+                ? { workflowRef: registration.workflowRef }
+                : {}),
+              ...(registration.workflowSha !== undefined
+                ? { workflowSha: registration.workflowSha }
+                : {}),
+              workflowRepository,
+            });
+            if (!bound) {
+              throw new RegistrationRejection("RUN_NOT_FOUND", "Run disappeared");
+            }
+            run = bound;
+          } catch (error) {
+            if (isUniqueViolation(error)) {
+              throw new RegistrationRejection(
+                "INVALID_REGISTRATION",
+                "Registration conflicts with another run for this GitHub run attempt",
+              );
+            }
+            throw error;
+          }
         }
       } else {
         try {
@@ -541,6 +651,7 @@ export class RunnerSocketManager {
             ...(registration.workflowSha !== undefined
               ? { workflowSha: registration.workflowSha }
               : {}),
+            workflowRepository,
           });
           if (!bound) throw new RegistrationRejection("RUN_NOT_FOUND", "Run disappeared");
           run = bound;
@@ -576,8 +687,22 @@ export class RunnerSocketManager {
           "Session-authenticated runner must supply its bound runId",
         );
       }
+      if (
+        record.auth.kind === "oidc" &&
+        (claimRepository(record.auth) !== registrationRepository(registration) ||
+          record.auth.claims.repositoryId !== registration.repository.id)
+      ) {
+        throw new RegistrationRejection(
+          "INVALID_REGISTRATION",
+          "Cross-repository runs require controlPlaneRunId correlation",
+        );
+      }
+      const uncorrelatedWorkflowRepositoryId =
+        record.auth.kind === "oidc"
+          ? record.auth.claims.repositoryId
+          : registration.repository.id;
       run = await this.deps.runs.findByRunKey(
-        registration.repository.id,
+        uncorrelatedWorkflowRepositoryId,
         registration.githubRunId,
         registration.githubRunAttempt,
       );
@@ -594,6 +719,9 @@ export class RunnerSocketManager {
           run = await this.deps.runs.create({
             id: randomUUID(),
             repository: registration.repository,
+            ...(oidcWorkflowRepository !== null
+              ? { workflowRepository: oidcWorkflowRepository }
+              : {}),
             githubRunId: registration.githubRunId,
             githubRunAttempt: registration.githubRunAttempt,
             ref: registration.ref,
@@ -615,7 +743,7 @@ export class RunnerSocketManager {
         } catch (error) {
           if (isUniqueViolation(error)) {
             run = await this.deps.runs.findByRunKey(
-              registration.repository.id,
+              uncorrelatedWorkflowRepositoryId,
               registration.githubRunId,
               registration.githubRunAttempt,
             );
@@ -666,6 +794,9 @@ export class RunnerSocketManager {
     }
     if (record.auth.kind === "oidc" && run.resumeFromCheckpointId === null) {
       // Normal dispatched/manual runs still accept OIDC with no resume source.
+    }
+    if (record.auth.kind === "oidc") {
+      await this.consumeOidcReplay(record);
     }
     if (this.deps.registry.getRunner(run.id)) {
       throw new RegistrationRejection(

@@ -134,10 +134,11 @@ Reference files: `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`,
 4. **Verify liveness/readiness/TLS.** `GET https://<domain>/healthz` returns protocol metadata with
    no secrets; `/readyz` checks PostgreSQL. All run/artifact/WebSocket/audit/metrics routes require
    a GitHub-authenticated operator session. Do not bypass Caddy or publish shared tokens.
-5. **Allow only trusted repositories/refs.** Production is not a sandbox for untrusted repository
-   code: the trusted workflow checks out an allowlisted same-repository ref and receives
-   `PI_AUTH_JSON` model credentials. Configure the exact repository allowlist and workflow refs
-   deliberately.
+5. **Allow only trusted workflow/target repositories/refs.** Production is not a sandbox for
+   untrusted repository code: the central workflow builds trusted console source first, brokers a
+   one-time read-only target token, then runs Pi in the allowlisted target checkout with model
+   credentials. Configure `GITHUB_WORKFLOW_REPOSITORY`, exact target allowlist, and allowed central
+   workflow refs deliberately. Target repositories need no console files.
 
 ### Production control-plane configuration
 
@@ -171,7 +172,7 @@ tokens, keys, and database URLs.
 | `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` | required when enabled | Dedicated read-only Jira service-account credential; never logged/returned/audited |
 | `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | required/optional | Exact Ready status name and optional numeric status id |
 | `JIRA_ALLOWED_ISSUE_TYPES` / `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | `Task,Story,Bug` / empty | Allowed issue types and optional exact actor account-id allowlist (service account always ignored) |
-| `JIRA_PROJECT_MAPPINGS` | required when enabled | Exact comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; allowlisted immutable repository id + configured workflow ref/model + `automatic + factory_v1` |
+| `JIRA_PROJECT_MAPPINGS` | required when enabled | Exact comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; allowlisted immutable target repository id + exact target baseRef (independent of central workflow refs) + configured model + `automatic + factory_v1` |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Bounded raw webhook body, Jira API timeout, and response size |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded content conversion; missing/oversized acceptance criteria or oversized objective reject with typed outcomes |
 | `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Bounded work-item queue limits |
@@ -185,9 +186,10 @@ tokens, keys, and database URLs.
 | `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Bounded outbox worker concurrency, DB lease, poll interval |
 | `JIRA_SYNC_MAX_ATTEMPTS` / `JIRA_SYNC_RETRY_BASE_DELAY_MS` / `JIRA_SYNC_RETRY_MAX_DELAY_MS` | `8` / `1000` / `300000` | Backoff+jitter and retry ceiling; honors Jira `Retry-After` (hard one-hour bound); permanent/error-exhausted operations become visible dead letters |
 | `WORK_ITEM_RETENTION_DAYS` | `365` | Inactive Jira work-item/closed dispatch-request retention after raw run history may be purged; active work preserved |
-| `ALLOWED_REPOSITORIES` | required production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty |
-| `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries; only `.github/workflows/superpowers-agent.yml` may dispatch |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume |
+| `GITHUB_WORKFLOW_REPOSITORY` | required production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source; non-production falls back to the first allowlisted repository with an id |
+| `ALLOWED_REPOSITORIES` | required production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty; targets need no workflow/runner source |
+| `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries for the central workflow; only its `.github/workflows/superpowers-agent.yml` may dispatch |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume and supplied to the UI (for example `kimi-k3.1-pro,deepseek-v4.1-flash`) |
 | `APPROVER_GITHUB_LOGINS` / `ADMIN_GITHUB_LOGINS` | empty | Optional comma-separated logins elevated to approver/admin only while repository access remains current |
 | `ARTIFACT_STORE_DIR` | required production | Private encrypted local artifact directory (Compose `/var/lib/aac/artifacts`) |
 | `ARTIFACT_ENCRYPTION_KEY` | required production | 32-byte base64 or 64-hex AES-256-GCM active key |
@@ -216,27 +218,33 @@ tokens, keys, and database URLs.
   permission re-checks, and issues an `HttpOnly; SameSite=Strict; Secure` opaque session cookie.
   Logout/rotation/expiry revoke sessions. Repository permissions are re-checked with cache TTL;
   explicit approver/admin lists only elevate users with current repository access.
-- **Runner GitHub OIDC:** Set repository variable `CONTROL_PLANE_OIDC_AUDIENCE` to the same value
-  as production `GITHUB_OIDC_AUDIENCE`. The trusted workflow requests a token via `id-token: write`
-  and GitHub's request environment; no static runner token secret exists. The control plane verifies
-  JWKS signature/issuer/audience/expiry/not-before, replay (`jti`), repository owner/name/id,
-  workflow_dispatch event, allowlisted ref, reviewed workflow identity, run id/attempt and
-  workflow SHA binding; `subject` accepts both legacy `repo:owner/name:ref:...` and immutable-ID
-  `repo:owner@ownerId/name@repoId:ref:...` GitHub formats. Valid OIDC is exchanged for a
-  short-lived bound session token; reconnect
-  uses that token (with one fresh OIDC refresh on 401). Session tokens are revoked on finalization
-  with bounded grace. OIDC/session tokens never enter history/audit/browser responses.
-- **GitHub App (browser dispatch/cancel):** Configure a GitHub App installed only on allowlisted
-  repositories with least privilege (`actions: write`, metadata/contents read as needed; no broad
-  PAT in browser or control plane). Set `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY`. The control
-  plane signs a short-lived App JWT, resolves the repository installation, caches the installation
-  token near expiry, verifies repository metadata (exact owner/name/id, rejects forks), and calls
-  only the fixed workflow dispatch endpoint and Actions cancel endpoint with validated inputs
-  (`target_ref`, bounded objective, allowlisted model, execution mode, resume source, optional
-  pending answer) plus `control_plane_run_id`. Duplicate idempotency keys dispatch at most once;
-  queued control-plane work is not timed out, and GitHub-dispatched runs missing their runner time
-  out after `DISPATCH_TIMEOUT_MS` (default 600000). Cancellation is admin-only, audited, and
-  distinct from RPC `abort`.
+- **Runner GitHub OIDC:** Set central repository variable `CONTROL_PLANE_OIDC_AUDIENCE` to the same
+  value as production `GITHUB_OIDC_AUDIENCE`. The trusted central workflow requests a token via
+  `id-token: write` and GitHub's request environment; no static runner token secret exists. The
+  control plane verifies JWKS signature/issuer/audience/expiry/not-before, replay (`jti`), central
+  `GITHUB_WORKFLOW_REPOSITORY` owner/name/immutable id, workflow_dispatch event, allowlisted ref,
+  reviewed workflow identity, run id/attempt and workflow SHA binding; `subject` accepts both
+  legacy `repo:owner/name:ref:...` and immutable-ID `repo:owner@ownerId/name@repoId:ref:...`
+  formats. Valid OIDC is exchanged for a short-lived bound runner session token; reconnect uses
+  that token (with one fresh OIDC refresh on 401). Session tokens are revoked on finalization with
+  bounded grace. OIDC/session tokens never enter history/audit/browser responses. Cross-repository
+  target registration additionally requires a recorded one-time checkout grant matching the target,
+  ref, run, and workflow attempt.
+- **GitHub App (central dispatch, target metadata/checkout, cancel):** Configure a GitHub App
+  installed on the central workflow repository and exact allowlisted targets with least privilege:
+  `Actions: Read and write` for central dispatch/cancel and `Contents: Read-only` for private
+  target metadata/checkout. Never grant contents write, pull-request write, or use a broad PAT.
+  Set `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` only in control-plane env. The
+  control plane signs a short-lived App JWT, resolves each repository installation, caches tokens
+  by installation/repository scope/permissions, verifies target metadata (exact owner/name/id,
+  rejects forks), and dispatches/cancels only in `GITHUB_WORKFLOW_REPOSITORY` with validated inputs
+  plus `control_plane_run_id` and `checkout_nonce`. A pre-agent runner broker endpoint validates
+  central OIDC, pending run, one-time nonce, target identity, and workflow attempt, then returns a
+  single-use target-scoped `contents:read` installation token for separate target checkout. Tokens
+  are never persisted/logged/audited or passed to Pi. Duplicate idempotency keys dispatch at most
+  once; queued control-plane work is not timed out, and GitHub-dispatched runs missing their runner
+  time out after `DISPATCH_TIMEOUT_MS` (default 600000). Cancellation is admin-only, audited,
+  addressed to the persisted central workflow repository, and distinct from RPC `abort`.
 - **Publisher App (hosted GitHub PR publication, optional/disabled by default):** Configure a
   *separate* GitHub App installed only on exact allowlisted repositories with repository permissions
   `contents: write` + `pull-requests: write` (and metadata read; no Actions/Admin/Checks write). Set
@@ -644,19 +652,37 @@ conflict handling, recovery, and live acceptance runbook.
 
 ## GitHub Actions workflow
 
-`.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only on a trusted same-repository
-ref. Inputs are validated: same-repository `target_ref` (branch/tag/commit SHA), bounded non-empty
-`objective`, allowlisted `model` (`kimi-k3.1-pro`), optional `execution_mode` (`inline` or
+`.github/workflows/superpowers-agent.yml` is `workflow_dispatch`-only in the central
+`GITHUB_WORKFLOW_REPOSITORY`. Target repositories need no workflow or runner source. Inputs are
+validated: exact target `target_repository_owner`, `target_repository_name`,
+`target_repository_id` (immutable numeric ID), target `target_ref` (branch/tag/commit SHA),
+bounded non-empty `objective`, allowlisted `model` (`kimi-k3.1-pro` or
+`deepseek-v4.1-flash` by default in the reviewed workflow), optional `execution_mode` (`inline` or
 `subagent`), validated `start_mode` (`manual`/`automatic`, default `manual`) and
-`supervision_policy` (`legacy`/`factory_v1`, default `legacy`), and optional UUID-or-empty
-`control_plane_run_id`/`resume_from_run_id` correlation. Raw bridge commands, shell inputs, install
-scripts, arbitrary workflows, and fork refs are not accepted. Workflow concurrency is a unique
-per-run group from validated `control_plane_run_id` (falling back to `github.run_id`) with
-`cancel-in-progress: false`; repository/Jira quotas govern capacity. `DISPATCH_TIMEOUT_MS` defaults
-to 600000 and applies only to GitHub-dispatched runs missing a runner, not queued control-plane
-Jira work.
+`supervision_policy` (`legacy`/`factory_v1`, default `legacy`), required UUID
+`control_plane_run_id`, and required base64url `checkout_nonce` generated deterministically by the
+control plane. Optional `resume_from_run_id` is a validated UUID. Raw bridge commands, shell inputs,
+install scripts, arbitrary workflows/URLs, and fork refs are not accepted. Workflow concurrency is
+a unique per-run group from validated `control_plane_run_id` with `cancel-in-progress: false`;
+repository/Jira quotas govern capacity. `DISPATCH_TIMEOUT_MS` defaults to 600000 and applies only
+to GitHub-dispatched runs missing a runner, not queued control-plane Jira work.
 
-Repository configuration:
+The reviewed workflow performs two separate checkouts:
+
+1. It checks out its own trusted source at `github.sha` into `.agent-runner`, builds from that
+   lockfile, and installs pinned Pi/Superpowers. No target code runs in these steps.
+2. It calls the trusted runner helper `--checkout-grant`, which authenticates with central workflow
+   OIDC to `POST /api/runner/checkout-grant` and sends the pending run, one-time nonce, target
+   identity, ref, and workflow run/attempt. The broker returns a masked, short-lived token scoped
+   to the one target repository with `contents:read` only.
+3. It checks out the target separately into `target/` with `persist-credentials:false` and verifies
+   its remote, immutable ID, non-fork identity, and commit. Pi starts only after verification, with
+   the central runner binary/companion extension and `--cwd` set to the target checkout. The
+   checkout token and dispatch nonce are not present in the Pi bridge environment or artifacts.
+4. Checkpoint, publication, Jira synchronization, and audit continue to use the target repository;
+   workflow dispatch and cancellation use the persisted central workflow repository.
+
+Repository configuration (central workflow repository):
 
 - Secret `PI_AUTH_JSON`: Pi provider auth JSON written mode `0600` into an ephemeral agent dir
   (`PI_CODING_AGENT_DIR`) without printing values.
@@ -666,8 +692,9 @@ Repository configuration:
   secret.
 - Optional variables `INACTIVITY_TIMEOUT_MS` (default 1800000), `RUN_AWAITING_HUMAN_TIMEOUT_MS`,
   `RUN_DEADLINE_MS`.
-- Permissions: workflow/job grants `contents: read` and `id-token: write` only; never write
-  repository contents/PRs, never carry `GH_TOKEN`/publisher App credentials, and never auto-merge.
+- Permissions: workflow/job grants `contents: read` and `id-token: write` for the central checkout;
+  target checkout uses only the brokered target-scoped read token. Never grant repository write in
+  the workflow, carry `GH_TOKEN`/publisher App keys, and never auto-merge.
   It passes pinned Superpowers and companion extension paths to Pi. Agent-side `git push`/`gh pr
   create` stays blocked in `factory_v1` hosted-publication mode; only the separate fixed
   control-plane publisher may push the exact approved feature ref and create/reuse one verified PR
@@ -686,6 +713,30 @@ Repository configuration:
   uploaded with `retention-days: 7`, `if-no-files-found: ignore`, and a unique run/attempt name.
   Raw Pi session files are not uploaded as Actions artifacts; checkpoint session JSONL goes only
   into the control-plane encrypted private artifact store.
+
+### Connecting a target repository without adding console files
+
+Target repositories are data checkouts only. To add `acastillo9/lora-marketplace` as a target:
+
+1. Resolve immutable IDs: `gh api repos/acastillo9/agent-actions-console --jq .id` and
+   `gh api repos/acastillo9/lora-marketplace --jq .id`.
+2. Install the control-plane GitHub App on both repositories with Actions read/write and Contents
+   read-only. No App key is stored in either repository.
+3. Configure `GITHUB_WORKFLOW_REPOSITORY=acastillo9/agent-actions-console=<id>`,
+   `ALLOWED_REPOSITORIES=acastillo9/lora-marketplace=<id>`, exact central
+   `ALLOWED_WORKFLOW_REFS`, and `ALLOWED_MODELS` including `deepseek-v4.1-flash` if desired.
+4. Keep workflow input choices/runtime model allowlist in the central
+   `.github/workflows/superpowers-agent.yml` aligned with `ALLOWED_MODELS`; add provider
+   credentials only to the central `PI_AUTH_JSON` secret after confirming the provider accepts the
+   exact model ID.
+5. Drain active runs from the previous same-repository workflow before upgrading the control plane
+   and central workflow. Migration 7 backfills central workflow identity for historical runs.
+6. Merge the central workflow/control-plane change, deploy, then dispatch a non-publishing
+   manual/legacy acceptance run against an allowlisted target ref. `lora-marketplace` needs no
+   `.github/workflows`, runner packages, or other console integration files.
+
+Checkpoint, resume, permissions, publication, and Jira continue to bind the target repository;
+dispatch, registration OIDC, and cancellation bind the persisted central workflow repository.
 
 ## Safe-boundary checkpoint and resume runbook
 

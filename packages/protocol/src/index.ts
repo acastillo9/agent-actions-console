@@ -1,4 +1,5 @@
 export * from "./artifacts.js";
+export * from "./checkout-grant.js";
 export * from "./checkpoint.js";
 export * from "./commands.js";
 export * from "./finalized.js";

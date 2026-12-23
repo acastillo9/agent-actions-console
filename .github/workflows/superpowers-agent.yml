@@ -3,8 +3,20 @@ name: Superpowers Agent
 on:
   workflow_dispatch:
     inputs:
+      target_repository_owner:
+        description: Owner of the allowlisted target repository to check out
+        required: true
+        type: string
+      target_repository_name:
+        description: Name of the allowlisted target repository to check out
+        required: true
+        type: string
+      target_repository_id:
+        description: Immutable numeric GitHub repository id of the target
+        required: true
+        type: string
       target_ref:
-        description: Same-repository branch, tag, or commit SHA to supervise
+        description: Target repository branch, tag, or commit SHA to supervise
         required: true
         default: main
         type: string
@@ -19,6 +31,7 @@ on:
         type: choice
         options:
           - kimi-k3.1-pro
+          - deepseek-v4.1-flash
       execution_mode:
         description: Optional execution mode metadata
         required: false
@@ -45,6 +58,11 @@ on:
           - factory_v1
       control_plane_run_id:
         description: Control-plane pending run UUID supplied by authorized browser dispatch
+        required: false
+        default: ""
+        type: string
+      checkout_nonce:
+        description: One-time dispatch binding supplied by the control plane
         required: false
         default: ""
         type: string
@@ -80,6 +98,9 @@ jobs:
     steps:
       - name: Validate dispatch inputs
         env:
+          TARGET_REPOSITORY_OWNER: ${{ inputs.target_repository_owner }}
+          TARGET_REPOSITORY_NAME: ${{ inputs.target_repository_name }}
+          TARGET_REPOSITORY_ID: ${{ inputs.target_repository_id }}
           TARGET_REF: ${{ inputs.target_ref }}
           OBJECTIVE: ${{ inputs.objective }}
           MODEL: ${{ inputs.model }}
@@ -87,10 +108,14 @@ jobs:
           START_MODE: ${{ inputs.start_mode }}
           SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
           CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
+          CHECKOUT_NONCE: ${{ inputs.checkout_nonce }}
           RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
           INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
         run: |
           node <<'NODE'
+          const targetOwner = process.env.TARGET_REPOSITORY_OWNER ?? "";
+          const targetName = process.env.TARGET_REPOSITORY_NAME ?? "";
+          const targetIdRaw = process.env.TARGET_REPOSITORY_ID ?? "";
           const ref = process.env.TARGET_REF ?? "";
           const objective = process.env.OBJECTIVE ?? "";
           const model = process.env.MODEL ?? "";
@@ -98,13 +123,22 @@ jobs:
           const startMode = process.env.START_MODE ?? "";
           const supervisionPolicy = process.env.SUPERVISION_POLICY ?? "";
           const controlRunId = process.env.CONTROL_PLANE_RUN_ID ?? "";
+          const checkoutNonce = process.env.CHECKOUT_NONCE ?? "";
           const resumeFromRunId = process.env.RESUME_FROM_RUN_ID ?? "";
           const inputInactivity = process.env.INPUT_INACTIVITY_TIMEOUT_MS ?? "";
-          const allowedModels = new Set(["kimi-k3.1-pro"]);
+          const allowedModels = new Set(["kimi-k3.1-pro", "deepseek-v4.1-flash"]);
           const allowedModes = new Set(["inline", "subagent"]);
           const allowedStartModes = new Set(["manual", "automatic"]);
           const allowedPolicies = new Set(["legacy", "factory_v1"]);
           const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!/^[A-Za-z0-9_.-]{1,100}$/.test(targetOwner) || !/^[A-Za-z0-9_.-]{1,100}$/.test(targetName)) {
+            console.error("Invalid target repository name");
+            process.exit(1);
+          }
+          if (!/^[1-9][0-9]{0,15}$/.test(targetIdRaw) || !Number.isSafeInteger(Number(targetIdRaw))) {
+            console.error("Invalid target repository id");
+            process.exit(1);
+          }
           if (!/^[A-Za-z0-9._/-]{1,200}$/.test(ref) || ref.startsWith("/") || ref.includes("..")) {
             console.error("Invalid target_ref");
             process.exit(1);
@@ -141,6 +175,14 @@ jobs:
             console.error("Invalid resume_from_run_id");
             process.exit(1);
           }
+          if (controlRunId === "") {
+            console.error("control_plane_run_id is required for central workflow execution");
+            process.exit(1);
+          }
+          if (!/^[A-Za-z0-9_-]{43,128}$/.test(checkoutNonce)) {
+            console.error("Invalid checkout_nonce");
+            process.exit(1);
+          }
           if (resumeFromRunId !== "" && controlRunId === "") {
             console.error("resume_from_run_id requires control_plane_run_id");
             process.exit(1);
@@ -158,37 +200,37 @@ jobs:
           }
           NODE
 
-      - name: Check out trusted same-repository ref
+      - name: Check out trusted workflow repository source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: ${{ github.repository }}
-          ref: ${{ inputs.target_ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
+          path: .agent-runner
 
-      - name: Verify checked-out commit
+      - name: Verify trusted source commit
         env:
-          TARGET_REF: ${{ inputs.target_ref }}
+          EXPECTED_WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          RESOLVED_SHA="$(git rev-parse --verify HEAD)"
+          RESOLVED_SHA="$(git -C .agent-runner rev-parse --verify HEAD)"
           case "${RESOLVED_SHA}" in
             *[!0-9a-f]*|"") echo "Invalid resolved commit" >&2; exit 1 ;;
           esac
-          if [ "${#RESOLVED_SHA}" -ne 40 ]; then
-            echo "Invalid resolved commit length" >&2
+          if [ "${#RESOLVED_SHA}" -ne 40 ] || [ "${RESOLVED_SHA}" != "${EXPECTED_WORKFLOW_SHA}" ]; then
+            echo "Trusted source checkout does not match github.sha" >&2
             exit 1
           fi
           EXPECTED_REMOTE="https://github.com/${GITHUB_REPOSITORY}"
-          ACTUAL_REMOTE="$(git remote get-url origin)"
+          ACTUAL_REMOTE="$(git -C .agent-runner remote get-url origin)"
           ACTUAL_REMOTE="${ACTUAL_REMOTE%.git}"
           if [ "${ACTUAL_REMOTE}" != "${EXPECTED_REMOTE}" ]; then
-            echo "Checkout is not the trusted same-repository remote" >&2
+            echo "Checkout is not the trusted workflow repository remote" >&2
             exit 1
           fi
-          git cat-file -e "${RESOLVED_SHA}^{commit}"
-          echo "RESOLVED_SHA=${RESOLVED_SHA}" >> "$GITHUB_ENV"
-          echo "RESOLVED_TARGET_REF=${TARGET_REF}" >> "$GITHUB_ENV"
+          git -C .agent-runner cat-file -e "${RESOLVED_SHA}^{commit}"
+          echo "RESOLVED_WORKFLOW_SHA=${RESOLVED_SHA}" >> "$GITHUB_ENV"
 
       - name: Set up pinned pnpm
         uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
@@ -198,19 +240,118 @@ jobs:
       - name: Set up pinned Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version-file: .nvmrc
+          node-version-file: .agent-runner/.nvmrc
           cache: pnpm
+          cache-dependency-path: .agent-runner/pnpm-lock.yaml
 
       - name: Install workspace from lockfile
+        working-directory: .agent-runner
         run: pnpm install --frozen-lockfile
 
       - name: Build runner bridge
+        working-directory: .agent-runner
         run: pnpm build:packages
 
       - name: Install pinned Pi and Superpowers resources
+        working-directory: .agent-runner
         env:
           AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
         run: bash scripts/ci/install-agent-resources.sh
+
+      - name: Request one-time target checkout grant
+        id: checkout_grant
+        working-directory: .agent-runner
+        env:
+          CONTROL_PLANE_URL: ${{ vars.CONTROL_PLANE_URL }}
+          CONTROL_PLANE_OIDC_AUDIENCE: ${{ vars.CONTROL_PLANE_OIDC_AUDIENCE }}
+          RUN_CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
+          RUN_CHECKOUT_NONCE: ${{ inputs.checkout_nonce }}
+          RUN_REPOSITORY_OWNER: ${{ inputs.target_repository_owner }}
+          RUN_REPOSITORY_NAME: ${{ inputs.target_repository_name }}
+          RUN_REPOSITORY_ID: ${{ inputs.target_repository_id }}
+          RUN_REF: ${{ inputs.target_ref }}
+          RUN_GITHUB_RUN_ID: ${{ github.run_id }}
+          RUN_GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node packages/runner-bridge/dist/cli.js --checkout-grant
+
+      - name: Check out allowlisted target repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ inputs.target_repository_owner }}/${{ inputs.target_repository_name }}
+          ref: ${{ inputs.target_ref }}
+          token: ${{ steps.checkout_grant.outputs.token }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: target
+
+      - name: Verify target repository identity and commit
+        env:
+          TARGET_REPOSITORY_OWNER: ${{ inputs.target_repository_owner }}
+          TARGET_REPOSITORY_NAME: ${{ inputs.target_repository_name }}
+          TARGET_REPOSITORY_ID: ${{ inputs.target_repository_id }}
+          TARGET_CHECKOUT_TOKEN: ${{ steps.checkout_grant.outputs.token }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(git -C target rev-parse --verify HEAD)"
+          case "${TARGET_SHA}" in
+            *[!0-9a-f]*|"") echo "Invalid target commit" >&2; exit 1 ;;
+          esac
+          if [ "${#TARGET_SHA}" -ne 40 ]; then
+            echo "Invalid target commit length" >&2
+            exit 1
+          fi
+          EXPECTED_TARGET_REMOTE="https://github.com/${TARGET_REPOSITORY_OWNER}/${TARGET_REPOSITORY_NAME}"
+          ACTUAL_TARGET_REMOTE="$(git -C target remote get-url origin)"
+          ACTUAL_TARGET_REMOTE="${ACTUAL_TARGET_REMOTE%.git}"
+          if [ "${ACTUAL_TARGET_REMOTE,,}" != "${EXPECTED_TARGET_REMOTE,,}" ]; then
+            echo "Target checkout does not match the requested repository" >&2
+            exit 1
+          fi
+          git -C target cat-file -e "${TARGET_SHA}^{commit}"
+          node <<'NODE'
+          const owner = process.env.TARGET_REPOSITORY_OWNER ?? "";
+          const name = process.env.TARGET_REPOSITORY_NAME ?? "";
+          const expectedId = Number(process.env.TARGET_REPOSITORY_ID ?? "");
+          const token = process.env.TARGET_CHECKOUT_TOKEN ?? "";
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10_000);
+          let response;
+          let parsed;
+          try {
+            response = await fetch(
+              `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+              {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${token}`,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "agent-actions-console-workflow",
+                },
+                signal: controller.signal,
+              },
+            );
+            if (!response.ok) throw new Error("lookup failed");
+            parsed = await response.json();
+          } catch {
+            console.error("Target repository identity lookup failed");
+            process.exit(1);
+          } finally {
+            clearTimeout(timer);
+          }
+          const login = typeof parsed?.owner?.login === "string" ? parsed.owner.login : "";
+          const fullName = typeof parsed?.full_name === "string" ? parsed.full_name : "";
+          if (
+            parsed?.id !== expectedId ||
+            parsed?.fork !== false ||
+            login.toLowerCase() !== owner.toLowerCase() ||
+            parsed?.name !== name ||
+            fullName.toLowerCase() !== `${owner}/${name}`.toLowerCase()
+          ) {
+            console.error("Target repository identity did not match the allowlisted identity");
+            process.exit(1);
+          }
+          NODE
+          echo "RESOLVED_TARGET_SHA=${TARGET_SHA}" >> "$GITHUB_ENV"
 
       - name: Configure Pi credentials from secrets
         env:
@@ -235,15 +376,14 @@ jobs:
           CONTROL_PLANE_URL: ${{ vars.CONTROL_PLANE_URL }}
           CONTROL_PLANE_OIDC_AUDIENCE: ${{ vars.CONTROL_PLANE_OIDC_AUDIENCE }}
           RUN_CONTROL_PLANE_RUN_ID: ${{ inputs.control_plane_run_id }}
-          RUN_RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
           INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
           RUN_WORKFLOW_REF: ${{ github.ref }}
           RUN_WORKFLOW_SHA: ${{ github.sha }}
           RUN_PI_VERSION: 1.10.0
           RUN_SUPERPOWERS_COMMIT: 522986dabe61efd8bee711a6ffe30df679cf6195
-          RUN_REPOSITORY_OWNER: ${{ github.repository_owner }}
-          RUN_REPOSITORY_NAME: ${{ github.event.repository.name }}
-          RUN_REPOSITORY_ID: ${{ github.repository_id }}
+          RUN_REPOSITORY_OWNER: ${{ inputs.target_repository_owner }}
+          RUN_REPOSITORY_NAME: ${{ inputs.target_repository_name }}
+          RUN_REPOSITORY_ID: ${{ inputs.target_repository_id }}
           RUN_GITHUB_RUN_ID: ${{ github.run_id }}
           RUN_GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           RUN_REF: ${{ inputs.target_ref }}
@@ -252,7 +392,7 @@ jobs:
           RUN_EXECUTION_MODE: ${{ inputs.execution_mode }}
           RUN_START_MODE: ${{ inputs.start_mode }}
           RUN_SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
-          RUN_TARGET: ${{ github.workspace }}
+          RUN_TARGET: ${{ github.workspace }}/target
           INACTIVITY_TIMEOUT_MS: ${{ vars.INACTIVITY_TIMEOUT_MS }}
           RUN_AWAITING_HUMAN_TIMEOUT_MS: ${{ vars.RUN_AWAITING_HUMAN_TIMEOUT_MS }}
           RUN_DEADLINE_MS: ${{ vars.RUN_DEADLINE_MS }}
@@ -276,9 +416,10 @@ jobs:
           fi
           PI_BIN_PATH="${AGENT_RESOURCES_DIR}/pi/node_modules/.bin/pi"
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
-          COMPANION_EXTENSION="${GITHUB_WORKSPACE}/packages/pi-extension/src/index.ts"
-          node packages/runner-bridge/dist/cli.js --remote \
-            --cwd "$GITHUB_WORKSPACE" \
+          COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"
+          TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          node "${GITHUB_WORKSPACE}/.agent-runner/packages/runner-bridge/dist/cli.js" --remote \
+            --cwd "${TARGET_DIR}" \
             --pi-bin "${PI_BIN_PATH}" \
             --session-dir "${RUNNER_TEMP}/pi-sessions" \
             --extension "${SUPERPOWERS_DIR}" \
@@ -287,7 +428,7 @@ jobs:
             --inactivity-timeout-ms "${INACTIVITY}" \
             --artifact-dir "$RUN_ARTIFACT_DIR" \
             --run-ref "$RUN_REF" \
-            --run-sha "$RESOLVED_SHA" \
+            --run-sha "$RESOLVED_TARGET_SHA" \
             --start-mode "${RUN_START_MODE}" \
             --supervision-policy "${RUN_SUPERVISION_POLICY}"
 

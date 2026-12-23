@@ -169,6 +169,8 @@ export interface JiraConfigInput {
 }
 
 export interface ControlPlaneConfig {
+  /** Trusted repository that hosts the reviewed workflow and runner source. */
+  githubWorkflowRepository?: AllowedRepository & { id: number };
   host: string;
   port: number;
   databaseUrl: string;
@@ -229,6 +231,7 @@ export interface ControlPlaneConfig {
 }
 
 export interface ControlPlaneConfigInput {
+  githubWorkflowRepository?: string | (AllowedRepository & { id?: number }) | null;
   host?: string;
   port?: number;
   databaseUrl?: string;
@@ -824,7 +827,6 @@ function parseJiraSyncTargetsEnv(value: string | undefined): JiraSyncTargetMap |
 function normalizeJiraConfig(
   inputJira: Partial<JiraConfigInput> | null | undefined,
   allowedRepositories: AllowedRepository[],
-  allowedWorkflowRefs: string[],
   allowedModels: string[],
   production: boolean,
 ): JiraConfig | undefined {
@@ -964,12 +966,16 @@ function normalizeJiraConfig(
     seenRepos.add(repoKey);
     const baseRef = typeof mapping.baseRef === "string" ? mapping.baseRef.trim() : "";
     if (
+      !/^[A-Za-z0-9._/-]{1,200}$/.test(baseRef) ||
       baseRef.includes("*") ||
       baseRef.includes("?") ||
-      !allowedWorkflowRefs.includes(baseRef)
+      baseRef.startsWith("/") ||
+      baseRef.endsWith("/") ||
+      baseRef.includes("..") ||
+      baseRef.includes("//")
     ) {
       throw new ControlPlaneConfigError(
-        "JIRA_PROJECT_MAPPINGS baseRef must be an exact configured ALLOWED_WORKFLOW_REFS entry",
+        "JIRA_PROJECT_MAPPINGS baseRef must be an exact target branch, tag, or commit ref",
       );
     }
     const model = typeof mapping.model === "string" ? mapping.model.trim() : "";
@@ -1492,11 +1498,39 @@ export function createControlPlaneConfig(
   if (production && allowedRepositories.length === 0) {
     throw new ControlPlaneConfigError("ALLOWED_REPOSITORIES must contain at least one repository in production");
   }
+  let githubWorkflowRepository: (AllowedRepository & { id: number }) | undefined;
+  if (input.githubWorkflowRepository !== undefined && input.githubWorkflowRepository !== null) {
+    const parsed = parseAllowedRepositoryEntry(input.githubWorkflowRepository, production);
+    if (parsed.id === undefined) {
+      const fallback = allowedRepositories.find(
+        (repo) =>
+          repo.owner.toLowerCase() === parsed.owner.toLowerCase() &&
+          repo.name.toLowerCase() === parsed.name.toLowerCase() &&
+          repo.id !== undefined,
+      );
+      if (fallback?.id === undefined) {
+        throw new ControlPlaneConfigError(
+          "GITHUB_WORKFLOW_REPOSITORY must include an immutable numeric id",
+        );
+      }
+      githubWorkflowRepository = { owner: parsed.owner, name: parsed.name, id: fallback.id };
+    } else {
+      githubWorkflowRepository = { owner: parsed.owner, name: parsed.name, id: parsed.id };
+    }
+  } else if (!production) {
+    const fallback = allowedRepositories.find((repo) => repo.id !== undefined);
+    if (fallback?.id !== undefined) {
+      githubWorkflowRepository = { owner: fallback.owner, name: fallback.name, id: fallback.id };
+    }
+  } else {
+    throw new ControlPlaneConfigError(
+      "GITHUB_WORKFLOW_REPOSITORY=owner/name=numeric_id is required in production",
+    );
+  }
   const allowedModels = normalizeAllowedModels(input.allowedModels);
   const jira = normalizeJiraConfig(
     input.jira,
     allowedRepositories,
-    allowedWorkflowRefs,
     allowedModels,
     production,
   );
@@ -1582,6 +1616,7 @@ export function createControlPlaneConfig(
   }
 
   const config: ControlPlaneConfig = {
+    ...(githubWorkflowRepository !== undefined ? { githubWorkflowRepository } : {}),
     host,
     port,
     databaseUrl,
@@ -1810,6 +1845,9 @@ export function loadControlPlaneConfigFromEnv(
   if (allowedWorkflowRefsEnv !== undefined) input.allowedWorkflowRefs = allowedWorkflowRefsEnv;
   const allowedReposEnv = parseListEnv(env.ALLOWED_REPOSITORIES);
   if (allowedReposEnv !== undefined) input.allowedRepositories = allowedReposEnv;
+  if (env.GITHUB_WORKFLOW_REPOSITORY !== undefined && env.GITHUB_WORKFLOW_REPOSITORY.trim() !== "") {
+    input.githubWorkflowRepository = env.GITHUB_WORKFLOW_REPOSITORY.trim();
+  }
   if (env.ALLOWED_MODELS !== undefined && env.ALLOWED_MODELS.trim() !== "") {
     input.allowedModels = parseListEnv(env.ALLOWED_MODELS) ?? [];
   }
@@ -2125,6 +2163,7 @@ export function describeConfig(config: ControlPlaneConfig): string {
     `production=${config.production}`,
     `publicUrl=${config.publicUrl}`,
     `auth=${config.production ? "github-oidc-oauth" : "dev-token"}`,
+    `workflowRepository=${config.githubWorkflowRepository ? `${config.githubWorkflowRepository.owner}/${config.githubWorkflowRepository.name}` : "unconfigured"}`,
     `allowedRepositories=${config.allowedRepositories.length}`,
     `publishingEnabled=${config.publishingEnabled}`,
     `jiraEnabled=${config.jira !== undefined}`,

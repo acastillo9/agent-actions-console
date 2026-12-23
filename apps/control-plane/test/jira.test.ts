@@ -77,6 +77,19 @@ describe("Jira configuration boundaries", () => {
     expect(description).not.toContain(WEBHOOK_SECRET);
     expect(description).not.toContain(API_TOKEN);
 
+    // A target base ref is independent from the central trusted workflow ref.
+    const releaseBase = createControlPlaneConfig(
+      baseInput({
+        jira: validJira({
+          projectMappings: [
+            "PROJ=acme/target|refs/heads/release|kimi-k3.1-pro|inline|customfield_10042",
+          ],
+        }),
+      }),
+    );
+    expect(releaseBase.jira?.projectMappings[0]?.baseRef).toBe("refs/heads/release");
+    expect(releaseBase.allowedWorkflowRefs).toEqual(["refs/heads/main"]);
+
     expect(() =>
       createControlPlaneConfig(baseInput({ jira: validJira({ webhookSecret: undefined }) })),
     ).toThrow(ControlPlaneConfigError);
@@ -111,7 +124,7 @@ describe("Jira configuration boundaries", () => {
         /duplicate/i,
       ],
       [{ projectMappings: ["PROJ=acme/other|refs/heads/main|kimi-k3.1-pro|inline|customfield_10042"] }, /allowlisted/i],
-      [{ projectMappings: ["PROJ=acme/target|refs/heads/other|kimi-k3.1-pro|inline|customfield_10042"] }, /baseRef/i],
+      [{ projectMappings: ["PROJ=acme/target|refs//heads/other|kimi-k3.1-pro|inline|customfield_10042"] }, /baseRef/i],
       [{ projectMappings: ["PROJ=acme/target|refs/heads/main|other-model|inline|customfield_10042"] }, /model/i],
       [{ projectMappings: ["PROJ=acme/target|refs/heads/main|kimi-k3.1-pro|other|customfield_10042"] }, /executionMode/i],
       [{ projectMappings: ["PROJ=acme/target|refs/heads/main|kimi-k3.1-pro|inline|not a field"] }, /field id/i],

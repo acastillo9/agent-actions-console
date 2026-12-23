@@ -39,15 +39,18 @@ The first runner frame is `runner_register` with a `registration` object:
 | `runId` | Reconnect | Existing control-plane run ID for a reconnect. |
 | `controlPlaneRunId` | Dispatch | Pending run UUID supplied by browser dispatch for correlation. |
 | `ref`, `sha` | Yes | Target ref and resolved lowercase hex commit. |
-| `workflowRef`, `workflowSha` | Production | Workflow identity bound to OIDC claims. |
-| `target`, `objective`, `model`, `executionMode` | No | Bounded metadata passed from the workflow. |
+| `workflowRef`, `workflowSha` | Production | Central trusted workflow identity bound to OIDC claims, distinct from target `ref`/`sha`. |
+| `target`, `objective`, `model`, `executionMode` | No | Bounded target checkout/metadata passed from the workflow. |
 | `startMode`, `supervisionPolicy` | No | Validated host metadata (`manual`/`automatic`, `legacy`/`factory_v1`); must match stored run policy when supplied. |
 | `lastAckedSequence` | No | Durable high-water mark for resynchronization. |
 
 Registration is rejected when:
 
-- OIDC claims or the session token do not match the repository, workflow, ref, SHA, run, or attempt.
-- A pending dispatch identity does not match the existing run.
+- Central OIDC claims do not match the configured trusted workflow repository, allowlisted ref,
+  reviewed workflow file, ref/SHA, run, or attempt.
+- A target repository is not allowlisted with the exact immutable ID; cross-repository registration
+  lacks a valid prior one-time checkout grant for that target/ref/run/attempt.
+- A pending dispatch nonce/run identity does not match the existing run.
 - Another active runner writer owns the run attempt (`RUN_ALREADY_CONNECTED`).
 - The run is already terminal (`RUN_ALREADY_FINISHED`).
 - A resume checkpoint is expired, already restored by another run, has the wrong repository, or

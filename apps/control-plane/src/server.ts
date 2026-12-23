@@ -28,6 +28,7 @@ import {
 import { AuditRepository } from "./audit.js";
 import { EncryptedArtifactStore } from "./artifacts/store.js";
 import { CheckpointsRepository } from "./checkpoints/repository.js";
+import { CheckoutGrantError, CheckoutGrantService } from "./checkout/grants.js";
 import type { ControlPlaneConfig } from "./config.js";
 import { GitHubClient, GitHubApiError } from "./auth/github-api.js";
 import {
@@ -149,6 +150,7 @@ export class ControlPlaneServer {
   readonly artifactStore: EncryptedArtifactStore | null;
   readonly oidcVerifier?: GitHubOidcVerifier;
   readonly dispatchService: DispatchService;
+  readonly checkoutGrants: CheckoutGrantService;
   readonly jiraRepo: JiraRepository;
   readonly jiraOutbox: JiraOutboxRepository;
   readonly jiraService: JiraService | null;
@@ -209,7 +211,10 @@ export class ControlPlaneServer {
             jwksUrl: this.config.githubOidc.jwksUrl,
             allowedWorkflowRefs: this.config.githubOidc.allowedWorkflowRefs,
             workflowFile: this.config.githubOidc.workflowFile,
-            expectedRepositories: this.config.allowedRepositories,
+            expectedRepositories:
+              this.config.githubWorkflowRepository !== undefined
+                ? [this.config.githubWorkflowRepository]
+                : this.config.allowedRepositories,
             now: this.now,
           })
         : undefined);
@@ -263,6 +268,17 @@ export class ControlPlaneServer {
       orchestrationService: this.orchestration,
       publications: this.publications,
       jira: this.jiraRepo,
+      now: this.now,
+    });
+    this.checkoutGrants = new CheckoutGrantService({
+      config: this.config,
+      pool: this.pool,
+      runs: this.runs,
+      github: this.githubClient,
+      ...(this.oidcVerifier !== undefined ? { oidcVerifier: this.oidcVerifier } : {}),
+      oidcReplays: this.oidcReplays,
+      audit: this.audit,
+      metrics: this.metrics,
       now: this.now,
     });
     this.jiraService =
@@ -797,6 +813,7 @@ export class ControlPlaneServer {
           role: repo.role,
         })),
         canDispatch: actor.type === "dev-token" || repositories.some((repo) => repo.role === "admin"),
+        allowedModels: this.config.allowedModels,
         rollout: this.rolloutInfo(),
         ...(this.config.githubOAuth !== undefined
           ? { loginUrl: "/api/auth/github/start" }
@@ -1534,6 +1551,32 @@ export class ControlPlaneServer {
           return reply.send(this.metrics.renderPrometheus());
         }
         return { metrics: this.metrics.snapshot() };
+      },
+    );
+
+    this.app.post(
+      "/api/runner/checkout-grant",
+      { bodyLimit: 16 * 1024 },
+      async (request, reply) => {
+        reply.header("cache-control", "no-store");
+        const bearer = parseBearerToken(request.headers.authorization);
+        try {
+          const grant = await this.checkoutGrants.issue(request.body, bearer);
+          reply.code(200).send(grant);
+        } catch (error) {
+          if (error instanceof CheckoutGrantError) {
+            await this.audit.recordBestEffort({
+              actor: { type: "runner", login: "checkout_grant" },
+              action: "checkout_grant",
+              target: "checkout_grant",
+              result: error.status >= 500 ? "failure" : "denied",
+              details: { code: error.code, status: error.status },
+            });
+            reply.code(error.status).send({ error: error.code, message: error.message });
+            return;
+          }
+          reply.code(500).send({ error: "INTERNAL_ERROR" });
+        }
       },
     );
 

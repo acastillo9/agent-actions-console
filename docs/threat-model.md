@@ -19,7 +19,7 @@ These decisions were confirmed by the project owner before Phase 4 infrastructur
 |---|---|
 | Deployment topology | **Containerized single-node.** One control-plane container behind a TLS-terminating reverse proxy (Caddy in the reference deployment), PostgreSQL 18.7 on a private volume/network, and an encrypted local artifact volume. HTTPS/WSS is terminated at the proxy; production `PUBLIC_URL` must be `https://`. No multi-instance/HA or multi-region failover. |
 | Artifact storage | **Encrypted local artifact store.** Checkpoint session JSONL, Git state/diffs, untracked file payloads, and private artifacts are bounded and encrypted at rest with application-level AES-256-GCM using a key supplied from secrets/environment. Metadata/references live in PostgreSQL. Backup/restore covers PostgreSQL plus the artifact volume; retention deletion removes blobs and metadata. |
-| Repository allowlist | **Configurable exact allowlist, fail-closed.** `ALLOWED_REPOSITORIES` contains exact `owner/name=repository_id` entries (no wildcards, empty denies all); `ALLOWED_WORKFLOW_REFS` contains exact trusted refs (for example `refs/heads/main`). The fixed workflow `.github/workflows/superpowers-agent.yml` and `workflow_dispatch` event are enforced. Repository owner/name and immutable numeric repository ID must match OIDC claims, registration, pending dispatch record, and GitHub API responses. Documentation/tests use the `acastillo9/...` example owner; deployment configuration is environment-specific. |
+| Repository allowlist | **Configurable exact allowlist, fail-closed.** `GITHUB_WORKFLOW_REPOSITORY=owner/name=repository_id` identifies the single trusted repository hosting the reviewed workflow and runner source (required with immutable ID in production). `ALLOWED_REPOSITORIES` separately lists exact target `owner/name=repository_id` entries (no wildcards, empty denies all); `ALLOWED_WORKFLOW_REFS` contains exact trusted central workflow refs (for example `refs/heads/main`). The fixed `.github/workflows/superpowers-agent.yml` and `workflow_dispatch` event are enforced. OIDC claims bind the central workflow repository/ID; pending run, target registration, checkout grant, permission checks, checkpoint, publication, and GitHub API metadata bind the separate target repository owner/name/immutable ID. Target repositories need no workflow or runner files. Documentation/tests use the `acastillo9/...` example owner; deployment configuration is environment-specific. |
 | Operator roles | **GitHub permission + explicit approver/admin lists.** `read`/`triage` -> `viewer`; `write`/`maintain` -> `operator` (view runs/artifacts, prompt, steer, follow-up, dialog response, RPC abort); explicit `APPROVER_GITHUB_LOGINS` or repository admin -> `approver` (finish/publish/PR approvals); explicit `ADMIN_GITHUB_LOGINS` or repository admin -> `admin` (browser dispatch, run cancellation, checkpoint/resume dispatch, retention/operations). Explicit approver/admin logins must still have current repository access. Permissions are re-checked with a bounded cache (default 60s, maximum 300s) so access removal is denied within the cache bound. |
 | Retention | **30 days runs/artifacts, 365 days security audit.** Durable run history/events/previews/commands and checkpoint/private artifacts are deleted after 30 days (configurable, default 30; existing GitHub Actions artifact upload remains 7 days for the runner summary). Append-only security/decision audit metadata (actor/action/target/time/result/correlation, no secrets) is retained 365 days (configurable, default 365). Expired OAuth states, sessions, and OIDC replay records are pruned. |
 | Hosted publication | **Candidate-bound approval + separate fixed Publisher App, disabled by default.** The agent Actions job remains read-only (`contents: read` + `id-token: write`); only a separate least-privilege Publisher App (`contents: write` + `pull_requests: write` scoped to exact allowlisted repository IDs) used by the fixed control plane publisher may push an exact feature ref and create/reuse one PR after an authorized human approves the exact committed candidate. Approval is bound to repository/base/branch/head/candidate/request and consumed once; `.github/workflows/**` changes are default-denied; bundle bytes stay encrypted; PRs are independently GET-verified and receipts persisted. Auto-merge, PR approval, and branch-protection changes are forbidden. |
@@ -98,21 +98,36 @@ flowchart LR
 
 ### Boundary 2 — Runner to control plane
 
-- Production runners authenticate with GitHub Actions OIDC (`id-token: write` in the trusted
-  workflow). The runner requests a token for a control-plane-specific audience from GitHub's
-  request environment; the control plane verifies signature against GitHub JWKS, issuer, audience,
-  `exp`/`nbf` with bounded skew, `jti` replay uniqueness, `repository`/`repository_id`, owner,
-  `workflow_ref`/`job_workflow_ref`, event `workflow_dispatch`, allowed workflow `ref`, matching
-  `run_id`/`run_attempt`, and target `sha`/workflow SHA binding. A bare run ID is never trusted.
+- Production runners authenticate with GitHub Actions OIDC (`id-token: write` in the central
+  trusted workflow). The runner requests a token for a control-plane-specific audience from
+  GitHub's request environment; the control plane verifies signature against GitHub JWKS, issuer,
+  audience, `exp`/`nbf` with bounded skew, `jti` replay uniqueness, central workflow
+  `repository`/`repository_id`, owner, `workflow_ref`/`job_workflow_ref`, event
+  `workflow_dispatch`, allowed central workflow `ref`, matching `run_id`/`run_attempt`, and global
+  workflow SHA binding. Target owner/name/immutable ID/ref/commit are checked separately against
+  the pending allowlisted target. A bare run ID, UUID, or central OIDC claim is never sufficient
+  target authorization.
 - Valid OIDC is exchanged for a short-lived opaque runner session token stored hashed and bound to
   the run/repository/run attempt. Reconnects use the session token; expired/invalid sessions obtain
   a fresh OIDC token from GitHub's request environment. Another workflow run/attempt cannot hijack
   a run; one active writer per run attempt remains enforced. Sessions are revoked on finalization/
   cancellation with a bounded reconnect grace recorded for audit. OIDC/session tokens are never
   persisted in event history, sent to browsers, logged, or placed in URLs.
-- Registration identity is checked against the allowlist and immutable repository ID, and against a
-  pre-created pending dispatch record when `control_plane_run_id` is supplied. Mismatched attempts,
-  repository A tokens registering B, and duplicate writers are rejected.
+- Registration target identity is checked against the allowlist and immutable repository ID, and
+  against a pre-created pending dispatch record when `control_plane_run_id` is supplied. Mismatched
+  attempts, central OIDC tokens registering another target without `control_plane_run_id`, and
+  duplicate writers are rejected. For a central workflow repository different from the target,
+  registration also requires a previously issued one-time checkout grant for the exact run,
+  workflow attempt, target, and ref. Uncorrelated cross-repository registration is rejected.
+- **Brokered private target checkout:** `POST /api/runner/checkout-grant` requires central
+  workflow OIDC, a pending run UUID, and the deterministic one-time dispatch binding nonce (only
+  its SHA-256 hash is stored). It checks exact target allowlist/ID/ref, pending dispatch state,
+  workflow identity, and single-use grant uniqueness. It returns a short-lived installation token
+  downscoped to that one target repository with `contents:read` only. The token is never persisted,
+  logged, audited, or placed in the Pi bridge job environment; the trusted workflow uses it only
+  for target checkout with `persist-credentials:false`. Replay, a different target, wrong nonce,
+  or a second grant for the same attempt fails closed. Target code runs only after the grant is
+  consumed and cannot obtain another checkout token.
 - Relay frames are Zod-validated and bounded. Events are persisted with `(run_id, sequence)` unique,
   same-hash idempotent retry, and gap/conflict rejection before ack/broadcast. Commands are
   run-scoped and deduped by `(run_id, commandId)` request hash. Slow operators/queues are bounded and
@@ -123,18 +138,24 @@ flowchart LR
 - Operator identity/permission checks call GitHub OAuth/API over configured HTTPS endpoints. Only
   the OAuth access token is used server-side transiently for identity/permission checks; it is not
   stored in browser storage, logs, or responses.
-- Browser run dispatch and run cancellation use a least-privilege GitHub App: App JWT (short-lived,
-  `iss`/`iat`/`exp`) -> repository installation token cached until near expiry. The App has only
-  the permissions required for fixed workflow dispatch/cancel (`actions: write`,
-  metadata/read as needed); no broad PAT is accepted in the browser or control plane. Dispatch is
-  restricted to the one reviewed workflow file, allowed repository IDs, allowed workflow refs, and
-  validated inputs (`target_ref`, bounded objective, allowlisted model/execution mode, resume source
-  only). Arbitrary shell/package URL/setup script/YAML/workflow selection is rejected.
+- Browser run dispatch and run cancellation use a least-privilege GitHub App installed on the
+  central workflow repository. App JWT (short-lived, `iss`/`iat`/`exp`) resolves the installation
+  and installation tokens are cached by installation, repository scope, and downscoped permission
+  set. Dispatch/cancel request only `actions: write` scoped to the central workflow repository;
+  target metadata lookup and brokered checkout request only `contents: read` scoped to the exact
+  target repository (the App needs Contents read plus Actions write and must be installed on
+  allowlisted targets for this purpose). No broad PAT is accepted in the browser or control plane.
+  Dispatch is restricted to the one reviewed central workflow file, allowed workflow refs/IDs,
+  exact allowlisted targets, and validated inputs (`target_repository_owner/name/id`, target ref,
+  bounded objective, allowlisted model/execution mode, resume source, control-plane run ID, and
+  deterministic checkout nonce). Arbitrary shell/package URL/setup script/YAML/workflow selection
+  is rejected.
 - Dispatch creates a pending durable run/dispatch request before calling GitHub, uses a unique
   idempotency key per actor with request-hash dedup so retries dispatch at most once, correlates
-  runner registration via the control-plane run ID input plus OIDC/repository metadata (never
-  guessing from timing), and times out missing runners to a failed state. Cancellation via GitHub is
-  separately authorized/audited and distinct from RPC `abort`. Auto-merge is never implemented.
+  runner registration via the control-plane run ID input plus central OIDC/workflow metadata
+  (never timing guesses), and times out missing runners to a failed state. Cancellation targets
+  the persisted central workflow repository, not the target checkout, and is separately
+  authorized/audited, distinct from RPC `abort`. Auto-merge is never implemented.
 - **Hosted publication uses a separate Publisher App only in the control plane.** `PUBLISHING_ENABLED`
   is false by default; production fails closed without a complete separate
   `GITHUB_PUBLISHER_APP_ID`/`GITHUB_PUBLISHER_APP_PRIVATE_KEY` (distinct from dispatch App),
@@ -150,13 +171,16 @@ flowchart LR
   attempts/state recover uncertain push/PR create/restart/runner disconnect idempotently; conflicting
   remote branches/PRs fail visibly; protected `.github/workflows/**` changes are default-denied and
   require manual handling.
-- The trusted Actions workflow remains `workflow_dispatch`-only on a trusted same-repository ref,
+- The trusted central Actions workflow remains `workflow_dispatch`-only on an allowed workflow ref,
   pinned actions/Node/pnpm/Pi/Superpowers, minimal permissions (`contents: read`, `id-token: write`),
   no static runner token secret, no input/secret interpolation into run scripts, bounded redacted
-  artifact upload, and timeout below six hours. Model credentials are owned by the repository
-  secret `PI_AUTH_JSON`, written mode 0600 into an ephemeral agent dir for the job only; the runner
-  never prints or streams environments/credentials. Untrusted repository code/PR code is not made
-  safe by this system; the workflow checks out the trusted same-repository ref explicitly.
+  artifact upload, and timeout below six hours. It checks out its own trusted source first, builds
+  before target checkout, obtains a brokered target read token, then checks out the allowlisted
+  target separately only after immutable identity checks. Model credentials are owned by the
+  central repository secret `PI_AUTH_JSON`, written mode 0600 into an ephemeral agent dir for the
+  job only; the runner never prints or streams environments/credentials. Untrusted repository/PR
+  code is not made safe by this system; only allowlisted trusted target repositories should be
+  configured, and changing the central workflow repository requires platform trust.
 
 ### Boundary 3b — Jira Cloud intake (Plan 3)
 
@@ -360,10 +384,12 @@ flowchart LR
   values and common patterns; a model or malicious repository can encode secrets it learned or
   print unknown formats. Treat runner outputs/artifacts/checkpoint session data as sensitive private
   data protected by access control and encryption, not as safely publishable.
-- **Arbitrary untrusted repository code is not made safe to run with credentials.** The trusted
-  workflow checks out a same-repository allowlisted ref and uses repository secrets; operators must
-  only allowlist repositories/refs they trust. Pull request code is never checked out by the trusted
-  workflow.
+- **Arbitrary untrusted target repository code is not made safe to run with credentials.** The
+  central trusted workflow builds its own source first and uses a one-time read-only token to check
+  out an allowlisted target into a separate directory; Pi then runs with model credentials and the
+  job's OS permissions. Operators must only allowlist target repositories/refs they trust. Pull
+  request code is never checked out by the trusted workflow. Central workflow repository
+  maintainers must be trusted because they can change the reviewed workflow.
 - **In-flight state is never restored.** A checkpoint cannot capture an active tool, subagent, RPC
   command, or blocking dialog; those runs either wait/abort to a safe boundary or fail explicitly.
   A live runner process cannot be resumed.

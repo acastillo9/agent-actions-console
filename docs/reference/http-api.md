@@ -38,6 +38,7 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 | `POST /api/runs/:id/jira-sync/retry` | Admin on repository | Requeue the latest dead-letter Jira sync operation through durable idempotency; no arbitrary payload editing. |
 | `GET /api/audit` | Admin | Recent audit records, optionally filtered by run. |
 | `GET /api/metrics` | Admin | Content-free metrics as JSON or Prometheus text. |
+| `POST /api/runner/checkout-grant` | Central workflow OIDC | Issue a one-time, target-scoped `contents:read` token for private checkout. |
 | `PUT /api/runner/checkpoints/:checkpointId` | Runner session | Upload encrypted checkpoint artifacts. |
 | `GET /api/runner/checkpoints/:checkpointId` | Runner session bound to resumed run | Download checkpoint artifacts. |
 | `POST /api/runner/publication/candidates` | Runner session | Submit host-observed committed candidate metadata or capture failure. |
@@ -297,6 +298,29 @@ tokens, or user identity.
 ## Runner checkpoint transfer
 
 These endpoints authenticate a bound runner session token, not an operator cookie.
+
+### `POST /api/runner/checkout-grant`
+
+Pre-registration endpoint authenticated only by a central-workflow GitHub OIDC JWT in the
+`Authorization` header. The strict body includes `protocolVersion: 1`, `controlPlaneRunId`,
+`checkoutNonce`, target `repository: {owner,name,id}`, target `ref`, and the central workflow
+`githubRunId`/`githubRunAttempt`. It verifies central OIDC identity/workflow/ref/run attempt,
+pending run/dispatch state, secret-derived nonce hash, exact target allowlist/ID/ref, and
+single-use grant uniqueness. It returns:
+
+```json
+{
+  "token": "<short-lived installation token>",
+  "expiresAt": "2026-12-23T01:00:00.000Z",
+  "repository": { "owner": "your-org", "name": "your-target", "id": 123456789 },
+  "permission": "contents:read"
+}
+```
+
+The response is `Cache-Control: no-store`; the token is scoped to that single target and never
+persisted, logged, audited, or returned to the browser. Replay, wrong target/nonce/ref, duplicate
+attempt grants, and disallowed repositories fail closed. Cross-repository runner registration
+requires the corresponding recorded grant.
 
 ### `PUT /api/runner/checkpoints/:checkpointId`
 

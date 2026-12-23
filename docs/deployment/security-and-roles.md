@@ -78,9 +78,15 @@ checkpoint, and resume are denied even when the caller knows the run ID.
 
 ## Runner to control plane
 
-- Production runners authenticate with GitHub Actions OIDC for the configured audience.
-- Signature, issuer, audience, time claims, `jti` replay, repository identity, workflow identity,
-  event, ref, SHA, run ID, and attempt are verified.
+- Production runners authenticate with GitHub Actions OIDC for the configured audience from the
+  central trusted workflow repository.
+- Signature, issuer, audience, time claims, `jti` replay, central workflow repository/identity,
+  event, ref, SHA, run ID, and attempt are verified; target identity is checked separately against
+  the allowlist and pending run.
+- Private target checkout requires a one-time control-plane checkout grant bound to the central
+  OIDC workflow attempt, pending run, deterministic dispatch nonce, target repository/ID, and ref.
+  The returned token is target-scoped `contents:read`, never persisted/logged, and not passed to
+  Pi. Cross-repository registration without a recorded grant is rejected.
 - Valid OIDC is exchanged for a short-lived opaque session token bound to the run and attempt,
   stored hashed. One active writer per run attempt is enforced; there is no implicit takeover.
 - Sessions are revoked on finalization or cancellation with a bounded reconnect grace.
@@ -91,11 +97,14 @@ checkpoint, and resume are denied even when the caller knows the run ID.
 
 - Operator permission checks use the OAuth token only server-side; a copy is encrypted at rest for
   bounded re-checks and never returned to the browser.
-- Dispatch and cancellation use a least-privilege GitHub App installation token, not a browser PAT.
-- The reviewed workflow file, workflow refs, repositories, immutable IDs, models, and inputs are
-  allowlisted and validated.
-- Dispatch is idempotent and creates a durable pending run before calling GitHub.
-- Cancellation is authorized, audited, and distinct from Pi's RPC `abort`.
+- Dispatch/cancel use a least-privilege GitHub App installation token scoped to the central
+  workflow repository; target metadata and checkout use tokens downscoped to one target and
+  `contents:read`. No browser PAT is accepted.
+- The reviewed workflow file, central workflow refs/repository, target repositories, immutable
+  IDs, models, and inputs are allowlisted and validated. Forks and target mismatches are rejected.
+- Dispatch is idempotent, creates a durable pending run before calling GitHub, and persists central
+  workflow identity separately from target identity. Cancellation uses the persisted central
+  workflow repository and remains authorized, audited, and distinct from Pi's RPC `abort`.
 
 ## Bridge and Pi on the runner
 

@@ -41,16 +41,17 @@ required security control is missing or unsafe.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` | Required in production | Least-privilege App for fixed workflow dispatch/cancel. PEM literal `\n` accepted. |
+| `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` | Required in production | Control-plane-only least-privilege App: Actions read/write for central dispatch/cancel, Contents read for target metadata/brokered checkout. Key PEM literal `\n` accepted. |
 | `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication. Production fails closed when enabled without complete Publisher App/allowlist/encrypted artifact config. |
 | `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | Required when `PUBLISHING_ENABLED=true` | Separate least-privilege Publisher App (must differ from dispatch App) installed only on exact allowlisted repositories; installation tokens request only `contents: write` + `pull_requests: write`. |
 | `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher GitHub API base URL override. |
 | `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` / `PUBLISHER_TEMP_DIR` | `1` / `60000` / `60000` / `5` / OS temp | Bounded single-node worker concurrency, DB lease, Git/API timeout, attempt bound, and isolated temporary workdir root. |
 | `GITHUB_OIDC_AUDIENCE` | Required in production | Must match repository variable `CONTROL_PLANE_OIDC_AUDIENCE`. |
 | `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_JWKS_URL` | GitHub Actions issuer/JWKS | HTTPS or loopback override. |
-| `ALLOWED_REPOSITORIES` | Required in production | Exact comma-separated `owner/name=immutable_numeric_id`; no wildcards or duplicates. |
-| `ALLOWED_WORKFLOW_REFS` | Required in production | Exact `refs/heads/<branch>` entries; the workflow file is fixed. |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Must be non-empty in production; identifiers are bounded and validated. |
+| `GITHUB_WORKFLOW_REPOSITORY` | Required in production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source. Non-production defaults to the first allowlisted target with an ID. |
+| `ALLOWED_REPOSITORIES` | Required in production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards or duplicates. Targets need no workflow/runner files. |
+| `ALLOWED_WORKFLOW_REFS` | Required in production | Exact `refs/heads/<branch>` entries for the central trusted workflow; file is fixed. |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Must be non-empty in production; bounded validated identifiers exposed through `/api/session` for dispatch/resume (for example include `deepseek-v4.1-flash`). |
 | `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Bound runner sessions and revocation grace. |
 
 ### Artifact store, retention, and dispatch limits
@@ -84,7 +85,7 @@ Production fails closed on incomplete/insecure values. See the
 | `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | name required; id optional | Exact Ready status name and optional numeric Jira status id. |
 | `JIRA_ALLOWED_ISSUE_TYPES` | `Task,Story,Bug` | Exact allowed issue type names. |
 | `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | empty | Optional exact actor account-id allowlist; empty relies on Jira workflow group restriction (service account always ignored). |
-| `JIRA_PROJECT_MAPPINGS` / `JIRA_ACCEPTANCE_CRITERIA_FIELD` | mappings required when enabled | Comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; exact allowlisted repo with immutable numeric id, configured workflow ref/model, `inline`/`subagent`, Jira field id. `JIRA_ACCEPTANCE_CRITERIA_FIELD` can supply the field id as a fallback. Wildcards/duplicates/unknowns rejected. |
+| `JIRA_PROJECT_MAPPINGS` / `JIRA_ACCEPTANCE_CRITERIA_FIELD` | mappings required when enabled | Comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; exact allowlisted target repository with immutable numeric id, exact target baseRef (independent of central `ALLOWED_WORKFLOW_REFS`), configured model, `inline`/`subagent`, Jira field id. `JIRA_ACCEPTANCE_CRITERIA_FIELD` can supply the field id as a fallback. Wildcards/duplicates/unknowns rejected. |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Raw webhook body cap, Jira API timeout, and bounded Jira response body. |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded plain-text conversion limits; missing/oversized acceptance criteria or oversized objectives reject with typed outcomes. |
 | `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Queue bounds for accepted work items. |
@@ -141,19 +142,24 @@ Runner authentication secrets are never accepted as CLI flags or URLs.
 
 ## Trusted workflow repository configuration
 
+Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
+
 | Name | Kind | Required | Purpose |
 |---|---|---|---|
-| `PI_AUTH_JSON` | Secret | Yes | Pi provider auth JSON written to an ephemeral file with mode `0600`. |
+| `PI_AUTH_JSON` | Secret | Yes | Pi provider auth JSON written to an ephemeral file with mode `0600`; owns credentials for configured models including `deepseek-v4.1-flash` when available from the provider. |
 | `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS URL. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Variable | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
 | `INACTIVITY_TIMEOUT_MS` | Variable | No | Default 30 minutes. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | Variable | No | Default 30 minutes; never auto-approves. |
 | `RUN_DEADLINE_MS` | Variable | No | Default 325 minutes, below the 330-minute job timeout. |
-| `start_mode` / `supervision_policy` | Workflow dispatch inputs | No | Validated `manual`/`automatic` and `legacy`/`factory_v1`, defaulting to manual/legacy. |
+| `checkout_nonce` | Workflow dispatch input | Control-plane dispatch | Deterministic one-time dispatch binding; required for the pre-agent broker call and never passed to Pi. |
+| `target_repository_owner/name/id` | Workflow dispatch inputs | Control-plane dispatch | Exact allowlisted target checkout identity; target repositories need no console files. |
 
 There is no production `CONTROL_PLANE_RUNNER_TOKEN` secret. The workflow pins actions, Node, pnpm,
-Pi, and Superpowers and grants only `contents: read` and `id-token: write`. Publisher App
-credentials and `PUBLISHING_ENABLED` belong only to the control plane, never the workflow secrets.
+Pi, and Superpowers and grants only `contents: read` and `id-token: write` for its own central
+checkout. The separate target checkout uses a one-time control-plane-brokered installation token
+limited to that target repository and `contents: read`; App keys are not workflow secrets. Publisher
+App credentials and `PUBLISHING_ENABLED` belong only to the control plane, never workflow secrets.
 `GET /api/runs/:id` exposes bounded `publication` metadata and `publication.receipt` for verified
 PR evidence; agent-reported PR links remain `reported`/unverified (`source`, `verified` fields).
 

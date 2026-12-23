@@ -84,6 +84,8 @@ export class FakeGitHubServer {
     authorization: string | undefined;
     appId?: string | null;
     permissions?: Record<string, unknown> | null;
+    repositories?: string[];
+    token?: string;
   }> = [];
   readonly appJwtChecks: Array<{ valid: boolean; header: Record<string, unknown>; appId?: string | null }> = [];
   readonly pulls: FakePullRequest[] = [];
@@ -436,22 +438,31 @@ export class FakeGitHubServer {
         return;
       }
       let permissions: Record<string, unknown> | null = null;
+      let repositories: string[] | undefined;
       try {
-        const parsed = JSON.parse(body) as { permissions?: unknown };
+        const parsed = JSON.parse(body) as { permissions?: unknown; repositories?: unknown };
         if (typeof parsed.permissions === "object" && parsed.permissions !== null) {
           permissions = parsed.permissions as Record<string, unknown>;
+        }
+        if (
+          Array.isArray(parsed.repositories) &&
+          parsed.repositories.every((repo) => typeof repo === "string")
+        ) {
+          repositories = parsed.repositories as string[];
         }
       } catch {
         permissions = null;
       }
       const installationId = match[1] ?? "";
+      const token = `inst-token-${this.nextInstallationToken++}`;
       this.installationTokenRequests.push({
         installationId,
         authorization: request.headers.authorization,
         appId: appJwt.appId,
         permissions,
+        ...(repositories !== undefined ? { repositories } : {}),
+        token,
       });
-      const token = `inst-token-${this.nextInstallationToken++}`;
       this.installationTokens.set(token, { appId: appJwt.appId, permissions });
       this.send(response, 201, {
         token,

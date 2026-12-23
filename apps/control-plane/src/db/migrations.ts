@@ -1018,6 +1018,53 @@ export const MIGRATIONS: Migration[] = [
       $$;
     `,
   },
+  {
+    id: 7,
+    name: "central_workflow_repository_and_checkout_grants",
+    sql: `
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_repository_owner text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_repository_name text;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_repository_id bigint;
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS checkout_binding_hash text;
+
+      UPDATE runs
+         SET workflow_repository_owner = repository_owner,
+             workflow_repository_name = repository_name,
+             workflow_repository_id = repository_id
+       WHERE workflow_repository_owner IS NULL
+          OR workflow_repository_name IS NULL
+          OR workflow_repository_id IS NULL;
+
+      ALTER TABLE runs ALTER COLUMN workflow_repository_owner SET NOT NULL;
+      ALTER TABLE runs ALTER COLUMN workflow_repository_name SET NOT NULL;
+      ALTER TABLE runs ALTER COLUMN workflow_repository_id SET NOT NULL;
+
+      DROP INDEX IF EXISTS runs_run_attempt_unique_idx;
+      DROP INDEX IF EXISTS runs_workflow_run_attempt_unique_idx;
+      CREATE UNIQUE INDEX runs_workflow_run_attempt_unique_idx
+        ON runs (workflow_repository_id, github_run_id, github_run_attempt)
+        WHERE github_run_id IS NOT NULL;
+
+      CREATE TABLE runner_checkout_grants (
+        id uuid PRIMARY KEY,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        workflow_repository_id bigint NOT NULL,
+        github_run_id bigint NOT NULL,
+        github_run_attempt integer NOT NULL,
+        repository_owner text NOT NULL,
+        repository_name text NOT NULL,
+        repository_id bigint NOT NULL,
+        ref text NOT NULL,
+        issued_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        CONSTRAINT runner_checkout_grants_attempt_unique
+          UNIQUE (workflow_repository_id, github_run_id, github_run_attempt),
+        CONSTRAINT runner_checkout_grants_run_unique UNIQUE (run_id)
+      );
+      CREATE INDEX runner_checkout_grants_run_idx ON runner_checkout_grants (run_id);
+      CREATE INDEX runner_checkout_grants_expires_idx ON runner_checkout_grants (expires_at);
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

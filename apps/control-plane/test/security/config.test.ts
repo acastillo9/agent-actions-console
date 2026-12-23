@@ -50,6 +50,7 @@ function productionInput(
       appId: "12345",
       privateKeyPem: appKeys.privateKeyPem,
     },
+    githubWorkflowRepository: { owner: "acastillo9", name: "console", id: 99991 },
     allowedRepositories: ["acastillo9/demo=12345"],
     allowedWorkflowRefs: ["refs/heads/main"],
     artifactStoreDir: tempDir(),
@@ -130,6 +131,16 @@ describe("control plane production config fail-closed boundaries", () => {
       createControlPlaneConfig(productionInput({ artifactEncryptionKey: undefined })),
     ).toThrow(/ARTIFACT_ENCRYPTION_KEY/);
     expect(() =>
+      createControlPlaneConfig(productionInput({ githubWorkflowRepository: null })),
+    ).toThrow(/GITHUB_WORKFLOW_REPOSITORY/);
+    expect(() =>
+      createControlPlaneConfig(
+        productionInput({
+          githubWorkflowRepository: { owner: "acastillo9", name: "console" },
+        }),
+      ),
+    ).toThrow(/immutable numeric ids/i);
+    expect(() =>
       createControlPlaneConfig(productionInput({ artifactEncryptionKey: "not-a-key" })),
     ).toThrow(/32-byte|32 bytes/i);
     expect(() =>
@@ -168,6 +179,7 @@ describe("control plane production config fail-closed boundaries", () => {
       GITHUB_OAUTH_CLIENT_ID: "client-id",
       GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret-0123456789",
       GITHUB_OIDC_AUDIENCE: "agent-actions-console",
+      GITHUB_WORKFLOW_REPOSITORY: "acastillo9/console=99991",
       ALLOWED_REPOSITORIES: "acastillo9/demo=12345",
       ALLOWED_WORKFLOW_REFS: "refs/heads/main",
       ALLOWED_MODELS: "kimi-k3.1-pro",
@@ -261,6 +273,7 @@ describe("control plane production config fail-closed boundaries", () => {
       GITHUB_OAUTH_CLIENT_ID: "client-id",
       GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret-0123456789",
       GITHUB_OIDC_AUDIENCE: "agent-actions-console",
+      GITHUB_WORKFLOW_REPOSITORY: "acastillo9/console=99991",
       ALLOWED_REPOSITORIES: "acastillo9/demo=12345",
       ALLOWED_WORKFLOW_REFS: "refs/heads/main",
       GITHUB_APP_ID: "12345",

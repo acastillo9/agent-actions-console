@@ -50,6 +50,16 @@ function base64Url(value: Buffer | string): string {
   return Buffer.from(value).toString("base64url");
 }
 
+function stableTokenRequestKey(
+  permissions: Record<string, "read" | "write">,
+  repositoryNames: string[],
+): string {
+  const sortedPermissions = Object.fromEntries(
+    Object.entries(permissions).sort(([a], [b]) => a.localeCompare(b)),
+  );
+  return `${JSON.stringify(sortedPermissions)}:${repositoryNames.join(",")}`;
+}
+
 function permissionFromObject(value: unknown): GitHubPermission | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
@@ -86,7 +96,10 @@ function permissionFromObject(value: unknown): GitHubPermission | null {
 export class GitHubClient {
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
-  private readonly installationTokens = new Map<string, { token: string; expiresAtMs: number }>();
+  private readonly installationTokens = new Map<
+    string,
+    { token: string; expiresAtMs: number }
+  >();
 
   constructor(
     private readonly config: ControlPlaneConfig,
@@ -294,7 +307,14 @@ export class GitHubClient {
     return `${header}.${payload}.${base64Url(signature)}`;
   }
 
-  private async getInstallationToken(owner: string, name: string): Promise<{ token: string; installationId: number }> {
+  private async getInstallationToken(
+    owner: string,
+    name: string,
+    options: {
+      permissions: Record<string, "read" | "write">;
+      repositoryNames?: string[];
+    } = { permissions: { actions: "write" } },
+  ): Promise<{ token: string; expiresAtMs: number; installationId: number }> {
     const apiBase = this.ensureApp().apiBaseUrl;
     const appJwt = this.createAppJwt();
     const installationResponse = await this.request(
@@ -325,10 +345,13 @@ export class GitHubClient {
     if (installationId === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
       throw new GitHubApiError("GitHub App installation lookup returned no installation id", installationResponse.status);
     }
-    const cacheKey = String(installationId);
+    const repositoryNames = options.repositoryNames === undefined
+      ? []
+      : [...new Set(options.repositoryNames.map((repo) => repo.toLowerCase()))].sort();
+    const cacheKey = `${installationId}:${stableTokenRequestKey(options.permissions, repositoryNames)}`;
     const cached = this.installationTokens.get(cacheKey);
     if (cached !== undefined && cached.expiresAtMs - 60_000 > this.now()) {
-      return { token: cached.token, installationId };
+      return { token: cached.token, expiresAtMs: cached.expiresAtMs, installationId };
     }
     const tokenResponse = await this.request(
       `${apiBase}/app/installations/${installationId}/access_tokens`,
@@ -340,7 +363,8 @@ export class GitHubClient {
         },
         body: JSON.stringify({
           // Never exceed the App's configured least-privilege permissions.
-          permissions: { actions: "write" },
+          permissions: options.permissions,
+          ...(repositoryNames.length > 0 ? { repositories: options.repositoryNames } : {}),
         }),
       },
     );
@@ -368,11 +392,38 @@ export class GitHubClient {
         ? Date.parse(record.expires_at)
         : this.now() + 50 * 60 * 1000;
     this.installationTokens.set(cacheKey, { token: record.token, expiresAtMs: expiresAt });
-    return { token: record.token, installationId };
+    return { token: record.token, expiresAtMs: expiresAt, installationId };
+  }
+
+  async createRepositoryCheckoutToken(repository: {
+    owner: string;
+    name: string;
+    id: number;
+  }): Promise<{ token: string; expiresAt: string; repository: { owner: string; name: string; id: number } }> {
+    const { token, expiresAtMs } = await this.getInstallationToken(
+      repository.owner,
+      repository.name,
+      {
+        permissions: { contents: "read" },
+        repositoryNames: [repository.name],
+      },
+    );
+    return {
+      token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      repository: {
+        owner: repository.owner,
+        name: repository.name,
+        id: repository.id,
+      },
+    };
   }
 
   async getRepositoryInfo(owner: string, name: string): Promise<GitHubRepositoryInfo> {
-    const { token } = await this.getInstallationToken(owner, name);
+    const { token } = await this.getInstallationToken(owner, name, {
+      permissions: { contents: "read" },
+      repositoryNames: [name],
+    });
     const apiBase = this.ensureApp().apiBaseUrl;
     const response = await this.request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
@@ -424,7 +475,10 @@ export class GitHubClient {
   ): Promise<void> {
     const workflowFile = this.config.githubOidc?.workflowFile ?? this.config.workflowFile;
     const workflowName = workflowFile.split("/").at(-1) ?? workflowFile;
-    const { token } = await this.getInstallationToken(owner, name);
+    const { token } = await this.getInstallationToken(owner, name, {
+      permissions: { actions: "write" },
+      repositoryNames: [name],
+    });
     const apiBase = this.ensureApp().apiBaseUrl;
     const branch = workflowRef.startsWith("refs/heads/")
       ? workflowRef.slice("refs/heads/".length)
@@ -446,7 +500,10 @@ export class GitHubClient {
   }
 
   async cancelWorkflowRun(owner: string, name: string, githubRunId: number): Promise<void> {
-    const { token } = await this.getInstallationToken(owner, name);
+    const { token } = await this.getInstallationToken(owner, name, {
+      permissions: { actions: "write" },
+      repositoryNames: [name],
+    });
     const apiBase = this.ensureApp().apiBaseUrl;
     const response = await this.request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/runs/${githubRunId}/cancel`,

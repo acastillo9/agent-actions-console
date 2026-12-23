@@ -3,6 +3,7 @@ import { ConfigError, getUsage, loadConfigFromArgv } from "./config.js";
 import { BridgeServer } from "./server.js";
 import { RemoteConfigError, createRemoteConfig, splitRemoteArgv } from "./remote/registration.js";
 import { RemoteRunner } from "./remote/runner.js";
+import { runCheckoutGrantCli } from "./remote/checkout-grant.js";
 
 async function runRemote(argv: string[]): Promise<void> {
   let bridgeConfig;
@@ -44,6 +45,17 @@ async function runRemote(argv: string[]): Promise<void> {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  if (argv.includes("--checkout-grant")) {
+    try {
+      await runCheckoutGrantCli();
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Checkout grant failed";
+      process.stderr.write(`Checkout grant error: ${message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (argv.includes("--remote")) {
     await runRemote(argv);
     return;

@@ -10,9 +10,10 @@ This guide deploys the reference single-node stack. Complete [GitHub setup](/dep
 in parallel so the required credentials and allowlists are ready before startup.
 
 ::: warning Production trust boundary
-Only allowlist repositories and refs you trust. The workflow checks out the selected same-repository
-ref and runs Pi with model credentials and the job's OS permissions. The system does not make
-untrusted repository or pull-request code safe.
+Only allowlist central workflow and target repositories/refs you trust. The central workflow
+builds trusted console source first, brokers one-time read-only target checkout access, and runs Pi
+only in the target checkout with model credentials and the job's OS permissions. The system does not
+make untrusted target repository or pull-request code safe.
 :::
 
 ## Prerequisites
@@ -43,9 +44,10 @@ GITHUB_OAUTH_CLIENT_SECRET=<oauth client secret>
 GITHUB_OIDC_AUDIENCE=<control-plane-specific audience>
 GITHUB_APP_ID=<github app id>
 GITHUB_APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
-ALLOWED_REPOSITORIES=your-org/your-repo=123456789
+GITHUB_WORKFLOW_REPOSITORY=your-org/agent-actions-console=999999999
+ALLOWED_REPOSITORIES=your-org/your-target=123456789
 ALLOWED_WORKFLOW_REFS=refs/heads/main
-ALLOWED_MODELS=kimi-k3.1-pro
+ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash
 ARTIFACT_ENCRYPTION_KEY=<32-byte base64 or 64-hex key>
 ```
 

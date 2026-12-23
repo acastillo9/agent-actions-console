@@ -122,21 +122,21 @@ flowchart LR
    cache bound. Origin is validated on state-changing HTTP/WS handshakes; tokens/credentials are
    rejected in query parameters. Agent/repository text never makes an authorization decision.
 2. **Runner ↔ control plane:** Production runners authenticate with GitHub Actions OIDC
-   (`id-token: write`). The runner requests a token for the control-plane audience from GitHub's
-   `ACTIONS_ID_TOKEN_REQUEST_URL`/`ACTIONS_ID_TOKEN_REQUEST_TOKEN`; the control plane verifies
-   RS256 signature against GitHub JWKS, issuer, audience, `exp`/`nbf`/`iat`, single-use `jti`
-   replay store, and required claims (`repository`, immutable `repository_id`, owner, `ref`, `sha`,
-   `workflow_ref`/`job_workflow_ref`, `event_name=workflow_dispatch`, `run_id`, `run_attempt`,
-   and `subject` in both legacy `repo:owner/name:ref:...` and immutable-ID
-   `repo:owner@ownerId/name@repoId:ref:...` forms) against the allowlist and registration,
-   including target run/attempt/workflow identity.
-   A bare run ID is never trusted. Valid OIDC is exchanged for a short-lived opaque runner session
-   token stored hashed and bound to run/repository/run attempt; reconnects use the session token
-   (401 triggers a fresh OIDC token request), old session tokens are revoked on rotation, and
-   finalization/cancellation revokes sessions with bounded reconnect grace. One active writer per
-   run attempt remains enforced. OIDC/session tokens never appear in event history, browser
-   responses, audit, or database plaintext; neither is placed in URLs or logs. Registration
-   identity/allowlist checks apply to every connection; repository A cannot register B.
+   (`id-token: write`) issued to the configured trusted **workflow repository**. The runner requests
+   a token for the control-plane audience from GitHub's request environment; the control plane
+   verifies RS256 signature against GitHub JWKS, issuer, audience, `exp`/`nbf`/`iat`, single-use
+   `jti` replay store, and required claims (`repository`, immutable `repository_id`, owner, `ref`,
+   `sha`, `workflow_ref`/`job_workflow_ref`, `event_name=workflow_dispatch`, `run_id`,
+   `run_attempt`, `subject`) against the central workflow repository and allowlisted refs.
+   Target registration identity (owner/name/immutable ID/ref/SHA) is validated separately against
+   the allowlisted target and durable pending run. A bare run ID or OIDC claim is never accepted as
+   target authorization: cross-repository checkout requires a one-time control-plane-issued
+   installation token bound by a pending dispatch nonce and OIDC workflow attempt. Valid OIDC is
+   exchanged for a short-lived opaque runner session token stored hashed and bound to
+   run/repository/run attempt; reconnects use the session token, old session tokens are revoked on
+   rotation, and finalization/cancellation revokes sessions with bounded reconnect grace. One active
+   writer per run attempt remains enforced. OIDC/session/checkout tokens never appear in event
+   history, browser responses, audit, logs, URLs, or database plaintext.
 3. **Browser/relay protocol and persistence:** All wire frames reuse `packages/protocol` Zod
    contracts; relay frames add an outer validated envelope. Incoming frames and persisted events
    are bounded by byte/rate limits. Events are persisted in PostgreSQL with primary key
@@ -150,27 +150,40 @@ flowchart LR
    it to browsers/logs, and fail closed on API errors. Browser dispatch/cancel uses a least-
    privilege GitHub App: short-lived App JWT -> repository installation token cached near expiry
    (`actions: write`/metadata read; no broad PAT in browser or control plane), fixed reviewed
-   workflow file `.github/workflows/superpowers-agent.yml`, allowlisted exact repository owner/name
-   + immutable numeric repository id, allowlisted workflow refs, and validated fixed inputs only
-   (`target_ref`, bounded objective, allowlisted model/execution mode, resume source/optional
-   pending answer). Forks, identity mismatches, arbitrary YAML/shell/package/setup fields, and
-   disallowed repositories/models are rejected. Browser dispatch creates a pending durable
+   permits only the fixed reviewed workflow `.github/workflows/superpowers-agent.yml` in the
+   configured `GITHUB_WORKFLOW_REPOSITORY`, exact target `ALLOWED_REPOSITORIES` owner/name plus
+   immutable IDs, exact `ALLOWED_WORKFLOW_REFS`, and validated target fields
+   (`target_repository_owner/name/id`, `target_ref`, bounded objective, allowlisted model/execution
+   mode, resume source/optional pending answer). It also sends a `control_plane_run_id` and a
+   deterministic secret-derived one-time checkout nonce; only the nonce hash is stored. Forks,
+   arbitrary target repositories, identity mismatches, arbitrary YAML/shell/package/setup fields,
+   and disallowed repositories/models are rejected. Browser dispatch creates a durable pending
    run/dispatch request before GitHub dispatch, uses per-actor idempotency keys with request-hash
-   dedup so retries dispatch at most once, correlates runner registration via the control-plane
-   run id input plus OIDC/repository metadata (never timing guesses), and times out missing runners
-   to `failed/dispatch_timeout`. Cancellation via GitHub is separately authorized (admin) and
-   audited, distinct from operator RPC `abort`; queued local cancels finalize without guessing a
-   GitHub run id. Auto-merge is never implemented.
+   dedup so retries dispatch at most once, and times out missing runners to `failed/dispatch_timeout`.
+   Cancellation resolves the persisted trusted workflow repository rather than the target checkout.
+   Workflow code runs from the trusted central checkout and is distinct from the target working
+   tree; cancellation is separately authorized and audited, distinct from operator RPC `abort`.
+   Auto-merge is never implemented.
+4b. **Private target checkout broker:** Before any target code is checked out or Pi starts, the
+   trusted workflow calls `POST /api/runner/checkout-grant` with central-workflow OIDC, pending run
+   ID, one-time nonce, immutable target identity, ref, and run/attempt. The control plane checks the
+   allowlist, OIDC repository/workflow binding, pending run/target/nonce, and rejects replay or
+   duplicate issuance. It returns a one-time target-scoped installation token with only
+   `contents:read` and does not persist/log it. The target checkout uses `persist-credentials:false`;
+   the token is not placed in the Pi bridge environment or job-level env. Cross-repository runner
+   registration without a recorded grant is rejected.
 5. **Trusted Actions workflow/installer:** `.github/workflows/superpowers-agent.yml` remains
-   `workflow_dispatch`-only on a trusted same-repository ref, pinned actions/Node/pnpm/Pi/
+   `workflow_dispatch`-only in the central trusted repository, pinned actions/Node/pnpm/Pi/
    Superpowers, minimal permissions (`contents: read`, `id-token: write`), no static runner token
-   secret, no input/secret interpolation into run scripts, validated fixed inputs (`control_plane_run_id`
-   and `resume_from_run_id` UUID-or-empty correlation/resume metadata), bounded redacted artifact
-   upload with 7-day retention, and a 330-minute job timeout. Model credentials are owned by the
-   repository `PI_AUTH_JSON` secret, written mode 0600 into an ephemeral agent dir for the job
-   only; environments are never streamed and values are redacted best-effort. Arbitrary untrusted
-   repository/PR code is not made safe by this system; only allowlisted trusted repositories/refs
-   should be configured.
+   secret, no input/secret interpolation into run scripts, and validated fixed inputs. It checks out
+   trusted console source first, installs/builds from that lockfile, obtains a brokered read token,
+   then checks out the requested allowlisted target into a separate `target/` directory after
+   verifying immutable repository identity. The runner uses the central source paths and target
+   `--cwd`; target repositories need no workflow or runner files. Bounded redacted artifact upload
+   retains 7 days and the job timeout is 330 minutes. Model credentials are owned by the central
+   repository `PI_AUTH_JSON` secret, written mode 0600 into an ephemeral agent dir for the job only;
+   environments are never streamed and values are redacted best-effort. Untrusted repository/PR
+   code is not made safe by this system; only allowlisted trusted targets should be configured.
 6. **Bridge ↔ Pi process (Phase 1 preserved):** Pi is spawned with an explicit executable and fixed
    argument array (`shell: false`), explicit `cwd`, and explicit `--session-dir` (never
    `--no-session`); prompts/dialogs are JSONL stdin only and browser input never reaches argv or a
@@ -253,8 +266,9 @@ flowchart LR
 
 ## Phase 4 control-plane internals (`apps/control-plane`)
 
-- `config.ts` strict env validation: production fail-closed checks described above; allowlist
-  `ALLOWED_REPOSITORIES=owner/name=immutable_id` exact entries (no wildcards), exact
+- `config.ts` strict env validation: production fail-closed checks described above; required exact
+  `GITHUB_WORKFLOW_REPOSITORY=owner/name=immutable_id`, target
+  `ALLOWED_REPOSITORIES=owner/name=immutable_id` exact entries (no wildcards), exact central
   `ALLOWED_WORKFLOW_REFS=refs/heads/<branch>`, fixed reviewed workflow path, allowlisted models,
   approver/admin logins, retention days, permission/session/OAuth-state/runner-session TTLs,
   dispatch timeout/concurrency/rate limits, operator/runner rate windows, event-per-run limit,
@@ -270,8 +284,13 @@ flowchart LR
 - `auth/run-session.ts`: hashed bound runner sessions (`aac_rs_...` tokens, TTL, revocation with
   grace, rotation, expiry pruning).
 - `auth/github-api.ts`: OAuth authorize URL/code exchange, user lookup, repository permission
-  lookup, App JWT signing, installation token cache with least-privilege request, repository
-  metadata lookup, fixed workflow dispatch, and Actions run cancel; errors never echo tokens.
+  lookup, App JWT signing, installation token cache keyed by installation/repository scope/
+  permissions, target metadata lookup, central workflow dispatch, and Actions cancel; errors never
+  echo tokens.
+- `auth/dispatch-binding.ts` + `checkout/grants.ts`: deterministic one-time dispatch nonce (only
+  hash stored) and pre-agent `POST /api/runner/checkout-grant` service. It validates central OIDC,
+  pending run/target/nonce/attempt, consumes replay/grant once, and returns a target-scoped
+  `contents:read` installation token without logging/persisting it.
 - `auth/operator-session.ts` + `auth/policy.ts`: opaque operator sessions (`aac_os_...` hashed,
   OAuth token encrypted server-side), single-use OAuth state/nonce cookies, permission service
   with bounded cache and immutable repository-id checks, role mapping/explicit elevation/action
@@ -280,10 +299,11 @@ flowchart LR
   `redaction.ts`: centralized secret-value/pattern redactor applied to events/audit; `metrics.ts`:
   content-free counters/gauges/durations.
 - `dispatch/repository.ts` + `dispatch/service.ts`: durable idempotent dispatch requests, strict
-  input schema, repository/fork/identity validation via GitHub API, App workflow dispatch with
-  fixed workflow/ref/inputs and control-plane run correlation, concurrency/rate limits, pending
-  timeout sweep, pending-run timeout finalization, and authorized GitHub cancel vs local pending
-  cancel with audit.
+  input schema, target repository/fork/identity validation via GitHub API, central workflow
+  dispatch to `GITHUB_WORKFLOW_REPOSITORY` with fixed ref/inputs (including target identity, run
+  correlation, and checkout nonce), concurrency/rate limits, pending timeout sweep,
+  pending-run timeout finalization, and authorized central GitHub cancel vs local pending cancel
+  with audit.
 - `artifacts/store.ts`: AES-256-GCM encrypted local artifact store with authenticated header
   (`AAC1` + key id + nonce + tag + ciphertext), key ring rotation, atomic writes, safe relative
   storage keys, and deletion helpers. `checkpoints/repository.ts` stores bounded checkpoint
@@ -305,7 +325,10 @@ flowchart LR
   5 adds Jira receipts/work items and `runs.work_item_id` (see Plan 3 section); migration 6 adds
   `jira_work_item_sync_states`, `jira_outbox_operations`, the pure SQL mirror of the durable-state
   mapping, and transactional triggers on work items/runs/orchestration/publication/checkpoint
-  tables (backfilling existing work items).
+  tables (backfilling existing work items). Migration 7 adds central workflow repository identity
+  (`runs.workflow_repository_*`, backfilled for existing runs), nullable hashed dispatch binding
+  (`runs.checkout_binding_hash`), workflow-run uniqueness on the central repo attempt, and
+  `runner_checkout_grants` unique per run/workflow attempt.
 
 ## Phase 4 runner bridge (`packages/runner-bridge`)
 
@@ -355,18 +378,23 @@ flowchart LR
 
 ## Actions workflow boundary (Phase 4)
 
-- `.github/workflows/superpowers-agent.yml` remains `workflow_dispatch`-only on a trusted
-  same-repository ref, pinned actions/Node/pnpm/Pi/Superpowers, lockfile install, minimal
+- `.github/workflows/superpowers-agent.yml` remains `workflow_dispatch`-only in the central
+  trusted repository, pinned actions/Node/pnpm/Pi/Superpowers, lockfile install, minimal
   `contents: read` plus `id-token: write` (no static runner token secret), validated inputs
-  (`target_ref` branch/tag/SHA, bounded objective, allowlisted model, execution mode, optional
-  `control_plane_run_id`/`resume_from_run_id` UUID correlation), verified resolved commit and
-  same-repository remote, 330-minute job timeout, configurable inactivity timeout (default 30m),
-  awaiting-human deadline env, and 7-day private redacted artifact upload. Start step checks the
-  OIDC request environment and audience, passes `RUN_WORKFLOW_REF`/`RUN_WORKFLOW_SHA`, pinned
-  version metadata (`RUN_PI_VERSION=1.10.0`, `RUN_SUPERPOWERS_COMMIT=...`), control-plane run id,
-  target ref/SHA, objective/model/mode/target, and launches `--remote` with pinned extensions.
-  `scripts/ci/install-agent-resources.sh` remains fail-fast pinned Pi 1.10.0 and Superpowers 7.1.0
-  commit verification; no global installs/unpinned branches.
+  (`target_repository_owner/name/id`, target ref branch/tag/SHA, bounded objective, allowlisted
+  model, execution mode, `control_plane_run_id`, `checkout_nonce`, optional `resume_from_run_id`),
+  verified resolved central commit, 330-minute job timeout, configurable inactivity timeout
+  (default 30m), awaiting-human deadline env, and 7-day private redacted artifact upload. It checks
+  out trusted source at `.agent-runner`, builds/installs resources, then calls
+  `--checkout-grant` with central OIDC and the pending run/target/nonce to obtain a masked one-time
+  read-only target token. It checks out the target separately at `target`, verifies its remote/
+  immutable ID/non-fork/commit, and launches `--remote` from the central source with `--cwd` set to
+  the target and resolved target SHA. Start step checks OIDC request environment/audience, passes
+  `RUN_WORKFLOW_REF`/`RUN_WORKFLOW_SHA`, pinned version metadata (`RUN_PI_VERSION=1.10.0`,
+  `RUN_SUPERPOWERS_COMMIT=...`), central control-plane run ID, target identity/ref/SHA,
+  objective/model/mode/target, and pinned extensions; checkout token/nonce are not in that step's
+  environment. `scripts/ci/install-agent-resources.sh` remains fail-fast pinned Pi 1.10.0 and
+  Superpowers 7.1.0 commit verification; no global installs/unpinned branches.
 
 ## Factory bootstrap and supervision policy (Plan 1)
 
