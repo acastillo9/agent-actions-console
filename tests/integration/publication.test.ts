@@ -617,10 +617,21 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
         pullRequest: null,
       },
     });
-    await Promise.race([
+    const keepRunnerResult = await Promise.race([
       keepRunner.stopped,
       new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("keep runner stuck")), 30_000)),
     ]);
+    expect(keepRunnerResult.exitCode).toBe(0);
+    const keepReceipts = await harness.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM publication_receipts WHERE run_id = $1",
+      [keepRunId],
+    );
+    expect(keepReceipts.rows[0]?.count).toBe("0");
+    const keepRequests = await harness.db.pool.query<{ status: string }>(
+      "SELECT status FROM publication_requests WHERE run_id = $1",
+      [keepRunId],
+    );
+    expect(keepRequests.rows.every((row) => row.status === "cancelled")).toBe(true);
     expect(
       harness.github.installationTokenRequests.filter((request) => request.appId === "54321"),
     ).toHaveLength(0);
@@ -721,11 +732,12 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
         publicationReceipt: null,
       },
     });
-    await Promise.race([
+    const changeRunnerResult = await Promise.race([
       changeRunner.stopped,
       new Promise<never>((_resolve, reject) =>
         setTimeout(() => reject(new Error("change runner stuck")), 30_000),
       ),
     ]);
+    expect(changeRunnerResult.exitCode).toBe(1);
   }, 180_000);
 });

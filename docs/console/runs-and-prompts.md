@@ -61,7 +61,8 @@ plane. It requests a normal shutdown lifecycle:
 2. Pi stdin is closed.
 3. The process receives a grace period, then `SIGTERM`, then `SIGKILL` if necessary.
 4. Remote runners wait for `agent_settled`, snapshot state and messages, write bounded artifacts,
-   emit `run_finalized`, wait for durable acknowledgement, and then exit.
+   emit `run_finalized`, wait for durable acknowledgement with canonical `acceptedOutcome`, and then
+   exit from the accepted outcome.
 
 A normal completion is never assumed from prompt acceptance. Only `agent_settled` ends active work.
 

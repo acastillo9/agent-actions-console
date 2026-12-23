@@ -74,4 +74,33 @@ describe("runner outbox", () => {
     await expect(outbox.waitForAck(3, 30)).resolves.toBe(false);
     await expect(outbox.waitForAck(2, 10)).resolves.toBe(true);
   });
+
+  it("preserves a pending run_finalized event across resync until it is explicitly acknowledged", () => {
+    const outbox = new Outbox();
+    const finalEvent: BridgeEvent = {
+      protocolVersion: PROTOCOL_VERSION,
+      runId: "run-1",
+      sequence: 2,
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+      type: "run_finalized",
+      payload: {
+        status: "completed",
+        reason: "normal_completion",
+        summary: "done",
+        branch: null,
+        pullRequest: null,
+        artifacts: [],
+        error: null,
+      },
+    };
+    outbox.enqueue(event(1));
+    outbox.enqueue(finalEvent);
+    outbox.resync(3);
+    expect(outbox.lastAckedSequence).toBe(1);
+    expect(outbox.pendingEvents().map((item) => item.sequence)).toEqual([2]);
+    expect(outbox.pendingEvents()[0]?.type).toBe("run_finalized");
+    outbox.acknowledge(2);
+    expect(outbox.pendingCount).toBe(0);
+    expect(outbox.lastAckedSequence).toBe(2);
+  });
 });

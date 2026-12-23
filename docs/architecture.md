@@ -135,8 +135,11 @@ flowchart LR
    exchanged for a short-lived opaque runner session token stored hashed and bound to
    run/repository/run attempt; reconnects use the session token, old session tokens are revoked on
    rotation, and finalization/cancellation revokes sessions with bounded reconnect grace. One active
-   writer per run attempt remains enforced. OIDC/session/checkout tokens never appear in event
-   history, browser responses, audit, logs, URLs, or database plaintext.
+   writer per run attempt remains enforced; a finalized run permits only a narrow duplicate
+   final-event replay registration when the runner still has its pending final event
+   (`lastAckedSequence` one below the persisted final sequence), carrying no new commands or state
+   mutations and returning the canonical accepted outcome. OIDC/session/checkout tokens never appear
+   in event history, browser responses, audit, logs, URLs, or database plaintext.
 3. **Browser/relay protocol and persistence:** All wire frames reuse `packages/protocol` Zod
    contracts; relay frames add an outer validated envelope. Incoming frames and persisted events
    are bounded by byte/rate limits. Events are persisted in PostgreSQL with primary key
@@ -191,7 +194,9 @@ flowchart LR
    prompt response can wait on its dialog; `clear_queue` before `abort`). Prompt acceptance is not
    completion; only `agent_settled` ends active work. Remote completion waits for `agent_settled`,
    snapshots state/messages, writes redacted summary/events artifacts, emits `run_finalized`, waits
-   for durable ack, and shuts Pi down. Cleanup never deletes untracked files or force-resets the
+   for the durable acknowledgment's canonical `acceptedOutcome`, rewrites the uploaded summary and
+   exits from that accepted outcome (not the stale local payload), and shuts Pi down. Cleanup never
+   deletes untracked files or force-resets the
    target repository. The agent job never auto-pushes/creates PRs/merges; hosted publication is
    performed only by the separate fixed control-plane publisher after candidate-bound approval,
    and auto-merge remains forbidden.

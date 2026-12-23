@@ -1,6 +1,7 @@
 import {
   RELAY_LIMITS,
   evaluateFactoryCompletion,
+  type AcceptedFinalOutcome,
   type BridgeEvent,
   type BridgeEventFor,
   type CheckpointSummary,
@@ -174,6 +175,52 @@ export class LifecycleController {
   updatePublication(update: RunnerPublicationUpdate): void {
     this.publication = update;
     for (const waiter of [...this.publicationWaiters]) waiter();
+  }
+
+  /**
+   * Rewrites the uploaded summary after the control plane returns the
+   * authoritative accepted outcome. `events.jsonl` intentionally preserves the
+   * runner's original attempted finalization; the summary carries both outcomes.
+   */
+  rewriteArtifactsForAcceptedOutcome(
+    accepted: AcceptedFinalOutcome,
+    attempted: AcceptedFinalOutcome,
+  ): void {
+    try {
+      writeRunArtifacts({
+        artifactDir: this.artifactDir,
+        runId: this.run.runId,
+        outcome: {
+          status: accepted.status,
+          reason: accepted.reason,
+          summary: accepted.summary,
+          branch: accepted.branch,
+          commit: accepted.commit ?? null,
+          pullRequest: accepted.pullRequest,
+          artifacts: [],
+          error: accepted.error,
+          finishOption: accepted.finishOption ?? null,
+          publicationReceipt: accepted.publicationReceipt ?? null,
+          ...(accepted.messageCount !== undefined
+            ? { messageCount: accepted.messageCount }
+            : {}),
+          ...(accepted.sessionId !== undefined ? { sessionId: accepted.sessionId } : {}),
+        },
+        snapshot: this.snapshot,
+        events: this.run.eventsSnapshot(),
+        env: this.env,
+        attemptedOutcome: attempted,
+        acceptedOutcome: accepted,
+      });
+    } catch (error) {
+      this.onError?.(
+        `Failed to rewrite run artifacts after final acknowledgment: ${redactText(
+          error instanceof Error ? error.message : String(error),
+          RELAY_LIMITS.maxErrorChars,
+          this.env,
+        ).text}`,
+      );
+    }
   }
 
   private waitForPublicationChange(timeoutMs: number): Promise<void> {

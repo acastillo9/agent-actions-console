@@ -173,12 +173,90 @@ describe("relay frame contracts", () => {
     ).toBe(false);
   });
 
-  it("validates run_finalized events and bounds their payloads", () => {
+  it("returns and validates an optional bounded accepted final outcome on final-event acknowledgments", () => {
+    const acceptedOutcome = {
+      runId: "00000000-0000-4000-8000-000000000000",
+      status: "completed",
+      reason: "normal_completion",
+      summary: "Accepted summary",
+      branch: "feature/demo",
+      commit: "a".repeat(40),
+      pullRequest: {
+        url: "https://github.com/acme/target/pull/7",
+        number: 7,
+        verified: true,
+        source: "verified",
+      },
+      error: null,
+      finishOption: "push_pr",
+      publicationReceipt: null,
+      messageCount: 3,
+      sessionId: "session-1",
+    };
+    const ack = parseControlToRunnerFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event_ack",
+      sequence: 12,
+      acceptedOutcome,
+    });
+    expect(ack.ok).toBe(true);
+    if (ack.ok && ack.frame.type === "runner_event_ack") {
+      expect(ack.frame.acceptedOutcome).toMatchObject({
+        runId: acceptedOutcome.runId,
+        status: "completed",
+        reason: "normal_completion",
+        finishOption: "push_pr",
+      });
+    }
+    // Ordinary event acknowledgments remain unchanged without the optional field.
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event_ack",
+        sequence: 2,
+      }).ok,
+    ).toBe(true);
+    // Unknown/extra fields, malformed run/status/URL/reason, and oversized fields are rejected.
+    for (const invalid of [
+      { ...acceptedOutcome, extra: true },
+      { ...acceptedOutcome, runId: "not-a-uuid" },
+      { ...acceptedOutcome, status: "unknown" },
+      { ...acceptedOutcome, reason: "" },
+      { ...acceptedOutcome, reason: "r".repeat(129) },
+      { ...acceptedOutcome, summary: "s".repeat(8_001) },
+      { ...acceptedOutcome, error: "e".repeat(2_001) },
+      { ...acceptedOutcome, branch: "b".repeat(257) },
+      { ...acceptedOutcome, commit: "NOTHEX" },
+      { ...acceptedOutcome, pullRequest: { url: "javascript:alert(1)" } },
+      { ...acceptedOutcome, finishOption: "merge_remote" },
+      { ...acceptedOutcome, publicationReceipt: { receiptId: "bad" } },
+    ]) {
+      expect(
+        parseControlToRunnerFrame({
+          protocolVersion: PROTOCOL_VERSION,
+          type: "runner_event_ack",
+          sequence: 12,
+          acceptedOutcome: invalid,
+        }).ok,
+      ).toBe(false);
+    }
+    expect(
+      parseControlToRunnerFrame({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_event_ack",
+        sequence: 0,
+        acceptedOutcome,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("bounds finalized payloads and preserves optional finish/publication fields", () => {
     const payload = {
       status: "completed",
       reason: "normal_completion",
       summary: "Done",
       branch: "agent/result",
+      commit: "a".repeat(40),
       pullRequest: { url: "https://github.com/acme/target/pull/1", number: 1 },
       artifacts: [
         { name: "run-summary.json", path: "run-summary.json", bytes: 12, sha256: "b".repeat(64) },
@@ -186,8 +264,13 @@ describe("relay frame contracts", () => {
       error: null,
       messageCount: 3,
       sessionId: "s1",
+      finishOption: "keep_branch",
+      publicationReceipt: null,
     };
     expect(RunFinalizedPayloadSchema.safeParse(payload).success).toBe(true);
+    expect(
+      RunFinalizedPayloadSchema.safeParse({ ...payload, finishOption: "not_a_finish" }).success,
+    ).toBe(false);
     expect(
       validateBridgeEvent({
         protocolVersion: PROTOCOL_VERSION,

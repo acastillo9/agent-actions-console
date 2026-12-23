@@ -72,36 +72,72 @@ export const RunArtifactRefSchema = z
   })
   .strict();
 
-export const RunFinalizedPayloadSchema = z
+const runCommitSchema = z.string().regex(/^[0-9a-f]{7,64}$/);
+
+const runPullRequestSchema = z
+  .object({
+    url: z
+      .string()
+      .max(RELAY_LIMITS.maxPrUrlChars)
+      .url()
+      .refine((value) => value.startsWith("https://"), "pull request URL must use https://"),
+    number: z.number().int().positive().optional(),
+    verified: z.boolean().optional(),
+    source: z.enum(["reported", "verified"]).optional(),
+    receiptId: z.string().uuid().optional(),
+  })
+  .strict()
+  .nullable();
+
+const runFinishOptionSchema = z.enum(["push_pr", "keep_branch", "merge_local"]).nullable();
+
+export const RunFinalizedOutcomeSchema = z
   .object({
     status: z.enum(RUN_FINAL_STATUSES),
     reason: z.string().min(1).max(128),
     summary: z.string().max(RELAY_LIMITS.maxSummaryChars).nullable(),
     branch: z.string().max(RELAY_LIMITS.maxBranchChars).nullable(),
-    commit: z
-      .string()
-      .regex(/^[0-9a-f]{7,64}$/)
-      .nullable()
-      .optional(),
-    pullRequest: z
-      .object({
-        url: z
-          .string()
-          .max(RELAY_LIMITS.maxPrUrlChars)
-          .url()
-          .refine((value) => value.startsWith("https://"), "pull request URL must use https://"),
-        number: z.number().int().positive().optional(),
-        verified: z.boolean().optional(),
-        source: z.enum(["reported", "verified"]).optional(),
-        receiptId: z.string().uuid().optional(),
-      })
-      .strict()
-      .nullable(),
-    artifacts: z.array(RunArtifactRefSchema).max(RELAY_LIMITS.maxArtifacts),
+    commit: runCommitSchema.nullable().optional(),
+    pullRequest: runPullRequestSchema,
     error: z.string().max(RELAY_LIMITS.maxErrorChars).nullable(),
     messageCount: z.number().int().min(0).optional(),
     sessionId: z.string().max(256).nullable().optional(),
-    finishOption: z.enum(["push_pr", "keep_branch", "merge_local"]).nullable().optional(),
+    finishOption: runFinishOptionSchema.optional(),
     publicationReceipt: VerifiedPublicationReceiptSchema.nullable().optional(),
   })
   .strict();
+export type RunFinalizedOutcome = z.infer<typeof RunFinalizedOutcomeSchema>;
+
+/**
+ * Canonical outcome returned by the control plane in a durable final-event
+ * acknowledgment. `runId` binds the accepted outcome to the registered run;
+ * the enclosing acknowledgment binds it to the final event `sequence`.
+ */
+export const AcceptedFinalOutcomeSchema = RunFinalizedOutcomeSchema.extend({
+  runId: z.string().uuid(),
+}).strict();
+export type AcceptedFinalOutcome = z.infer<typeof AcceptedFinalOutcomeSchema>;
+
+export const RunFinalizedPayloadSchema = RunFinalizedOutcomeSchema.extend({
+  artifacts: z.array(RunArtifactRefSchema).max(RELAY_LIMITS.maxArtifacts),
+}).strict();
+
+export function finalizedOutcomeFromPayload(
+  runId: string,
+  payload: RunFinalizedPayload,
+): AcceptedFinalOutcome {
+  return {
+    runId,
+    status: payload.status,
+    reason: payload.reason,
+    summary: payload.summary,
+    branch: payload.branch,
+    commit: payload.commit ?? null,
+    pullRequest: payload.pullRequest,
+    error: payload.error,
+    ...(payload.messageCount !== undefined ? { messageCount: payload.messageCount } : {}),
+    ...(payload.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
+    finishOption: payload.finishOption ?? null,
+    publicationReceipt: payload.publicationReceipt ?? null,
+  };
+}

@@ -3,6 +3,7 @@ import {
   PROTOCOL_VERSION,
   RELAY_LIMITS,
   parseControlToRunnerFrame,
+  type AcceptedFinalOutcome,
   type BrowserCommand,
   type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
@@ -36,6 +37,17 @@ export interface RunnerPolicyUpdate {
 export interface RemoteClientFatalError {
   code: RelayErrorCode | "HANDSHAKE_FAILED" | "INVALID_FRAME";
   message: string;
+}
+
+export type FinalOutcomeWaitResult =
+  | { ok: true; outcome: AcceptedFinalOutcome }
+  | { ok: false; reason: string };
+
+interface FinalOutcomeWaiter {
+  runId: string;
+  sequence: number;
+  resolve: (result: FinalOutcomeWaitResult) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export interface RemoteClientOptions {
@@ -91,6 +103,10 @@ export class RemoteClient {
   private lastServerSeen = 0;
   private readonly sentAt = new Map<number, number>();
   private messageChain: Promise<void> = Promise.resolve();
+  private finalSequence: number | null = null;
+  private finalOutcome: AcceptedFinalOutcome | null = null;
+  private finalOutcomeFailure: string | null = null;
+  private finalOutcomeWaiter: FinalOutcomeWaiter | null = null;
 
   constructor(options: RemoteClientOptions) {
     this.options = options;
@@ -114,6 +130,67 @@ export class RemoteClient {
     return this.sessionToken ?? undefined;
   }
 
+  /**
+   * Waits for the control plane's durable acknowledgment of the final event.
+   * Only an acknowledgment carrying a matching accepted outcome succeeds;
+   * missing outcomes, malformed/mismatched frames, and timeouts fail closed.
+   */
+  waitForFinalOutcome(
+    runId: string,
+    sequence: number,
+    timeoutMs: number,
+  ): Promise<FinalOutcomeWaitResult> {
+    if (this.finalOutcome !== null) {
+      if (this.finalOutcome.runId !== runId) {
+        return Promise.resolve({ ok: false, reason: "run_mismatch" });
+      }
+      return Promise.resolve({ ok: true, outcome: this.finalOutcome });
+    }
+    if (this.finalOutcomeFailure !== null) {
+      return Promise.resolve({ ok: false, reason: this.finalOutcomeFailure });
+    }
+    if (this.runId !== undefined && this.runId !== runId) {
+      return Promise.resolve({ ok: false, reason: "run_mismatch" });
+    }
+    this.finalSequence = sequence;
+    if (timeoutMs <= 0) return Promise.resolve({ ok: false, reason: "timeout" });
+    return new Promise<FinalOutcomeWaitResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (
+          this.finalOutcomeWaiter !== null &&
+          this.finalOutcomeWaiter.runId === runId &&
+          this.finalOutcomeWaiter.sequence === sequence
+        ) {
+          this.finalOutcomeWaiter = null;
+          resolve({ ok: false, reason: "timeout" });
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      this.finalOutcomeWaiter = { runId, sequence, resolve, timer };
+    });
+  }
+
+  private resolveFinalOutcome(result: FinalOutcomeWaitResult): void {
+    if (result.ok && this.finalOutcome === null) {
+      this.finalOutcome = result.outcome;
+    } else if (!result.ok && this.finalOutcome === null) {
+      this.finalOutcomeFailure = result.reason;
+    }
+    const waiter = this.finalOutcomeWaiter;
+    if (waiter === null) return;
+    clearTimeout(waiter.timer);
+    this.finalOutcomeWaiter = null;
+    waiter.resolve(result);
+  }
+
+  private failFinalOutcomeIfPending(reason: string): void {
+    const waiter = this.finalOutcomeWaiter;
+    if (waiter === null) return;
+    clearTimeout(waiter.timer);
+    this.finalOutcomeWaiter = null;
+    waiter.resolve({ ok: false, reason });
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -127,6 +204,7 @@ export class RemoteClient {
     this.registered = false;
     this.sessionToken = null;
     this.authRetry = false;
+    this.failFinalOutcomeIfPending("stopped");
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -288,7 +366,11 @@ export class RemoteClient {
       this.ws = null;
       this.registered = false;
       this.stopHeartbeat();
-      if (status === 401 && !this.authRetry && this.options.authProvider !== undefined) {
+      if (
+        status === 401 &&
+        !this.authRetry &&
+        (this.options.authProvider !== undefined || this.options.token !== undefined)
+      ) {
         this.sessionToken = null;
         this.authRetry = true;
         this.clearReconnectTimer();
@@ -350,9 +432,38 @@ export class RemoteClient {
         return;
       }
       case "runner_event_ack": {
+        if (frame.acceptedOutcome !== undefined) {
+          const accepted = frame.acceptedOutcome;
+          const matchesRun =
+            this.runId !== undefined &&
+            accepted.runId === this.runId &&
+            (this.finalOutcomeWaiter === null ||
+              accepted.runId === this.finalOutcomeWaiter.runId);
+          const matchesSequence =
+            this.finalSequence !== null &&
+            frame.sequence === this.finalSequence &&
+            (this.finalOutcomeWaiter === null ||
+              frame.sequence === this.finalOutcomeWaiter.sequence);
+          if (!matchesRun || !matchesSequence) {
+            this.notifyFatal(
+              "INVALID_FRAME",
+              "Final acknowledgment does not match the registered run and final sequence",
+            );
+            return;
+          }
+          this.options.outbox.acknowledge(frame.sequence);
+          for (const sequence of [...this.sentAt.keys()]) {
+            if (sequence <= frame.sequence) this.sentAt.delete(sequence);
+          }
+          this.resolveFinalOutcome({ ok: true, outcome: accepted });
+          return;
+        }
         this.options.outbox.acknowledge(frame.sequence);
         for (const sequence of [...this.sentAt.keys()]) {
           if (sequence <= frame.sequence) this.sentAt.delete(sequence);
+        }
+        if (this.finalSequence !== null && frame.sequence === this.finalSequence) {
+          this.resolveFinalOutcome({ ok: false, reason: "missing_outcome" });
         }
         return;
       }
@@ -461,6 +572,7 @@ export class RemoteClient {
     this.running = false;
     this.clearReconnectTimer();
     this.stopHeartbeat();
+    this.failFinalOutcomeIfPending("fatal");
     if (this.fatalNotified) return;
     this.fatalNotified = true;
     this.options.onFatalError?.({ code, message });

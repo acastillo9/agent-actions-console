@@ -44,6 +44,8 @@ export interface AppendEventResult {
   latestSequence: number;
   hash: string;
   sizeBytes: number;
+  /** Canonical persisted event (stored row on duplicate, inserted event on append). */
+  event: BridgeEvent;
 }
 
 export interface EventPage {
@@ -139,6 +141,7 @@ export class EventsRepository {
         latestSequence: run.latest_sequence,
         hash,
         sizeBytes: row.size_bytes,
+        event: storedRowToEvent(row),
       };
     }
 
@@ -160,6 +163,7 @@ export class EventsRepository {
       latestSequence: event.sequence,
       hash,
       sizeBytes,
+      event,
     };
   }
 

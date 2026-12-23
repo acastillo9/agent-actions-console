@@ -98,7 +98,7 @@ node packages/runner-bridge/dist/cli.js --remote \
 | `--awaiting-human-timeout-ms` | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | `1800000` | Separate pending-dialog timeout; never approves. |
 | `--deadline-ms` | `RUN_DEADLINE_MS` | `19500000` (325m) | Below GitHub's 6-hour limit. |
 | `--artifact-dir` | `RUN_ARTIFACT_DIR` | `.agent-actions-console/artifacts` | Writes `run-summary.json` and `events.jsonl`; use a temp path. |
-| `--final-ack-timeout-ms` | `RUN_FINAL_ACK_TIMEOUT_MS` | `15000` | Wait for durable `run_finalized` ack. |
+| `--final-ack-timeout-ms` | `RUN_FINAL_ACK_TIMEOUT_MS` | `15000` | Wait for durable `run_finalized` ack carrying canonical `acceptedOutcome`; fail closed exit `1` on missing/malformed/mismatched/timeout. |
 | `--heartbeat-interval-ms` | — | `15000` | Relay heartbeat interval. |
 | `--reconnect-base-delay-ms` / `--reconnect-max-delay-ms` | — | `500` / `15000` | Backoff bounds with jitter. |
 | `--outbox-max-events` / `--outbox-max-bytes` | — | `10000` / `33554432` | Bounded unacknowledged-event memory. |

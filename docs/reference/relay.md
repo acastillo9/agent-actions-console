@@ -71,7 +71,7 @@ Registration is rejected when:
 | Frame | Payload |
 |---|---|
 | `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, reason). |
-| `runner_event_ack` | Durable `sequence` acknowledged. |
+| `runner_event_ack` | Durable `sequence` acknowledged. Ordinary events carry no extra fields; a `run_finalized` acknowledgment also carries optional strictly validated, bounded `acceptedOutcome` (`runId`, `status`, `reason`, `summary`, `branch`, `commit`, `pullRequest`, `error`, `finishOption`, `publicationReceipt`, optional `messageCount`/`sessionId`). |
 | `runner_command` | Run-scoped validated browser `command`. |
 | `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, nullable bounded `verificationException` record, and optional `publicationPolicy`. |
 | `runner_publication` | Bounded publication update: `requestId`, `candidateHash`, state, `action` (`none`/`upload_bundle`), failure, and verified receipt (no bundle bytes/tokens). |
@@ -100,7 +100,33 @@ hash matches. Conflicting content returns `SEQUENCE_CONFLICT`. Gaps return `SEQU
 Oversized frames, invalid frames, overload, and finished runs return typed relay errors.
 
 A same-sequence retry cannot be acknowledged before it is durably stored. Events are never
-broadcast ahead of persistence.
+broadcast ahead of persistence. `run_finalized` is normalized against durable host evidence before
+persistence; a duplicate retry of the runner's original payload is normalized the same way,
+acknowledged with the canonical persisted `acceptedOutcome`, and does not re-apply terminal side
+effects or add a second terminal event. Other conflicting duplicate content still returns
+`SEQUENCE_CONFLICT`.
+
+### Final outcome acknowledgment and reconnect
+
+For a newly persisted `run_finalized` event, the control plane persists the accepted/normalized
+payload (and updates the run row/broadcast from that canonical payload) and returns the canonical
+`acceptedOutcome` in `runner_event_ack`. The runner waits up to `--final-ack-timeout-ms` (default 15
+seconds), exits `0` only when the accepted outcome is not `failed`, and exits `1` for accepted
+`failed`, missing outcome, malformed/mismatched run or sequence, missing acknowledgment, or timeout.
+It rewrites uploaded `run-summary.json` from the accepted outcome and records `attemptedOutcome`/
+`acceptedOutcome` metadata; `events.jsonl` retains the runner's original attempted `run_finalized`
+event. Process output reports the accepted status/reason.
+
+The additive `acceptedOutcome` field is optional on ordinary event acknowledgments but required for
+final-event acceptance by an updated runner. **Upgrade the control plane and runner together**:
+an updated runner fails closed on an old control plane's plain final ack, and an older strict-schema
+runner rejects the extra field on a final ack. After an uncertain final acknowledgment, the same
+run/attempt may reconnect only for a narrow final replay: registration must carry
+`lastAckedSequence` exactly one below the latest persisted `run_finalized` sequence, and the replay
+connection may only resend that duplicate final event to obtain the canonical accepted outcome
+(no new events, commands, or run-state mutations). Reconnect authentication still requires a valid
+fresh OIDC token/session; late registrations without that pending final-event binding remain
+`RUN_ALREADY_FINISHED`.
 
 ## Commands
 

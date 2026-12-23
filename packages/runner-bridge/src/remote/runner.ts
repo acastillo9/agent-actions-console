@@ -2,6 +2,8 @@ import {
   CHECKPOINT_LIMITS,
   PUBLICATION_LIMITS,
   RELAY_LIMITS,
+  finalizedOutcomeFromPayload,
+  type AcceptedFinalOutcome,
   type BridgeEventFor,
   type BrowserCommand,
   type CheckpointResumeDescriptor,
@@ -72,6 +74,29 @@ function decodeDownloadArtifacts(value: unknown): Array<{ name: string; data: st
     result.push({ name: record.name, data: record.data });
   }
   return result;
+}
+
+function canonicalOutcomeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => canonicalOutcomeValue(item));
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record)
+        .sort()
+        .map((key) => [key, canonicalOutcomeValue(record[key])]),
+    );
+  }
+  return value;
+}
+
+function acceptedOutcomeMatchesAttempted(
+  accepted: AcceptedFinalOutcome,
+  attempted: AcceptedFinalOutcome,
+): boolean {
+  return (
+    JSON.stringify(canonicalOutcomeValue(accepted)) ===
+    JSON.stringify(canonicalOutcomeValue(attempted))
+  );
 }
 
 export class RemoteRunner {
@@ -598,18 +623,44 @@ export class RemoteRunner {
   private handleFinalized(event: BridgeEventFor<"run_finalized">): void {
     if (this.finishedResult) return;
     this.finalSequence = event.sequence;
-    const status = event.payload.status;
+    const runId = this.runId ?? event.runId;
+    if (this.runId === undefined) {
+      this.log("Final run event was not sent for a registered run");
+      this.lifecycle?.dispose();
+      this.finish({ exitCode: 1, finalSequence: event.sequence });
+      return;
+    }
     // The LocalRun subscription enqueues this event synchronously before the
     // lifecycle callback reaches here.
     void (async () => {
-      const acked = await this.outbox.waitForAck(event.sequence, this.remoteConfig.finalAckTimeoutMs);
-      if (!acked) {
-        this.log("Final run event was not acknowledged before timeout");
-      } else {
-        this.log(`Run finalized (${status}); terminal event persisted`);
+      const outcome = await this.client.waitForFinalOutcome(
+        runId,
+        event.sequence,
+        this.remoteConfig.finalAckTimeoutMs,
+      );
+      if (!outcome.ok) {
+        this.log(
+          `Final run event was not accepted with a durable final outcome (${outcome.reason})`,
+        );
+        this.finish({
+          exitCode: 1,
+          ...(this.runId !== undefined ? { runId: this.runId } : {}),
+          finalSequence: event.sequence,
+        });
+        return;
       }
+      const accepted = outcome.outcome;
+      const attempted = finalizedOutcomeFromPayload(runId, event.payload);
+      if (!acceptedOutcomeMatchesAttempted(accepted, attempted)) {
+        this.lifecycle?.rewriteArtifactsForAcceptedOutcome(accepted, attempted);
+      }
+      this.log(
+        `Run finalized (${accepted.status}); terminal event persisted (reason=${accepted.reason}${
+          accepted.finishOption != null ? `, finishOption=${accepted.finishOption}` : ""
+        })`,
+      );
       this.finish({
-        exitCode: acked && status !== "failed" ? 0 : 1,
+        exitCode: accepted.status === "failed" ? 1 : 0,
         ...(this.runId !== undefined ? { runId: this.runId } : {}),
         finalSequence: event.sequence,
       });

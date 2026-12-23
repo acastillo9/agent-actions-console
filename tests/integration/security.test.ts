@@ -741,7 +741,8 @@ describe("Phase 4 GitHub OIDC runner identity, replay, takeover, reconnect, and 
     expect(runBRegFrame).toMatchObject({ type: "runner_error", code: "INVALID_REGISTRATION" });
     await runBLookup.close();
 
-    // Finalization revokes runner sessions with grace; late reconnect/OIDC attempts fail.
+    // Finalization revokes runner sessions with grace; late reconnect attempts
+    // without a pending final-event replay are rejected.
     await reconnect1.sendEvent(makeEvent(runA, 1, "run_state", readyState()));
     await reconnect1.sendEvent(
       makeEvent(runA, 2, "run_finalized", {
@@ -776,6 +777,67 @@ describe("Phase 4 GitHub OIDC runner identity, replay, takeover, reconnect, and 
     );
     expect(lateFrame).toMatchObject({ type: "runner_error", code: "RUN_ALREADY_FINISHED" });
     await lateOidc.close();
+
+    // A same-run runner that still has the final event pending (lastAckedSequence
+    // is exactly one below the persisted final sequence) may reconnect only to
+    // replay that duplicate final event and obtain the canonical accepted outcome.
+    await reconnect1.close();
+    const cleanupDeadline = Date.now() + 3_000;
+    while (harness.server.registry.getRunner(runA) !== undefined) {
+      if (Date.now() > cleanupDeadline) throw new Error("first runner was not cleaned up");
+      await new Promise((resolveTick) => setTimeout(resolveTick, 10));
+    }
+    const replayOidc = await harness.connectRunnerSocket(
+      harness.oidcToken({ runId: 4001, attempt: 1 }),
+    );
+    const replayRegistered = await replayOidc.register(
+      harness.registration({
+        githubRunId: 4001,
+        githubRunAttempt: 1,
+        runId: runA,
+        lastAckedSequence: 1,
+      }),
+    );
+    expect(replayRegistered, JSON.stringify(replayRegistered)).toMatchObject({
+      type: "runner_registered",
+      runId: runA,
+      lastPersistedSequence: 2,
+    });
+    const replayFinal = makeEvent(runA, 2, "run_finalized", {
+      status: "completed",
+      reason: "normal_completion",
+      summary: "done",
+      branch: null,
+      pullRequest: null,
+      artifacts: [],
+      error: null,
+    });
+    replayOidc.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event",
+      event: replayFinal,
+    });
+    const replayAck = await replayOidc.waitFor(
+      (frame) =>
+        frame.type === "runner_event_ack" &&
+        frame.sequence === 2 &&
+        frame.acceptedOutcome !== undefined,
+    );
+    expect(replayAck).toMatchObject({
+      type: "runner_event_ack",
+      sequence: 2,
+      acceptedOutcome: {
+        runId: runA,
+        status: "completed",
+        reason: "normal_completion",
+      },
+    });
+    const replayFinalRows = await harness.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM run_events WHERE run_id = $1 AND type = 'run_finalized'",
+      [runA],
+    );
+    expect(replayFinalRows.rows[0]?.count).toBe("1");
+    await replayOidc.close();
 
     // No OIDC or runner session tokens are persisted or exposed in API responses.
     const tableRows: Array<{ row: string }> = [];

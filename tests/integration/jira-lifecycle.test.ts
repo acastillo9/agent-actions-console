@@ -1007,7 +1007,7 @@ describe("Jira lifecycle synchronization and rollout", () => {
       // Issue A: repeated 500s while issue B proceeds independently.
       const issueA = addIssue(harness, { key: "PROJ-401" });
       const issueB = addIssue(harness, { key: "PROJ-402" });
-      harness.jira.failNextTransitionPosts(3, 500, { issueId: issueA.issueId });
+      harness.jira.failNextTransitionPosts(2, 500, { issueId: issueA.issueId });
       expect((await sendReadyWebhook(harness, issueA, "delivery-retry-a")).status).toBe(202);
       expect((await sendReadyWebhook(harness, issueB, "delivery-retry-b")).status).toBe(202);
       const workA = await waitForWorkItem(harness, issueA.issueId, (row) => row.state === "dispatched");

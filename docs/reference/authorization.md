@@ -161,7 +161,7 @@ remain distinct from `workflow_incomplete`.
 | `RUN_DEADLINE_MS` | 325m | Below the 330m workflow timeout. Requests safe-boundary checkpoint/finalization before GitHub termination. |
 | `DISPATCH_TIMEOUT_MS` | 120s | Pending browser dispatch with no runner finalizes `failed/dispatch_timeout`. |
 | `RUNNER_OFFLINE_TIMEOUT_MS` | 300s | Disconnected runner finalizes `failed/runner_unreachable`. |
-| `--final-ack-timeout-ms` | 15s | Runner waits for durable acknowledgement of `run_finalized` before exit. |
+| `--final-ack-timeout-ms` | 15s | Runner waits for durable acknowledgement of `run_finalized` carrying canonical `acceptedOutcome` before exit; mismatch/absence/timeout exits `1`. |
 | `--checkpoint-settle-timeout-ms` | 15s | Wait for `agent_settled` during checkpoint request. |
 
 At the deadline, the runner stops new work, aborts active work, and waits for a safe boundary. If

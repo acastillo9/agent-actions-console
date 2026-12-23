@@ -4,6 +4,7 @@ import type { RawData, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
   RELAY_LIMITS,
+  finalizedOutcomeFromPayload,
   parseRunnerToControlFrame,
   type BridgeEvent,
   type CheckpointResumeDescriptor,
@@ -123,6 +124,8 @@ class RunnerRecord implements RunnerConnection {
   rateWindowStart = Date.now();
   rateCount = 0;
   rateViolations = 0;
+  finalReplayOnly = false;
+  replayFinalSequence: number | null = null;
 
   constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext) {
     this.connectionId = connectionId;
@@ -367,6 +370,20 @@ export class RunnerSocketManager {
           return;
         }
         const runId = record.runId;
+        if (
+          record.finalReplayOnly &&
+          (frame.event.type !== "run_finalized" ||
+            frame.event.sequence !== record.replayFinalSequence)
+        ) {
+          this.sendRunnerError(
+            record,
+            "INVALID_FRAME",
+            "Final replay connection only accepts the persisted final event",
+            true,
+          );
+          this.closeRecord(record);
+          return;
+        }
         const event = this.deps.redactor.redactEvent(frame.event);
         record.pendingEvents += 1;
         this.updatePendingEventsGauge();
@@ -789,8 +806,23 @@ export class RunnerSocketManager {
         "Registration supervisionPolicy does not match the stored run policy",
       );
     }
+    let finalReplayOnly = false;
     if (run.endedAt !== null || run.result !== null) {
-      throw new RegistrationRejection("RUN_ALREADY_FINISHED", "Run is already finished");
+      const latestPage = await this.deps.events.eventsAfter(
+        run.id,
+        Math.max(0, run.latestSequence - 1),
+        2,
+      );
+      const latestEvent = latestPage.events.at(-1) ?? null;
+      const canReplayAcceptedOutcome =
+        run.latestSequence >= 1 &&
+        registration.lastAckedSequence === run.latestSequence - 1 &&
+        latestEvent?.type === "run_finalized" &&
+        latestEvent.sequence === run.latestSequence;
+      if (!canReplayAcceptedOutcome) {
+        throw new RegistrationRejection("RUN_ALREADY_FINISHED", "Run is already finished");
+      }
+      finalReplayOnly = true;
     }
     if (record.auth.kind === "oidc" && run.resumeFromCheckpointId === null) {
       // Normal dispatched/manual runs still accept OIDC with no resume source.
@@ -807,7 +839,7 @@ export class RunnerSocketManager {
     if (record.closed) return;
 
     let resume: CheckpointResumeDescriptor | undefined;
-    if (run.resumeFromCheckpointId !== null) {
+    if (!finalReplayOnly && run.resumeFromCheckpointId !== null) {
       const checkpoint = await this.deps.checkpoints.findById(run.resumeFromCheckpointId);
       if (!checkpoint) {
         throw new RegistrationRejection("INVALID_REGISTRATION", "Resume checkpoint is unavailable");
@@ -859,6 +891,53 @@ export class RunnerSocketManager {
       );
     }
     this.cancelOfflineTimer(run.id);
+
+    if (finalReplayOnly) {
+      record.finalReplayOnly = true;
+      record.replayFinalSequence = run.latestSequence;
+      if (record.closed) {
+        this.deps.registry.unregisterRunner(record);
+        record.registered = false;
+        return;
+      }
+      const sent = sendFrame(
+        record.socket,
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "runner_registered",
+          runId: run.id,
+          lastPersistedSequence: run.latestSequence,
+          heartbeatIntervalMs: config.heartbeatIntervalMs,
+        } satisfies ControlToRunnerFrame,
+        config.maxOperatorBufferBytes,
+      );
+      if (!sent) {
+        this.deps.registry.unregisterRunner(record);
+        record.registered = false;
+        return;
+      }
+      this.deps.metrics.inc("runner_registered_total");
+      this.deps.metrics.inc("runner_final_replay_total");
+      await this.deps.audit.recordBestEffort({
+        actor: {
+          type: "runner",
+          id: String(run.repositoryId),
+          login: `${run.repositoryOwner}/${run.repositoryName}`,
+        },
+        runId: run.id,
+        action: "runner_final_replay",
+        target: run.id,
+        result: "success",
+        details: {
+          auth: record.auth.kind,
+          repositoryId: run.repositoryId,
+          githubRunId: run.githubRunId,
+          githubRunAttempt: run.githubRunAttempt,
+          finalSequence: run.latestSequence,
+        },
+      });
+      return;
+    }
 
     let connected: RunRecord | null;
     try {
@@ -983,17 +1062,18 @@ export class RunnerSocketManager {
       return;
     }
 
-    let eventToPersist = event;
-    if (event.type === "run_finalized") {
-      const normalized = await this.deps.orchestration
-        .normalizeFinalizedPayload(runId, event.payload)
-        .catch(() => event.payload);
-      if (normalized !== event.payload) {
-        eventToPersist = { ...event, payload: normalized } as BridgeEvent;
-      }
-    }
     const startedAt = this.now();
     try {
+      let eventToPersist = event;
+      if (event.type === "run_finalized") {
+        const normalized = await this.deps.orchestration.normalizeFinalizedPayload(
+          runId,
+          event.payload,
+        );
+        if (normalized !== event.payload) {
+          eventToPersist = { ...event, payload: normalized } as BridgeEvent;
+        }
+      }
       const result = await withTransaction(this.deps.pool, async (client) => {
         const runResult = await client.query<{ id: string; latest_sequence: number }>(
           "SELECT id, latest_sequence FROM runs WHERE id = $1 FOR UPDATE",
@@ -1058,31 +1138,37 @@ export class RunnerSocketManager {
       this.deps.metrics.inc("runner_events_persisted_total", result.duplicate ? 0 : 1);
       this.deps.metrics.inc("runner_event_bytes_total", result.duplicate ? 0 : result.sizeBytes);
       this.deps.metrics.observeDuration("runner_event_persist_ms", this.now() - startedAt);
+      const canonicalEvent = result.event;
       const orchestrationRelevant =
-        eventToPersist.type === "run_state" ||
-        eventToPersist.type === "command_ack" ||
-        eventToPersist.type === "command_error" ||
-        eventToPersist.type === "dialog_resolved" ||
-        eventToPersist.type === "workflow_report" ||
-        eventToPersist.type === "workflow_projection" ||
-        eventToPersist.type === "checkpoint_restored" ||
-        eventToPersist.type === "run_finalized";
-      if (orchestrationRelevant && eventToPersist.type === "run_finalized") {
+        canonicalEvent.type === "run_state" ||
+        canonicalEvent.type === "command_ack" ||
+        canonicalEvent.type === "command_error" ||
+        canonicalEvent.type === "dialog_resolved" ||
+        canonicalEvent.type === "workflow_report" ||
+        canonicalEvent.type === "workflow_projection" ||
+        canonicalEvent.type === "checkpoint_restored" ||
+        canonicalEvent.type === "run_finalized";
+      if (!result.duplicate && canonicalEvent.type === "run_finalized") {
         await this.deps.orchestration
-          .onRunnerEvent(runId, eventToPersist, record)
+          .onRunnerEvent(runId, canonicalEvent, record)
           .catch(() => undefined);
       }
+      const acceptedOutcome =
+        canonicalEvent.type === "run_finalized"
+          ? finalizedOutcomeFromPayload(runId, canonicalEvent.payload)
+          : undefined;
       sendFrame(
         record.socket,
         {
           protocolVersion: PROTOCOL_VERSION,
           type: "runner_event_ack",
-          sequence: eventToPersist.sequence,
+          sequence: canonicalEvent.sequence,
+          ...(acceptedOutcome !== undefined ? { acceptedOutcome } : {}),
         } satisfies ControlToRunnerFrame,
         this.deps.config.maxOperatorBufferBytes,
       );
       if (!result.duplicate) {
-        if (eventToPersist.type === "run_finalized") {
+        if (canonicalEvent.type === "run_finalized") {
           this.cancelOfflineTimer(runId);
           await this.deps.audit.recordBestEffort({
             actor: { type: "runner" },
@@ -1091,16 +1177,20 @@ export class RunnerSocketManager {
             target: runId,
             result: "success",
             details: {
-              status: eventToPersist.payload.status,
-              reason: eventToPersist.payload.reason,
+              status: canonicalEvent.payload.status,
+              reason: canonicalEvent.payload.reason,
             },
           });
         }
-        this.deps.registry.broadcast(runId, eventToPersist);
+        this.deps.registry.broadcast(runId, canonicalEvent);
       }
-      if (orchestrationRelevant && eventToPersist.type !== "run_finalized") {
+      if (
+        !result.duplicate &&
+        orchestrationRelevant &&
+        canonicalEvent.type !== "run_finalized"
+      ) {
         await this.deps.orchestration
-          .onRunnerEvent(runId, eventToPersist, record)
+          .onRunnerEvent(runId, canonicalEvent, record)
           .catch(() => undefined);
       }
     } catch (error) {
@@ -1133,6 +1223,7 @@ export class RunnerSocketManager {
     const wasActive = this.deps.registry.unregisterRunner(record);
     if (!wasActive) return;
     this.deps.metrics.inc("runner_disconnects_total");
+    if (record.finalReplayOnly) return;
     const runId = record.runId;
     try {
       const updated = await this.deps.runs.markRunnerDisconnected(runId, record.connectionId);

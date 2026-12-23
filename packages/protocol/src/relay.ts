@@ -2,7 +2,11 @@ import { z } from "zod";
 import { CHECKPOINT_LIMITS, CheckpointSummarySchema } from "./checkpoint.js";
 import { PROTOCOL_VERSION } from "./commands.js";
 import type { BridgeEvent } from "./events.js";
-import { RELAY_LIMITS } from "./finalized.js";
+import {
+  AcceptedFinalOutcomeSchema,
+  RELAY_LIMITS,
+  type AcceptedFinalOutcome,
+} from "./finalized.js";
 import {
   FactoryVerificationExceptionSchema,
   START_MODES,
@@ -20,8 +24,10 @@ import { BridgeEventSchema, BrowserCommandSchema } from "./schemas.js";
 
 export { RELAY_LIMITS, RUN_FINAL_STATUSES, RunFinalizedPayloadSchema } from "./finalized.js";
 export type {
+  AcceptedFinalOutcome,
   RunArtifactRef,
   RunFinalStatus,
+  RunFinalizedOutcome,
   RunFinalizedPayload,
   RunPullRequestRef,
 } from "./finalized.js";
@@ -129,7 +135,13 @@ export type ControlToRunnerFrame =
       resume?: CheckpointResumeDescriptor;
       publicationPolicy?: PublicationPolicy;
     }
-  | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_event_ack"; sequence: number }
+  | {
+      protocolVersion: typeof PROTOCOL_VERSION;
+      type: "runner_event_ack";
+      sequence: number;
+      /** Canonical persisted outcome for a run_finalized event; absent for ordinary events. */
+      acceptedOutcome?: AcceptedFinalOutcome;
+    }
   | {
       protocolVersion: typeof PROTOCOL_VERSION;
       type: "runner_command";
@@ -263,6 +275,7 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       protocolVersion: z.literal(PROTOCOL_VERSION),
       type: z.literal("runner_event_ack"),
       sequence: z.number().int().min(1),
+      acceptedOutcome: AcceptedFinalOutcomeSchema.optional(),
     })
     .strict(),
   z

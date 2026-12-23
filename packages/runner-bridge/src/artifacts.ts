@@ -10,6 +10,7 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   RELAY_LIMITS,
+  type AcceptedFinalOutcome,
   type BridgeEvent,
   type RunArtifactRef,
   type RunFinalizedPayload,
@@ -182,6 +183,10 @@ export interface WriteRunArtifactsInput {
   limits?: ArtifactLimits;
   maxEventLines?: number;
   maxEventsBytes?: number;
+  /** Local outcome attempted by the runner before durable control-plane acceptance. */
+  attemptedOutcome?: AcceptedFinalOutcome;
+  /** Canonical outcome accepted by the control plane; also present in runner_event_ack. */
+  acceptedOutcome?: AcceptedFinalOutcome;
 }
 
 export interface WriteRunArtifactsResult {
@@ -196,6 +201,52 @@ function redactString(
   env: NodeJS.ProcessEnv,
 ): string {
   return redactText(value, maxChars, env).text;
+}
+
+function redactOutcomeMetadata(
+  outcome: AcceptedFinalOutcome,
+  env: NodeJS.ProcessEnv,
+): Record<string, unknown> {
+  return {
+    runId: outcome.runId,
+    status: outcome.status,
+    reason: redactString(outcome.reason, 128, env),
+    summary:
+      outcome.summary === null
+        ? null
+        : redactString(outcome.summary, RELAY_LIMITS.maxSummaryChars, env),
+    branch:
+      outcome.branch === null
+        ? null
+        : redactString(outcome.branch, RELAY_LIMITS.maxBranchChars, env),
+    commit: outcome.commit ?? null,
+    pullRequest:
+      outcome.pullRequest === null
+        ? null
+        : {
+            ...outcome.pullRequest,
+            url: redactString(
+              outcome.pullRequest.url,
+              RELAY_LIMITS.maxPrUrlChars,
+              env,
+            ),
+          },
+    error:
+      outcome.error === null
+        ? null
+        : redactString(outcome.error, RELAY_LIMITS.maxErrorChars, env),
+    finishOption: outcome.finishOption ?? null,
+    publicationReceipt: outcome.publicationReceipt ?? null,
+    ...(outcome.messageCount !== undefined ? { messageCount: outcome.messageCount } : {}),
+    ...(outcome.sessionId !== undefined
+      ? {
+          sessionId:
+            outcome.sessionId === null
+              ? null
+              : redactString(outcome.sessionId, 256, env),
+        }
+      : {}),
+  };
 }
 
 /** Writes bounded, redacted run summary and event-tail artifacts; returns their manifest. */
@@ -219,6 +270,8 @@ export function writeRunArtifacts(input: WriteRunArtifactsInput): WriteRunArtifa
     commit: input.outcome.commit ?? null,
     pullRequest: input.outcome.pullRequest,
     error: redactNullable(input.outcome.error, RELAY_LIMITS.maxErrorChars),
+    finishOption: input.outcome.finishOption ?? null,
+    publicationReceipt: input.outcome.publicationReceipt ?? null,
     messageCount: input.snapshot?.messageCount ?? input.outcome.messageCount ?? 0,
     sessionId: redactNullable(
       input.snapshot?.sessionId ?? input.outcome.sessionId ?? null,
@@ -231,6 +284,12 @@ export function writeRunArtifacts(input: WriteRunArtifactsInput): WriteRunArtifa
           errorMessage: redactNullable(lastAssistant.errorMessage, RELAY_LIMITS.maxErrorChars),
         }
       : null,
+    ...(input.attemptedOutcome !== undefined
+      ? { attemptedOutcome: redactOutcomeMetadata(input.attemptedOutcome, env) }
+      : {}),
+    ...(input.acceptedOutcome !== undefined
+      ? { acceptedOutcome: redactOutcomeMetadata(input.acceptedOutcome, env) }
+      : {}),
     generatedAt: new Date().toISOString(),
   };
   writeFileSync(summaryPath, `${JSON.stringify(summaryObject, null, 2)}\n`, { mode: 0o600 });

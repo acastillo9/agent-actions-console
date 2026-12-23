@@ -111,16 +111,35 @@ export class Outbox {
 
   /**
    * Advances the acknowledged baseline using the control plane's durable
-   * high-water mark after a reconnect, dropping any events already persisted.
+   * high-water mark after a reconnect, dropping events already persisted. A
+   * pending `run_finalized` event is preserved until its explicit
+   * acknowledgment with the canonical accepted outcome arrives, so reconnect
+   * retries the final event idempotently instead of losing the outcome.
    */
   resync(lastPersistedSequence: number): void {
     if (!Number.isInteger(lastPersistedSequence) || lastPersistedSequence <= this.lastAcked) {
       return;
     }
-    this.acknowledge(lastPersistedSequence);
-    // Defensive: pending entries at or below the baseline must never be resent.
-    for (const [seq, entry] of this.pending) {
-      if (seq <= this.lastAcked) {
+    const pendingFinal = [...this.pending.entries()].find(
+      ([sequence, entry]) =>
+        sequence <= lastPersistedSequence && entry.event.type === "run_finalized",
+    );
+    if (pendingFinal === undefined) {
+      this.acknowledge(lastPersistedSequence);
+      // Defensive: pending entries at or below the baseline must never be resent.
+      for (const [seq, entry] of this.pending) {
+        if (seq <= this.lastAcked) {
+          this.pending.delete(seq);
+          this.totalBytes -= entry.bytes;
+        }
+      }
+      return;
+    }
+    const [finalSequence] = pendingFinal;
+    const baseline = Math.min(lastPersistedSequence, finalSequence - 1);
+    this.acknowledge(baseline);
+    for (const [seq, entry] of [...this.pending]) {
+      if (seq <= lastPersistedSequence && seq !== finalSequence) {
         this.pending.delete(seq);
         this.totalBytes -= entry.bytes;
       }

@@ -7,6 +7,7 @@ import {
   type ControlToRunnerFrame,
   type EventPayloads,
   type EventType,
+  type RunFinalizedPayload,
   type RunnerRegistration,
   type RunnerToControlFrame,
 } from "@agent-actions-console/protocol";
@@ -414,7 +415,17 @@ describe("automatic factory bootstrap and durable orchestration", () => {
       }),
     );
     await waitForState(ctx.url, runId, "prompt_accepted");
-    detail = await fetchJson(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
+    const factoryDeadline = Date.now() + 3_000;
+    for (;;) {
+      detail = await fetchJson(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
+      if (
+        detail.body.run.factoryState === "waiting_for_human_input" ||
+        Date.now() > factoryDeadline
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(detail.body.run).toMatchObject({
       bootstrapState: "prompt_accepted",
       factoryState: "waiting_for_human_input",
@@ -980,5 +991,623 @@ describe("automatic factory bootstrap and durable orchestration", () => {
     expect(policy.policy.verificationException?.reason).toBe(
       "Maintainer approved flaky test exception",
     );
+  });
+});
+
+describe("accepted final outcome acknowledgments", () => {
+  type ServerContext = Awaited<ReturnType<typeof startServer>>;
+
+  function factoryProjection(overrides: {
+    execution?: "completed" | "none";
+    review?: "completed" | "none";
+    verification?: "passed" | "none";
+  } = {}) {
+    return {
+      schemaVersion: 1,
+      currentPhase: "complete",
+      currentPhaseSource: "reported",
+      phases: [
+        ...(overrides.execution === "completed"
+          ? [
+              {
+                phase: "execution",
+                status: "completed",
+                summary: "done",
+                source: "reported",
+                updatedAt: "2026-12-21T00:00:00.000Z",
+              },
+            ]
+          : []),
+        ...(overrides.review === "completed"
+          ? [
+              {
+                phase: "review",
+                status: "completed",
+                summary: "reviewed",
+                source: "reported",
+                updatedAt: "2026-12-21T00:00:00.000Z",
+              },
+            ]
+          : []),
+      ],
+      approvals: [],
+      tasks: [],
+      findings: [],
+      verifications:
+        overrides.verification === "passed"
+          ? [
+              {
+                id: "v1",
+                command: "node --test",
+                suite: null,
+                outcome: "passed",
+                evidence: "pass",
+                source: "reported",
+                independentlyVerified: false,
+                timestamp: "2026-12-21T00:00:00.000Z",
+              },
+            ]
+          : [],
+      artifacts: [],
+      artifactLimit: null,
+      execution: {
+        selectedMode: "inline",
+        source: "observed",
+        subagentAvailable: false,
+        taskToolAvailable: false,
+        notes: [],
+      },
+      finish: {
+        environment: "detached_ci",
+        options: [
+          { id: "keep_branch", label: "Keep branch (no push)", available: true },
+        ],
+        selectedOption: null,
+        selectedChoice: null,
+        source: "reported",
+        approved: false,
+        branch: null,
+        commit: null,
+        pullRequest: null,
+        parked: [],
+        deferred: [],
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      },
+      capabilities: {
+        detachedCi: true,
+        finishPublishEnabled: false,
+        executionMode: "inline",
+        companionConfigured: true,
+        subagentAvailable: false,
+        taskToolAvailable: false,
+      },
+      conflicts: [],
+      notes: [],
+      updatedAt: "2026-12-21T00:00:00.000Z",
+    };
+  }
+
+  async function seedProjection(
+    ctx: ServerContext,
+    runId: string,
+    projection: ReturnType<typeof factoryProjection>,
+  ): Promise<void> {
+    const client = await ctx.db.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await ctx.server.events.appendInTransaction(
+        client,
+        runId,
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          runId,
+          sequence: 1,
+          timestamp: "2026-12-21T00:00:00.000Z",
+          type: "workflow_projection",
+          payload: projection,
+        } as never,
+        1_000_000,
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function seedApproval(
+    ctx: ServerContext,
+    runId: string,
+    input: {
+      kind: "design" | "plan" | "finish";
+      outcome: "approved" | "answered";
+      approved: boolean;
+      selectedChoice: string;
+    },
+  ): Promise<void> {
+    await ctx.server.orchestrationRepo.upsertApproval({
+      runId,
+      kind: input.kind,
+      outcome: input.outcome,
+      approved: input.approved,
+      selectedChoice: input.selectedChoice,
+      structuredApprovalId: `approval-${input.kind}`,
+      dialogRequestId: `dialog-${input.kind}`,
+      summary: `${input.kind} decision`,
+      actorType: "operator",
+      actorId: "operator-1",
+      actorLogin: "operator",
+      actorRole: "admin",
+    });
+  }
+
+  async function seedAllowedKeepBranchEvidence(
+    ctx: ServerContext,
+    runId: string,
+  ): Promise<void> {
+    await seedProjection(ctx, runId, factoryProjection({ execution: "completed", review: "completed" }));
+    await seedApproval(ctx, runId, {
+      kind: "design",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve design",
+    });
+    await seedApproval(ctx, runId, {
+      kind: "plan",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve plan",
+    });
+    await seedApproval(ctx, runId, {
+      kind: "finish",
+      outcome: "answered",
+      approved: false,
+      selectedChoice: "Keep branch (no push)",
+    });
+    await ctx.server.orchestrationRepo.createVerificationException({
+      runId,
+      reason: "Authorized durable verification exception",
+      actorType: "operator",
+      actorId: "operator-1",
+      actorLogin: "operator",
+      actorRole: "admin",
+    });
+  }
+
+  function localFailurePayload(overrides: Partial<RunFinalizedPayload> = {}): RunFinalizedPayload {
+    return {
+      status: "failed",
+      reason: "workflow_incomplete",
+      summary: "local attempt",
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      artifacts: [],
+      error: "Factory policy v1 incomplete: missing verification",
+      finishOption: "keep_branch",
+      publicationReceipt: null,
+      ...overrides,
+    };
+  }
+
+  it("returns the canonical accepted outcome for initial and duplicate final acknowledgments without duplicate terminal effects", async () => {
+    const ctx = await startServer();
+    const runId = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1100,
+    });
+    await seedAllowedKeepBranchEvidence(ctx, runId);
+    const runner = await connectRunner(
+      ctx,
+      registration(runId, { githubRunId: 1100, supervisionPolicy: "factory_v1" }),
+    );
+    cleanups.push(() => runner.close());
+    await runner.waitFor((frame) => frame.type === "runner_policy");
+
+    // Ordinary event acknowledgments remain unchanged (no accepted outcome).
+    await sendRunnerEvent(
+      runner,
+      makeEvent(runId, 2, "run_state", {
+        status: "ready",
+        agentActive: false,
+        sessionId: "s1",
+        sessionFile: "/tmp/s1.jsonl",
+        model: "fake-model",
+        cwd: "/tmp/target",
+        queue: { steering: [], followUp: [] },
+        pendingDialogIds: [],
+        lastError: null,
+      }),
+    );
+    const ordinaryAck = [...runner.values]
+      .reverse()
+      .find((frame) => frame.type === "runner_event_ack" && frame.sequence === 2);
+    expect(ordinaryAck?.type).toBe("runner_event_ack");
+    if (ordinaryAck?.type === "runner_event_ack") {
+      expect("acceptedOutcome" in ordinaryAck).toBe(false);
+    }
+
+    const canary = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+    const finalEvent = makeEvent(
+      runId,
+      3,
+      "run_finalized",
+      localFailurePayload({ summary: `local failed attempt ${canary}` }),
+    );
+    runner.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event",
+      event: finalEvent,
+    } satisfies RunnerToControlFrame);
+    const firstAck = await runner.waitFor(
+      (frame) =>
+        frame.type === "runner_event_ack" &&
+        frame.sequence === 3 &&
+        frame.acceptedOutcome !== undefined,
+    );
+    if (firstAck.type !== "runner_event_ack") throw new Error("missing ack");
+    expect(firstAck.acceptedOutcome).toMatchObject({
+      runId,
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      publicationReceipt: null,
+      error: null,
+    });
+    expect(firstAck.acceptedOutcome?.summary).toContain("[REDACTED]");
+    const firstAckText = JSON.stringify(firstAck);
+    expect(firstAckText).not.toContain(canary);
+
+    // Duplicate/retry of the original runner payload returns the same canonical
+    // accepted outcome and never re-runs terminal side effects or adds an event.
+    const duplicateAckTarget =
+      runner.values.filter(
+        (frame) =>
+          frame.type === "runner_event_ack" &&
+          frame.sequence === 3 &&
+          frame.acceptedOutcome !== undefined,
+      ).length + 1;
+    runner.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event",
+      event: finalEvent,
+    } satisfies RunnerToControlFrame);
+    const duplicateAck = await runner.waitFor(
+      (frame) =>
+        frame.type === "runner_event_ack" &&
+        frame.sequence === 3 &&
+        frame.acceptedOutcome !== undefined &&
+        runner.values.filter(
+          (candidate) =>
+            candidate.type === "runner_event_ack" &&
+            candidate.sequence === 3 &&
+            candidate.acceptedOutcome !== undefined,
+        ).length >= duplicateAckTarget,
+    );
+    if (duplicateAck.type !== "runner_event_ack") throw new Error("missing duplicate ack");
+    expect(duplicateAck.acceptedOutcome).toEqual(firstAck.acceptedOutcome);
+
+    const finalRows = await ctx.db.pool.query<{ payload: unknown }>(
+      "SELECT payload FROM run_events WHERE run_id = $1 AND type = 'run_finalized'",
+      [runId],
+    );
+    expect(finalRows.rows).toHaveLength(1);
+    expect(finalRows.rows[0]?.payload).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+    });
+    const detail = await fetchJson<{
+      run: { status: string; result: { status: string; reason: string } };
+    }>(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
+    expect(detail.body.run.status).toBe("completed");
+    expect(detail.body.run.result).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+    });
+  });
+
+  it("allows a narrow final-event replay reconnect but rejects other late registrations", async () => {
+    const ctx = await startServer();
+    const runId = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1110,
+    });
+    await seedAllowedKeepBranchEvidence(ctx, runId);
+    const first = await connectRunner(
+      ctx,
+      registration(runId, { githubRunId: 1110, supervisionPolicy: "factory_v1" }),
+    );
+    await first.waitFor((frame) => frame.type === "runner_policy");
+    await sendRunnerEvent(
+      first,
+      makeEvent(runId, 2, "run_state", {
+        status: "ready",
+        agentActive: false,
+        sessionId: "s1",
+        sessionFile: "/tmp/s1.jsonl",
+        model: "fake-model",
+        cwd: "/tmp/target",
+        queue: { steering: [], followUp: [] },
+        pendingDialogIds: [],
+        lastError: null,
+      }),
+    );
+    const finalEvent = makeEvent(
+      runId,
+      3,
+      "run_finalized",
+      localFailurePayload(),
+    );
+    first.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event",
+      event: finalEvent,
+    } satisfies RunnerToControlFrame);
+    // Wait until the event is durably persisted, then drop the socket and
+    // simulate the client never receiving the acknowledgment.
+    await first.waitFor(
+      (frame) =>
+        frame.type === "runner_event_ack" &&
+        frame.sequence === 3 &&
+        frame.acceptedOutcome !== undefined,
+    );
+    await first.close();
+    const persistedRows = await ctx.db.pool.query<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM run_events WHERE run_id = $1 AND type = 'run_finalized'",
+      [runId],
+    );
+    expect(persistedRows.rows[0]?.count).toBe("1");
+    const cleanupDeadline = Date.now() + 3_000;
+    while (ctx.server.registry.getRunner(runId) !== undefined) {
+      if (Date.now() > cleanupDeadline) throw new Error("first runner was not cleaned up");
+      await new Promise((resolveTick) => setTimeout(resolveTick, 10));
+    }
+
+    const replay = await connectRunner(
+      ctx,
+      registration(runId, {
+        githubRunId: 1110,
+        supervisionPolicy: "factory_v1",
+        lastAckedSequence: 2,
+      }),
+    );
+    cleanups.push(() => replay.close());
+    const registered = replay.values.find((frame) => frame.type === "runner_registered");
+    expect(registered).toMatchObject({
+      type: "runner_registered",
+      runId,
+      lastPersistedSequence: 3,
+    });
+    const ackCountBefore = replay.values.filter((frame) => frame.type === "runner_event_ack").length;
+    replay.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_event",
+      event: finalEvent,
+    } satisfies RunnerToControlFrame);
+    const ack = await replay.waitFor(
+      (frame) =>
+        frame.type === "runner_event_ack" &&
+        frame.sequence === 3 &&
+        frame.acceptedOutcome !== undefined &&
+        replay.values.filter((candidate) => candidate.type === "runner_event_ack").length >
+          ackCountBefore,
+    );
+    if (ack.type !== "runner_event_ack") throw new Error("missing replay ack");
+    expect(ack.acceptedOutcome).toMatchObject({
+      runId,
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+    });
+    const finalRows = await ctx.db.pool.query(
+      "SELECT sequence FROM run_events WHERE run_id = $1 AND type = 'run_finalized'",
+      [runId],
+    );
+    expect(finalRows.rows).toHaveLength(1);
+
+    // A late reconnect without the pending final-sequence binding is rejected.
+    const rejectedWs = await openSocket(ctx.runnerWsUrl, {
+      Authorization: `Bearer ${RUNNER_TOKEN}`,
+    });
+    const rejected = new SocketCollector<ControlToRunnerFrame>(rejectedWs);
+    cleanups.push(() => rejected.close());
+    rejected.sendJson({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_register",
+      registration: registration(runId, {
+        githubRunId: 1110,
+        supervisionPolicy: "factory_v1",
+      }),
+    } satisfies RunnerToControlFrame);
+    const rejection = await rejected.waitFor((frame) => frame.type === "runner_error");
+    expect(rejection).toMatchObject({
+      type: "runner_error",
+      code: "RUN_ALREADY_FINISHED",
+    });
+  });
+
+  it("keeps negative factory, failure-class, cancellation, checkpoint, and timeout outcomes fail-closed", async () => {
+    const ctx = await startServer();
+    const allowedRunId = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1120,
+    });
+    await seedAllowedKeepBranchEvidence(ctx, allowedRunId);
+
+    // Recoverable failure classes normalize only when durable evidence allows.
+    const recovered = await ctx.server.orchestration.normalizeFinalizedPayload(
+      allowedRunId,
+      localFailurePayload(),
+    );
+    expect(recovered).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+    });
+
+    // Other terminal failure classes and non-failure terminal states are never normalized.
+    const untouched: RunFinalizedPayload[] = [
+      localFailurePayload({ reason: "provider_error", error: "provider failed" }),
+      localFailurePayload({ reason: "pi_exit", error: "Pi process exited unexpectedly" }),
+      localFailurePayload({ reason: "settle_timeout" }),
+      localFailurePayload({ reason: "inactivity_timeout" }),
+      localFailurePayload({ reason: "awaiting_human_timeout" }),
+      localFailurePayload({ reason: "checkpoint_unsafe_boundary" }),
+      localFailurePayload({ reason: "checkpoint_failed" }),
+      localFailurePayload({ reason: "resume_failed" }),
+      {
+        ...localFailurePayload(),
+        status: "cancelled",
+        reason: "cancelled",
+        error: null,
+        finishOption: null,
+      },
+      {
+        ...localFailurePayload(),
+        status: "checkpointed",
+        reason: "checkpoint_deadline",
+        error: null,
+        finishOption: null,
+      },
+    ];
+    for (const payload of untouched) {
+      const normalized = await ctx.server.orchestration.normalizeFinalizedPayload(
+        allowedRunId,
+        payload,
+      );
+      expect(normalized.status, payload.reason).toBe(payload.status);
+      expect(normalized.reason, payload.reason).toBe(payload.reason);
+    }
+
+    // Missing design/plan/finish approvals fail closed.
+    const missingApprovalsRun = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1121,
+    });
+    await seedProjection(
+      ctx,
+      missingApprovalsRun,
+      factoryProjection({ execution: "completed", review: "completed", verification: "passed" }),
+    );
+    const missingApprovals = await ctx.server.orchestration.normalizeFinalizedPayload(
+      missingApprovalsRun,
+      { ...localFailurePayload(), status: "completed", reason: "normal_completion", error: null },
+    );
+    expect(missingApprovals).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+    });
+    expect(missingApprovals.error).toContain("design_approval");
+    expect(missingApprovals.error).toContain("plan_approval");
+    expect(missingApprovals.error).toContain("finish");
+
+    // Missing execution/review/verification evidence still fails without an exception.
+    const missingEvidenceRun = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1122,
+    });
+    await seedProjection(ctx, missingEvidenceRun, factoryProjection());
+    await seedApproval(ctx, missingEvidenceRun, {
+      kind: "design",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve design",
+    });
+    await seedApproval(ctx, missingEvidenceRun, {
+      kind: "plan",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve plan",
+    });
+    await seedApproval(ctx, missingEvidenceRun, {
+      kind: "finish",
+      outcome: "answered",
+      approved: false,
+      selectedChoice: "Keep branch (no push)",
+    });
+    const missingEvidence = await ctx.server.orchestration.normalizeFinalizedPayload(
+      missingEvidenceRun,
+      { ...localFailurePayload(), status: "completed", reason: "normal_completion", error: null },
+    );
+    expect(missingEvidence).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+    });
+    expect(missingEvidence.error).toContain("execution");
+    expect(missingEvidence.error).toContain("review");
+    expect(missingEvidence.error).toContain("verification");
+
+    // A failed push_pr without a verified receipt stays failed.
+    const pushPrRun = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1123,
+    });
+    await seedProjection(
+      ctx,
+      pushPrRun,
+      factoryProjection({ execution: "completed", review: "completed", verification: "passed" }),
+    );
+    await seedApproval(ctx, pushPrRun, {
+      kind: "design",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve design",
+    });
+    await seedApproval(ctx, pushPrRun, {
+      kind: "plan",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Approve plan",
+    });
+    await seedApproval(ctx, pushPrRun, {
+      kind: "finish",
+      outcome: "approved",
+      approved: true,
+      selectedChoice: "Push branch and create pull request",
+    });
+    const failedPushPr = await ctx.server.orchestration.normalizeFinalizedPayload(
+      pushPrRun,
+      localFailurePayload({
+        reason: "publication_failed",
+        finishOption: "push_pr",
+        pullRequest: { url: "https://github.com/acme/target/pull/9" },
+      }),
+    );
+    expect(failedPushPr).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+      finishOption: "push_pr",
+      publicationReceipt: null,
+    });
+    const completedPushPr = await ctx.server.orchestration.normalizeFinalizedPayload(
+      pushPrRun,
+      {
+        ...localFailurePayload(),
+        status: "completed",
+        reason: "normal_completion",
+        error: null,
+        finishOption: "push_pr",
+        branch: "feature/spoof",
+        pullRequest: { url: "https://github.com/acme/target/pull/9" },
+      },
+    );
+    expect(completedPushPr).toMatchObject({
+      status: "failed",
+      reason: "workflow_incomplete",
+      finishOption: "push_pr",
+      publicationReceipt: null,
+    });
   });
 });

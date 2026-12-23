@@ -463,15 +463,22 @@ or URLs).
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` / `--awaiting-human-timeout-ms` | `1800000` | Separate pending-dialog timeout; no auto-approval |
 | `RUN_DEADLINE_MS` / `--deadline-ms` | `19500000` (325m) | Below GitHub 6h limit with reserve; triggers safe-boundary checkpoint/finalization before termination |
 | `RUN_ARTIFACT_DIR` / `--artifact-dir` | `.agent-actions-console/artifacts` | `run-summary.json`/`events.jsonl`; use temp outside repo |
-| `RUN_FINAL_ACK_TIMEOUT_MS` / `--final-ack-timeout-ms` | `15000` | Wait for durable `run_finalized` ack before exit |
+| `RUN_FINAL_ACK_TIMEOUT_MS` / `--final-ack-timeout-ms` | `15000` | Wait for durable `run_finalized` acknowledgment with canonical `acceptedOutcome`; absent/malformed/mismatched/timeout exits `1` |
 | `--heartbeat-interval-ms`, `--reconnect-base-delay-ms`, `--reconnect-max-delay-ms` | `15000` / `500` / `15000` | Heartbeat/backoff with jitter |
 | `--outbox-max-events`, `--outbox-max-bytes` | `10000` / `33554432` | Bounded unacknowledged-event memory |
 | `--settle-timeout-ms` | `15000` | Wait for `agent_settled` during normal shutdown |
 
 Normal completion waits for `agent_settled` (aborting active work first when shutdown requested),
 collects state/messages, refreshes bounded workflow artifacts, writes redacted summary/events
-artifacts, emits `run_finalized`, waits for durable ack, then exits. Provider errors/unexpected Pi
-exits/timeouts/cancellation produce failed/cancelled outcomes with available redacted artifacts. An
+artifacts, emits `run_finalized`, waits for the durable acknowledgment carrying the canonical
+`acceptedOutcome`, rewrites `run-summary.json` from that accepted outcome with
+`attemptedOutcome`/`acceptedOutcome` metadata, logs it, and exits from it (`0` for accepted
+non-`failed`, `1` for accepted `failed`, missing/malformed/mismatched outcome, or timeout).
+Duplicate final retries return the same canonical accepted outcome; a reconnect with the pending
+final event (`lastAckedSequence` one below the persisted final sequence) may replay only that event
+idempotently. Upgrade control plane and runner together for this contract. Provider
+errors/unexpected Pi exits/timeouts/cancellation produce failed/cancelled outcomes with available
+redacted artifacts and are never normalized into success. An
 RPC `abort` stops agent work but leaves the session usable; OS/signal job cancellation produces
 `cancelled` and is distinct. Push/branch/PR creation is never automatic in the agent job; the
 trusted workflow stays read-only. For `factory_v1` hosted-publication runs, after candidate-bound
@@ -858,9 +865,12 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   tool finalizes `failed/checkpoint_unsafe_boundary`. Startup failure cleans up the child.
 - **Shutdown:** browser shutdown/CLI signals reject new prompts, close Pi stdin, wait grace/escalate
   SIGTERM/SIGKILL if needed, close sockets/server, and leave no Pi child. Remote finalization waits
-  for durable terminal-event ack (bounded) before exit; unacknowledged final event exits nonzero
-  and is covered by offline timeout. Artifact/key backups and retention maintenance require no
-  running browser.
+  for durable terminal-event acknowledgment carrying canonical `acceptedOutcome` (bounded), rewrites
+  `run-summary.json` from it, and exits from it; missing/malformed/mismatched/timeout or
+  accepted failure exits nonzero. A reconnect that still has the pending final event retries only
+  that event idempotently; unacknowledged/unreachable runs are covered by offline timeout. Upgrade
+  control plane and runner together for the final-outcome contract. Artifact/key backups and
+  retention maintenance require no running browser.
 
 ## Phase 3 dashboard, companion extension, and artifacts (preserved)
 

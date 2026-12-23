@@ -195,4 +195,84 @@ describe("bounded artifact manifest and redaction", () => {
     expect(tinySummary.summary.length).toBeLessThanOrEqual(8_000);
     expect(tinySummary.error.length).toBeLessThanOrEqual(2_000);
   });
+
+  it("records accepted and attempted outcome metadata in the summary with redaction", () => {
+    const root = join(tempDir(), "accepted-artifacts");
+    const secret = "accepted-secret-token-value-987";
+    const env = { MY_API_TOKEN: secret };
+    const runId = "run-accepted";
+    const attempted = {
+      runId,
+      status: "failed" as const,
+      reason: "workflow_incomplete",
+      summary: `attempted ${secret}`,
+      branch: null,
+      commit: null,
+      pullRequest: null,
+      error: `attempted error ${secret}`,
+      finishOption: "keep_branch" as const,
+      publicationReceipt: null,
+    };
+    const accepted = {
+      runId,
+      status: "completed" as const,
+      reason: "normal_completion",
+      summary: `accepted ${secret}`,
+      branch: "feature/demo",
+      commit: "a".repeat(40),
+      pullRequest: null,
+      error: null,
+      finishOption: "keep_branch" as const,
+      publicationReceipt: null,
+    };
+    const result = writeRunArtifacts({
+      artifactDir: root,
+      runId,
+      outcome: {
+        status: accepted.status,
+        reason: accepted.reason,
+        summary: accepted.summary,
+        branch: accepted.branch,
+        commit: accepted.commit,
+        pullRequest: accepted.pullRequest,
+        artifacts: [],
+        error: accepted.error,
+        finishOption: accepted.finishOption,
+        publicationReceipt: accepted.publicationReceipt,
+      },
+      snapshot: snapshot(),
+      events: [{ ...event(1, `event ${secret}`), runId }],
+      env,
+      attemptedOutcome: attempted,
+      acceptedOutcome: accepted,
+    });
+    const summaryText = readFileSync(result.summaryPath, "utf8");
+    expect(summaryText).not.toContain(secret);
+    expect(summaryText).toContain("[REDACTED]");
+    const summary = JSON.parse(summaryText) as Record<string, unknown>;
+    expect(summary).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+      branch: "feature/demo",
+      commit: "a".repeat(40),
+      publicationReceipt: null,
+      attemptedOutcome: {
+        runId,
+        status: "failed",
+        reason: "workflow_incomplete",
+        finishOption: "keep_branch",
+      },
+      acceptedOutcome: {
+        runId,
+        status: "completed",
+        reason: "normal_completion",
+        finishOption: "keep_branch",
+      },
+    });
+    const attemptSummary = (summary.attemptedOutcome as { summary: string }).summary;
+    expect(attemptSummary).toContain("[REDACTED]");
+    const acceptedSummary = (summary.acceptedOutcome as { summary: string }).summary;
+    expect(acceptedSummary).toContain("[REDACTED]");
+  });
 });

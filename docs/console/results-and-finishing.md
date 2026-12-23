@@ -41,15 +41,25 @@ Remote completion follows this sequence:
 1. Wait for `agent_settled`.
 2. Collect final state and messages.
 3. Refresh bounded workflow artifacts.
-4. Write redacted `run-summary.json` and `events.jsonl`.
+4. Write redacted `run-summary.json` and `events.jsonl` from the runner's attempted outcome.
 5. Emit `run_finalized` with the final status, reason, summary, branch, optional commit, safe
    pull-request reference, artifacts, error, message count, and session ID.
-6. Wait for the control plane's durable acknowledgement, bounded by `--final-ack-timeout-ms`
-   (default 15 seconds).
-7. Exit.
+6. The control plane normalizes the payload against durable host evidence (for example factory
+   gates, authorized verification exception, or verified publication receipt), persists the
+   canonical event/run result, and returns the canonical `acceptedOutcome` in the bounded
+   acknowledgment, within `--final-ack-timeout-ms` (default 15 seconds).
+7. Rewrite `run-summary.json` with the accepted outcome plus `attemptedOutcome`/`acceptedOutcome`
+   metadata (the original attempted finalization remains in `events.jsonl`), log the accepted
+   outcome, and exit based on it (`0` for accepted non-`failed`; `1` for accepted `failed`).
+8. Exit.
 
-If the final event is not acknowledged, the runner exits nonzero. The control plane's offline
-timeout can then finalize the run as `failed/runner_unreachable`.
+If the final event is missing a valid matching acknowledgment, has a malformed or mismatched
+outcome, or times out, the runner fails closed with exit `1`. After an uncertain acknowledgment, a
+reconnect within the same run/attempt that still has the final event pending retries only that
+event idempotently and receives the same canonical accepted outcome without duplicating terminal
+history. The control plane's offline timeout can still finalize an unreachable runner as
+`failed/runner_unreachable`. Control plane and runner releases carrying this final-outcome contract
+must be upgraded together.
 
 ## Artifacts
 
