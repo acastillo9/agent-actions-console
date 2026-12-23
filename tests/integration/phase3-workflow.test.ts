@@ -211,6 +211,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     writeFileSync(join(targetDir, "untracked-preserved.txt"), "keep this file\n");
     const headBefore = git(targetDir, ["rev-parse", "HEAD"]).trim();
     const artifactDir = join(tempDir, "artifacts");
+    const piArgvLog = join(tempDir, "fake-pi-argv.jsonl");
     cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
 
     const bridgeConfig = createBridgeConfig(
@@ -257,7 +258,7 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
     const runner = new RemoteRunner({
       bridgeConfig,
       remoteConfig,
-      env: {},
+      env: { FAKE_PI_ARGV_LOG: piArgvLog },
       onLog: () => undefined,
     });
     runner.start();
@@ -303,6 +304,14 @@ describe("Phase 3 full supervised workflow (fake Pi + real control plane/Postgre
         event.payload.status === "ready",
       { after: 0 },
     );
+    const launchedArgv = readFileSync(piArgvLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => (JSON.parse(line) as { argv: string[] }).argv);
+    expect(launchedArgv).toHaveLength(1);
+    const modelFlagIndex = launchedArgv[0]?.indexOf("--model") ?? -1;
+    expect(modelFlagIndex).toBeGreaterThanOrEqual(0);
+    expect(launchedArgv[0]?.[modelFlagIndex + 1]).toBe("fake-model");
 
     let dialogCounter = 0;
     const respondedTitles: string[] = [];

@@ -30,6 +30,19 @@ import { RemoteClient, type RemoteClientRegistrationInfo } from "./client.js";
 import { Outbox } from "./outbox.js";
 import type { RemoteRunnerConfig } from "./registration.js";
 
+/**
+ * The CLI parses --model as a remote registration field, not a local bridge
+ * flag. Apply that authoritative dispatched model to the bridge configuration
+ * so LocalRun passes it to the spawned Pi process via buildPiArgs().
+ */
+export function bridgeConfigWithRegistrationModel(
+  config: BridgeConfig,
+  model: string | undefined,
+): BridgeConfig {
+  if (model === undefined || model.length === 0) return config;
+  return { ...config, model };
+}
+
 export interface RemoteRunnerOptions {
   bridgeConfig: BridgeConfig;
   remoteConfig: RemoteRunnerConfig;
@@ -226,8 +239,12 @@ export class RemoteRunner {
       RUN_FINISH_PUBLISH_POLICY: publishSettings.envPolicy,
       RUN_FINISH_PUBLISH_ENABLED: publishSettings.enabled ? "true" : "false",
     };
+    const effectiveBridgeConfig = bridgeConfigWithRegistrationModel(
+      this.bridgeConfig,
+      this.remoteConfig.registration.model,
+    );
     const run = new LocalRun({
-      config: this.bridgeConfig,
+      config: effectiveBridgeConfig,
       runId: info.runId,
       env: piEnv,
       workflow: {
