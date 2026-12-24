@@ -1,0 +1,93 @@
+---
+title: Publication Runtime Fixes — Production Readiness Phase 1 Follow-up
+description: Control-plane git runtime dependency and runner session refresh on HTTP 401 for hosted publication candidate/bundle/checkpoint requests after the 15-minute session TTL.
+outline: deep
+---
+
+# Publication runtime fixes — Phase 1 follow-up
+
+**Date:** 2026-12-24  
+**Base release:** `e6f5abad54344c68f9fc915cdd9e4355193dbbdc`  
+**Scope:** Local source/tests/docs only. No deployment, paid model calls, Jira enablement, or
+GitHub/Jira mutations occurred for this fix; the VPC fix is redeployed in the following Phase 2
+step.
+
+## Reproduced production acceptance failures
+
+The Phase 3 hosted-publication acceptance run exposed two deterministic runtime defects:
+
+1. **Control-plane image missing `git`**
+   - After explicit candidate-bound approval and encrypted bundle upload, the fixed publisher
+     failed all 5 attempts with `internal_error: Publisher temporary Git repository setup failed:
+     git exited ENOENT` because `node:22.23.1-bookworm-slim` does not include `git`.
+   - `docker exec ... sh -c 'command -v git'` returned no binary; the Dockerfile never installed it.
+2. **Runner HTTP session token expires after 15 minutes with no refresh path**
+   - `RUNNER_SESSION_TTL_MS=900000`; a human-in-the-loop run registered at 14:29:58 UTC and its
+     session expired at 14:44:58 UTC. A cleanup/retry finish request at 14:49:54 UTC captured a
+     clean candidate but `runnerFetch`/`RemoteClient` did not recover from the server's
+     `401 UNAUTHORIZED`; the failure was only logged in runner output, no publication request row
+     appeared, and operator push approvals were correctly denied with `PUBLICATION_UNAVAILABLE`.
+   - The same path protects publication candidate/bundle/failure and checkpoint HTTP routes, so
+     any run longer than the session TTL could lose checkpoint/publication HTTP access.
+
+## Implemented fixes
+
+- **`Dockerfile`**: installs `git` (and `ca-certificates`) via apt before corepack/dependency
+  installation and removes apt lists; runtime remains non-root, read-only roots, cap-drop/all, and
+  no new privileges. The fixed publisher can create isolated temporary Git repositories inside the
+  control-plane container.
+- **`packages/runner-bridge/src/remote/client.ts`**: `RemoteClient.refreshSessionToken(timeoutMs)`
+  closes the active socket, forces a fresh auth-provider handshake (`authRetry`), waits for the
+  next `runner_registered.sessionToken`, shares one bounded refresh across concurrent callers,
+  rejects on stop/fatal/timeout, and keeps token rotation in memory only.
+- **`packages/runner-bridge/src/remote/runner.ts`**: `runnerFetch` sends the current session token;
+  on HTTP `401` it reuses a token already rotated by another request or calls
+  `refreshSessionToken` once, retries exactly once with the rotated token, and otherwise fails with
+  the bounded HTTP status/error. This covers publication candidate/bundle/failure and checkpoint
+  upload/download calls.
+
+## Tests added
+
+- `packages/runner-bridge/test/remote/client.test.ts`: forced-auth session refresh,
+  rotated token adoption, concurrent refresh sharing, and bounded auth-provider call count.
+- `packages/runner-bridge/test/remote/runner-session-refresh.test.ts`: expired-session HTTP `401`
+  on `/api/runner/publication/candidates` triggers one reconnect/rotation and one retry with the
+  new token, preserving the request body.
+
+## Release gate (Node 22.23.1, pnpm 11.5.3, PostgreSQL 18.7)
+
+Commands run in the Phase 1 gate order:
+
+- `pnpm lint` — **passed**
+- `pnpm typecheck` — **passed**
+- `pnpm test` — **passed** (71 files, 348 passed, 1 skipped; 349 total). Note: one
+  intermediate full-suite run hit a load-sensitive flake in the unrelated
+  `apps/control-plane/test/orchestration.test.ts` bootstrap timing check; that file passed
+  focused (9/9) and the final full-suite run passed all 71 files.
+- `pnpm build` — **passed**
+- `pnpm docs:test` — **passed** (VitePress build; 7 documentation preview browser tests + 1
+  dev-server regression test)
+- `pnpm test:integration` — **passed** (11 files, 47 tests)
+- `pnpm --filter @agent-actions-console/web test:e2e` — **passed** (5 Playwright specs)
+- `pnpm audit --prod` — **passed** (no known vulnerabilities)
+
+Container verification for the Dockerfile fix:
+
+- Built the image locally (`docker build -t aac-phase1-runtime-fix-check .`) and ran:
+  `docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt
+  no-new-privileges:true --user aac --entrypoint sh aac-phase1-runtime-fix-check:latest -c
+  'git --version && git init -q /tmp/publisher-git-check && git -C /tmp/publisher-git-check
+  status --porcelain'`
+- Result: `git version 2.39.5`, `GIT_PUBLISHER_TEMP_OK`; image config `User=aac`,
+  `Cmd=["node","apps/control-plane/dist/cli.js"]`.
+
+## Residual notes
+
+- The refresh path is bounded to one forced auth reconnect and one HTTP retry per request; if
+  auth refresh fails, the request fails visibly with HTTP 401/session refresh context rather than
+  silently stranding the candidate.
+- Runner-session TTL remains 15 minutes by default; long human-in-the-loop runs now rotate their
+  session token through a fresh OIDC/session handshake for HTTP operations without weakening
+  short-lived-token policy.
+- Existing production deployment acceptance evidence for the VPC release and any subsequent
+  Phase 3 rerun must be recorded separately after Phase 2 redeploy.

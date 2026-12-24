@@ -21,6 +21,7 @@ relevant checks against your own environment and credentials.
 | Plan 3 | Signed Jira Cloud ingress, authenticated current-issue policy, durable work-item identity/dedupe, capacity-aware dispatch queue/scheduler, Ready withdrawal, bounded JQL reconciliation, per-run workflow concurrency. | [Jira intake verification](/verification/jira-intake) |
 | Plan 4 | Transactional Jira lifecycle outbox, durable state-to-Jira mapping, safe transitions/comments with markers/idempotency, retry/dead-letter/admin retry, loop/withdrawal conflict policy, dry-run/staged rollout, console sync visibility, verified-PR-only In Review. | [Jira lifecycle sync verification](/verification/jira-software-factory) |
 | Readiness Phase 1 | Runner/control-plane final-outcome mismatch reproduction, authoritative accepted-outcome acknowledgment, duplicate/reconnect idempotency, negative factory/publication policy proofs, artifact/exit consistency. | [Terminal outcome consistency](/verification/terminal-outcome-consistency) |
+| Readiness Phase 1 runtime fixes | Hosted publication runtime prerequisites: `git` in the control-plane image and bounded runner-session refresh/retry on HTTP 401 for long human-in-the-loop runs. | [Publication runtime fixes](/verification/publication-runtime-fixes) |
 
 ## What the automated suites demonstrate
 

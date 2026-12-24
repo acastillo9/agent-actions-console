@@ -397,4 +397,82 @@ describe("remote runner client", () => {
     await waitFor(() => server.connections >= 2, 3_000, "half-open reconnect");
     expect(server.connections).toBeGreaterThanOrEqual(2);
   });
+
+  it("refreshes the runner session token with a forced auth reconnect and shares one refresh", async () => {
+    const runId = randomUUID();
+    const wss = new WebSocketServer({
+      host: "127.0.0.1",
+      port: 0,
+      path: "/runner",
+    });
+    await new Promise<void>((resolveListen, reject) => {
+      wss.once("listening", () => resolveListen());
+      wss.once("error", reject);
+    });
+    const address = wss.address();
+    if (address === null || typeof address === "string") throw new Error("no address");
+    const url = `ws://127.0.0.1:${address.port}/runner`;
+    cleanups.push(async () => {
+      for (const socket of wss.clients) socket.terminate();
+      await new Promise<void>((resolveClose) => wss.close(() => resolveClose()));
+    });
+    let connections = 0;
+    const authHeaders: Array<string | undefined> = [];
+    wss.on("connection", (socket, request) => {
+      connections += 1;
+      const connection = connections;
+      authHeaders.push(request.headers.authorization);
+      socket.on("error", () => undefined);
+      socket.on("message", (data) => {
+        const frame = JSON.parse(data.toString()) as RunnerToControlFrame;
+        if (frame.type !== "runner_register") return;
+        socket.send(
+          JSON.stringify({
+            protocolVersion: PROTOCOL_VERSION,
+            type: "runner_registered",
+            runId,
+            lastPersistedSequence: 0,
+            heartbeatIntervalMs: 1_000,
+            sessionToken: `aac_rs_refresh_${connection}_${"0".repeat(32)}`,
+          } satisfies ControlToRunnerFrame),
+        );
+      });
+    });
+    const authCalls: boolean[] = [];
+    const errors: string[] = [];
+    const client = new RemoteClient({
+      url,
+      authProvider: async (forceRefresh) => {
+        authCalls.push(forceRefresh);
+        return `oidc-token-${authCalls.length}`;
+      },
+      registration,
+      outbox: new Outbox(),
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 20,
+      onRegistered: () => undefined,
+      onCommand: () => undefined,
+      onError: (message) => errors.push(message),
+      onFatalError: (error) => errors.push(`${error.code}:${error.message}`),
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    try {
+      await waitFor(() => client.isRegistered, 2_000, "initial registration");
+    } catch (error) {
+      throw new Error(`${(error as Error).message}; errors=${errors.join("|")}; authCalls=${authCalls.join(",")}; connections=${connections}`);
+    }
+    expect(client.getSessionToken()).toBe("aac_rs_refresh_1_00000000000000000000000000000000");
+
+    const [first, second] = await Promise.all([
+      client.refreshSessionToken(2_000),
+      client.refreshSessionToken(2_000),
+    ]);
+    expect(first).toBe("aac_rs_refresh_2_00000000000000000000000000000000");
+    expect(second).toBe("aac_rs_refresh_2_00000000000000000000000000000000");
+    expect(client.getSessionToken()).toBe("aac_rs_refresh_2_00000000000000000000000000000000");
+    expect(authCalls).toEqual([false, true]);
+    expect(authHeaders).toEqual(["Bearer oidc-token-1", "Bearer oidc-token-2"]);
+    expect(connections).toBe(2);
+  });
 });

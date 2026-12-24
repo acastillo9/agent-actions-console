@@ -344,11 +344,14 @@ flowchart LR
   validation (secrets never CLI flags/URLs), control-plane run id, workflow ref/SHA, optional
   awaiting-human timeout (default 30m), deadline (default 325m), keeping strict URL/TLS/size
   checks. `remote/client.ts` uses session token reconnects, refreshes via a fresh OIDC token on
-  401 with one bounded retry, stores received session token in memory only, exposes
-  resume descriptor/registration info, and handles frame/outbox limits.
+  401 with one bounded retry, and exposes `refreshSessionToken()` to close/reconnect once for
+  expired HTTP credentials while sharing concurrent refreshes; stores received session token in
+  memory only, exposes resume descriptor/registration info, and handles frame/outbox limits.
 - `remote/runner.ts` wires auth provider, checkpoint upload/download over runner-session-
   authenticated HTTPS, resume descriptor/lineage/version metadata, deadline/awaiting-human
-  lifecycle options, and checkpointed finalization. `checkpoint.ts` implements bounded read-only
+  lifecycle options, and checkpointed finalization. Runner-session-authenticated HTTP calls
+  (publication candidate/bundle/failure and checkpoints) retry once after HTTP 401 by refreshing
+  the session token via forced auth reconnect; failures surface instead of being log-only. `checkpoint.ts` implements bounded read-only
   capture (session JSONL inside configured session dir, Git bundle for committed changes using
   HEAD prerequisite, binary working patch, base64 JSON untracked archive with safe path/symlink/
   size limits) and restore (repository remote/identity/HEAD/clean-workspace checks, branch/conflict
@@ -695,7 +698,7 @@ filter/rollout badge/admin retry"] --> State
 ## Deployment and source layout
 
 ```text
-Dockerfile                  Node 22.23.1 single-node control-plane image (non-root runtime)
+Dockerfile                  Node 22.23.1 + git single-node control-plane image (non-root runtime)
 docker-compose.yml          control-plane + PostgreSQL 18.7 + Caddy TLS proxy + volumes
 deploy/Caddyfile            HTTPS/WSS reverse proxy with security headers
 deploy/env.production.example  required/optional production env template (no real secrets)

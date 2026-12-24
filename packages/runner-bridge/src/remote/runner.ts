@@ -539,25 +539,19 @@ export class RemoteRunner {
     if (token === undefined || token.length === 0) {
       throw new Error("Runner session is not established");
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
-    let response: Response;
-    try {
-      response = await fetch(`${this.remoteConfig.controlPlaneUrl}${path}`, {
-        ...init,
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${token}`,
-          ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
-          ...(init.headers ?? {}),
-        },
-        signal: controller.signal,
-      });
-    } catch {
-      throw new Error("Control-plane request failed");
-    } finally {
-      clearTimeout(timer);
+    let response = await this.sendRunnerFetch(path, init, timeoutMs, token);
+    if (response.status === 401) {
+      let refreshed = this.client.getSessionToken();
+      if (refreshed === undefined || refreshed === token) {
+        try {
+          refreshed = await this.client.refreshSessionToken(
+            Math.min(Math.max(timeoutMs, 1_000), 15_000),
+          );
+        } catch {
+          throw new Error("Control-plane request failed (HTTP 401; runner session refresh failed)");
+        }
+      }
+      response = await this.sendRunnerFetch(path, init, timeoutMs, refreshed);
     }
     if (!response.ok) {
       let code = "";
@@ -573,6 +567,33 @@ export class RemoteRunner {
       return await response.json();
     } catch {
       throw new Error("Control-plane response was invalid JSON");
+    }
+  }
+
+  private async sendRunnerFetch(
+    path: string,
+    init: RequestInit,
+    timeoutMs: number,
+    token: string,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      return await fetch(`${this.remoteConfig.controlPlaneUrl}${path}`, {
+        ...init,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+          ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(init.headers ?? {}),
+        },
+        signal: controller.signal,
+      });
+    } catch {
+      throw new Error("Control-plane request failed");
+    } finally {
+      clearTimeout(timer);
     }
   }
 

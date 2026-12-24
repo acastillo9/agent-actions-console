@@ -96,6 +96,12 @@ export class RemoteClient {
   private opening = false;
   private sessionToken: string | null = null;
   private authRetry = false;
+  private sessionRefresh: {
+    promise: Promise<string>;
+    resolve: (token: string) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -128,6 +134,107 @@ export class RemoteClient {
 
   getSessionToken(): string | undefined {
     return this.sessionToken ?? undefined;
+  }
+
+  /**
+   * Refreshes short-lived runner session credentials after an HTTP 401.
+   * Closes the active socket, forces a fresh auth-provider handshake, and
+   * resolves with the rotated session token from the next runner_registered
+   * frame. Concurrent callers share one bounded refresh.
+   */
+  refreshSessionToken(timeoutMs = 15_000): Promise<string> {
+    if (this.sessionRefresh !== null) return this.sessionRefresh.promise;
+    if (!this.running || this.fatalStop) {
+      return Promise.reject(new Error("Runner client is not connected"));
+    }
+    if (this.options.authProvider === undefined && this.options.token === undefined) {
+      return Promise.reject(new Error("Runner session refresh is unavailable"));
+    }
+    let resolveRefresh!: (token: string) => void;
+    let rejectRefresh!: (error: Error) => void;
+    const promise = new Promise<string>((resolve, reject) => {
+      resolveRefresh = resolve;
+      rejectRefresh = reject;
+    });
+    const timer = setTimeout(() => {
+      if (this.sessionRefresh?.promise !== promise) return;
+      this.sessionRefresh = null;
+      rejectRefresh(new Error("Runner session refresh timed out"));
+    }, Math.max(1, timeoutMs));
+    timer.unref?.();
+    this.sessionRefresh = {
+      promise,
+      resolve: resolveRefresh,
+      reject: rejectRefresh,
+      timer,
+    };
+    this.authRetry = true;
+    this.sessionToken = null;
+    this.registered = false;
+    this.stopHeartbeat();
+    this.sentAt.clear();
+    this.clearReconnectTimer();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const ws = this.ws;
+    this.ws = null;
+    const reconnect = (): void => {
+      if (!this.running || this.fatalStop) return;
+      this.open();
+    };
+    if (ws && ws.readyState !== WebSocket.CLOSED) {
+      let closed = false;
+      let forceClose: ReturnType<typeof setTimeout> | null = null;
+      const onClose = (): void => {
+        if (closed) return;
+        closed = true;
+        if (forceClose !== null) clearTimeout(forceClose);
+        reconnect();
+      };
+      // Existing socket listeners ignore events because this.ws is now null.
+      ws.once("close", onClose);
+      forceClose = setTimeout(() => {
+        if (!closed) {
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore.
+          }
+        }
+      }, 1_000);
+      forceClose.unref?.();
+      try {
+        ws.close(1000, "runner session refresh");
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore.
+        }
+      }
+    } else {
+      const startTimer = setTimeout(reconnect, 0);
+      startTimer.unref?.();
+    }
+    return promise;
+  }
+
+  private resolveSessionRefresh(token: string): void {
+    const pending = this.sessionRefresh;
+    if (pending === null) return;
+    clearTimeout(pending.timer);
+    this.sessionRefresh = null;
+    pending.resolve(token);
+  }
+
+  private rejectSessionRefresh(message: string): void {
+    const pending = this.sessionRefresh;
+    if (pending === null) return;
+    clearTimeout(pending.timer);
+    this.sessionRefresh = null;
+    pending.reject(new Error(message));
   }
 
   /**
@@ -204,6 +311,7 @@ export class RemoteClient {
     this.registered = false;
     this.sessionToken = null;
     this.authRetry = false;
+    this.rejectSessionRefresh("Runner client stopped");
     this.failFinalOutcomeIfPending("stopped");
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
@@ -407,6 +515,7 @@ export class RemoteClient {
         this.authRetry = false;
         if (frame.sessionToken !== undefined) {
           this.sessionToken = frame.sessionToken;
+          this.resolveSessionRefresh(frame.sessionToken);
         }
         this.reconnectAttempt = 0;
         this.heartbeatIntervalMs = Math.max(20, frame.heartbeatIntervalMs);
@@ -572,6 +681,7 @@ export class RemoteClient {
     this.running = false;
     this.clearReconnectTimer();
     this.stopHeartbeat();
+    this.rejectSessionRefresh("Runner connection failed");
     this.failFinalOutcomeIfPending("fatal");
     if (this.fatalNotified) return;
     this.fatalNotified = true;

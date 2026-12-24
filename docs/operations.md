@@ -197,7 +197,7 @@ tokens, keys, and database URLs.
 | `RUN_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` / `WORK_ITEM_RETENTION_DAYS` | `30` / `365` / `365` | Ended runs/events/commands/checkpoints/artifact blobs; append-only audit metadata; inactive Jira work items/closed dispatch requests (active preserved) |
 | `PERMISSION_CACHE_TTL_MS` | `60000` | Removed repository access denied within bound; max `300000` |
 | `SESSION_TTL_MS` / `OAUTH_STATE_TTL_MS` | 12h / 10m | Browser session and single-use OAuth state lifetimes |
-| `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Short-lived OIDC-exchanged runner sessions and finalization revocation grace |
+| `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Short-lived OIDC-exchanged runner sessions and finalization revocation grace; runner HTTP calls (publication candidate/bundle/failure, checkpoints) refresh via one bounded reconnect/OIDC rotation and retry on HTTP 401 |
 | `DISPATCH_TIMEOUT_MS` | `600000` | Pending GitHub-dispatched run missing its runner -> `failed/dispatch_timeout`; control-plane Jira queue wait is not counted |
 | `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency/rate limits |
 | `MAX_OPERATOR_MESSAGES_PER_WINDOW` / `MAX_RUNNER_FRAMES_PER_WINDOW` / `RATE_LIMIT_WINDOW_MS` | `120` / `300` / `1000` | Per-connection flood protection |
@@ -226,8 +226,10 @@ tokens, keys, and database URLs.
   reviewed workflow identity, run id/attempt and workflow SHA binding; `subject` accepts both
   legacy `repo:owner/name:ref:...` and immutable-ID `repo:owner@ownerId/name@repoId:ref:...`
   formats. Valid OIDC is exchanged for a short-lived bound runner session token; reconnect uses
-  that token (with one fresh OIDC refresh on 401). Session tokens are revoked on finalization with
-  bounded grace. OIDC/session tokens never enter history/audit/browser responses. Cross-repository
+  that token (with one fresh OIDC refresh on 401); runner-session-authenticated HTTP calls
+  (publication candidate/bundle/failure and checkpoints) also refresh/reconnect once with a fresh
+  OIDC/session and retry on HTTP 401 instead of failing silently after the 15-minute TTL. Session
+  tokens are revoked on finalization with bounded grace. OIDC/session tokens never enter history/audit/browser responses. Cross-repository
   target registration additionally requires a recorded one-time checkout grant matching the target,
   ref, run, and workflow attempt.
 - **GitHub App (central dispatch, target metadata/checkout, cancel):** Configure a GitHub App
@@ -548,8 +550,9 @@ endpoints; restore/download follow the same boundary.
   failure reports. Bundle bytes live only in the encrypted artifact store under
   `publications/<requestId>/candidate.bundle`; browser/API/event/audit/artifact metadata never
   include bundle bytes, storage keys, or tokens. Artifacts are removed by run/artifact retention.
-- **Fixed publisher/recovery:** the control-plane worker validates the bundle without executing
-  repository code/hooks (isolated temp Git config/home/empty hooks, fixed argv `shell:false`, base
+- **Fixed publisher:** the control-plane image includes `git` for the fixed publisher; the
+  publisher validates the bundle without executing repository code/hooks (isolated temp Git
+  config/home/empty hooks, fixed argv `shell:false`, base
   fetched from the configured/derived remote, bundle verify/ancestry/tree/diff/hash checks,
   `.github/workflows/**` denied), pushes only `refs/heads/<feature>` (no force/tags/deletion/base/
   arbitrary remote), reuses a same-head remote branch on retry, fails `remote_conflict` on a
