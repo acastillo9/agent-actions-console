@@ -475,6 +475,17 @@ export class RemoteClient {
       this.registered = false;
       this.stopHeartbeat();
       if (
+        (status === 408 || status === 429 || (status >= 500 && status <= 599)) &&
+        this.running &&
+        !this.fatalStop
+      ) {
+        // A restarting local proxy/control plane can briefly return 502/503/504
+        // during the WebSocket upgrade. Retry with bounded backoff instead of
+        // terminating the runner and stranding the live Pi process.
+        this.scheduleReconnect();
+        return;
+      }
+      if (
         status === 401 &&
         !this.authRetry &&
         (this.options.authProvider !== undefined || this.options.token !== undefined)

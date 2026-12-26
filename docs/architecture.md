@@ -344,9 +344,11 @@ flowchart LR
   validation (secrets never CLI flags/URLs), control-plane run id, workflow ref/SHA, optional
   awaiting-human timeout (default 30m), deadline (default 325m), keeping strict URL/TLS/size
   checks. `remote/client.ts` uses session token reconnects, refreshes via a fresh OIDC token on
-  401 with one bounded retry, and exposes `refreshSessionToken()` to close/reconnect once for
-  expired HTTP credentials while sharing concurrent refreshes; stores received session token in
-  memory only, exposes resume descriptor/registration info, and handles frame/outbox limits.
+  401 with one bounded retry, retries transient WebSocket handshake 408/429/5xx responses (for
+  example proxy 502 during a controlled control-plane restart) with bounded reconnect backoff,
+  exposes `refreshSessionToken()` to close/reconnect once for expired HTTP credentials while
+  sharing concurrent refreshes; stores received session token in memory only, exposes resume
+  descriptor/registration info, and handles frame/outbox limits.
 - `remote/runner.ts` wires auth provider, checkpoint upload/download over runner-session-
   authenticated HTTPS, resume descriptor/lineage/version metadata, deadline/awaiting-human
   lifecycle options, and checkpointed finalization. Runner-session-authenticated HTTP calls

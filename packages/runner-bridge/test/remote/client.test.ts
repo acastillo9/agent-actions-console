@@ -475,4 +475,53 @@ describe("remote runner client", () => {
     expect(authHeaders).toEqual(["Bearer oidc-token-1", "Bearer oidc-token-2"]);
     expect(connections).toBe(2);
   });
+
+  it("retries transient 502/503/504 handshake failures during a restart instead of failing fatally", async () => {
+    const runId = randomUUID();
+    let rejectRemaining = 2;
+    const rejected: number[] = [];
+    const server = await startFakeServer({
+      rejectStatus: () => {
+        if (rejectRemaining <= 0) return undefined;
+        rejectRemaining -= 1;
+        rejected.push(502);
+        return 502;
+      },
+      onConnection: (socket) => {
+        socket.on("message", (data) => {
+          const frame = JSON.parse(data.toString()) as RunnerToControlFrame;
+          if (frame.type === "runner_register") {
+            socket.send(
+              JSON.stringify({
+                protocolVersion: PROTOCOL_VERSION,
+                type: "runner_registered",
+                runId,
+                lastPersistedSequence: 0,
+                heartbeatIntervalMs: 1_000,
+                sessionToken: `aac_rs_transient_${"0".repeat(32)}`,
+              } satisfies ControlToRunnerFrame),
+            );
+          }
+        });
+      },
+    });
+    const fatalErrors: RemoteClientFatalError[] = [];
+    const client = new RemoteClient({
+      url: server.url,
+      token: TOKEN,
+      registration,
+      outbox: new Outbox(),
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 20,
+      onRegistered: () => undefined,
+      onCommand: () => undefined,
+      onFatalError: (error) => fatalErrors.push(error),
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => client.isRegistered, 2_000, "reconnect after transient 502");
+    expect(rejected).toEqual([502, 502]);
+    expect(fatalErrors).toEqual([]);
+    expect(client.getSessionToken()).toBe(`aac_rs_transient_${"0".repeat(32)}`);
+  });
 });
