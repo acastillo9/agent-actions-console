@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -59,6 +59,11 @@ interface GitResult {
 }
 
 const GIT_PATH = process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
+// Executable helper is baked into the image/repository; /tmp stays noexec in
+// production so Git can never execute an askpass script written there.
+const PUBLISHER_ASKPASS_PATH = fileURLToPath(
+  new URL("../../scripts/publisher-askpass.sh", import.meta.url),
+);
 
 function hashBytes(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex");
@@ -160,13 +165,7 @@ export class FixedPublisher {
     let askpassPath: string | null = null;
     let effectiveToken: string | null = null;
     if (/^https:\/\//i.test(remoteUrl) && token !== null && token.length > 0) {
-      askpassPath = join(rootDir, "askpass.sh");
-      writeFileSync(
-        askpassPath,
-        '#!/bin/sh\ncase "$1" in\n  *sername*) printf "%s" "x-access-token" ;;\n  *) printf "%s" "$AAC_PUBLISHER_TOKEN" ;;\nesac\n',
-        { mode: 0o700 },
-      );
-      chmodSync(askpassPath, 0o700);
+      askpassPath = PUBLISHER_ASKPASS_PATH;
       effectiveToken = token;
     }
     return {

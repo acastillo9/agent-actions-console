@@ -14,7 +14,7 @@ step.
 
 ## Reproduced production acceptance failures
 
-The Phase 3 hosted-publication acceptance run exposed two deterministic runtime defects:
+The Phase 3 hosted-publication acceptance runs exposed three deterministic runtime defects:
 
 1. **Control-plane image missing `git`**
    - After explicit candidate-bound approval and encrypted bundle upload, the fixed publisher
@@ -29,6 +29,13 @@ The Phase 3 hosted-publication acceptance run exposed two deterministic runtime 
      appeared, and operator push approvals were correctly denied with `PUBLICATION_UNAVAILABLE`.
    - The same path protects publication candidate/bundle/failure and checkpoint HTTP routes, so
      any run longer than the session TTL could lose checkpoint/publication HTTP access.
+3. **Publisher askpass helper written to `noexec` `/tmp`**
+   - After the `git` image fix, approval and encrypted bundle upload succeeded, but the publisher
+     failed `base_unavailable` fetching the approved base commit. The composer mounts `/tmp` as
+     `tmpfs (rw,nosuid,nodev,noexec)`; `FixedPublisher` wrote `askpass.sh` inside its temp dir and
+     Git failed with `fatal: cannot exec '.../askpass.sh': Permission denied` on HTTPS fetch.
+   - A temporary VPC diagnostic using the installed Publisher App confirmed API/repo permissions
+     and an installation token were correct, then reproduced the askpass exec denial.
 
 ## Implemented fixes
 
@@ -36,6 +43,12 @@ The Phase 3 hosted-publication acceptance run exposed two deterministic runtime 
   installation and removes apt lists; runtime remains non-root, read-only roots, cap-drop/all, and
   no new privileges. The fixed publisher can create isolated temporary Git repositories inside the
   control-plane container.
+- **`Dockerfile` + `apps/control-plane/scripts/publisher-askpass.sh`**: adds a static executable
+  askpass helper under `/app`, chmod `0755` in the image, so HTTPS Git prompts read
+  `AAC_PUBLISHER_TOKEN` from child env and never depend on executing files from `noexec` `/tmp`.
+- **`apps/control-plane/src/publication/publisher.ts`**: `createTempContext` uses the baked
+  `publisher-askpass.sh` path for HTTPS remotes instead of writing an executable askpass script in
+  the temporary directory.
 - **`packages/runner-bridge/src/remote/client.ts`**: `RemoteClient.refreshSessionToken(timeoutMs)`
   closes the active socket, forces a fresh auth-provider handshake (`authRetry`), waits for the
   next `runner_registered.sessionToken`, shares one bounded refresh across concurrent callers,
@@ -53,17 +66,22 @@ The Phase 3 hosted-publication acceptance run exposed two deterministic runtime 
 - `packages/runner-bridge/test/remote/runner-session-refresh.test.ts`: expired-session HTTP `401`
   on `/api/runner/publication/candidates` triggers one reconnect/rotation and one retry with the
   new token, preserving the request body.
+- `apps/control-plane/test/publisher-askpass.test.ts`: baked askpass helper is executable, answers
+  username/password prompts from `AAC_PUBLISHER_TOKEN`, and contains no embedded GitHub token.
+- `tests/static/dockerfile.test.ts`: static Dockerfile check requires `git` install and executable
+  askpass helper setup.
 
 ## Release gate (Node 22.23.1, pnpm 11.5.3, PostgreSQL 18.7)
 
-Commands run in the Phase 1 gate order:
+Commands run in the Phase 1 gate order (after the `git`/runner-session fixes, then repeated after
+the `/tmp noexec` askpass fix):
 
 - `pnpm lint` — **passed**
 - `pnpm typecheck` — **passed**
-- `pnpm test` — **passed** (71 files, 348 passed, 1 skipped; 349 total). Note: one
-  intermediate full-suite run hit a load-sensitive flake in the unrelated
+- `pnpm test` — **passed** (final run: 72 files, 349 passed, 1 skipped; 350 total). Note: one
+  earlier intermediate full-suite run hit a load-sensitive flake in the unrelated
   `apps/control-plane/test/orchestration.test.ts` bootstrap timing check; that file passed
-  focused (9/9) and the final full-suite run passed all 71 files.
+  focused (9/9) and both subsequent full-suite runs passed.
 - `pnpm build` — **passed**
 - `pnpm docs:test` — **passed** (VitePress build; 7 documentation preview browser tests + 1
   dev-server regression test)
@@ -71,15 +89,19 @@ Commands run in the Phase 1 gate order:
 - `pnpm --filter @agent-actions-console/web test:e2e` — **passed** (5 Playwright specs)
 - `pnpm audit --prod` — **passed** (no known vulnerabilities)
 
-Container verification for the Dockerfile fix:
+Container verification for the Dockerfile fixes:
 
-- Built the image locally (`docker build -t aac-phase1-runtime-fix-check .`) and ran:
+- Built the image locally (`docker build -t aac-phase1-runtime-fix-check .` and after the
+  askpass fix `aac-phase1-askpass-fix-check`) and ran:
   `docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt
-  no-new-privileges:true --user aac --entrypoint sh aac-phase1-runtime-fix-check:latest -c
-  'git --version && git init -q /tmp/publisher-git-check && git -C /tmp/publisher-git-check
-  status --porcelain'`
+  no-new-privileges:true --user aac --entrypoint sh <image> -c 'git --version && git init -q
+  /tmp/publisher-git-check ...'`
 - Result: `git version 2.39.5`, `GIT_PUBLISHER_TEMP_OK`; image config `User=aac`,
   `Cmd=["node","apps/control-plane/dist/cli.js"]`.
+- Final askpass image check confirmed
+  `/app/apps/control-plane/scripts/publisher-askpass.sh` is mode `0755`, executable by `aac`,
+  answers username/password prompts only from `AAC_PUBLISHER_TOKEN` (test env),
+  `ASKPASS_IN_IMAGE_OK`, while production `/tmp` remains `rw,nosuid,nodev,noexec`.
 
 ## Residual notes
 

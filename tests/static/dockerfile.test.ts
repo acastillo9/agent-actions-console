@@ -11,6 +11,9 @@ describe("production control-plane image", () => {
       /apt-get install -y --no-install-recommends[^\n]*\bgit\b[^\n]*ca-certificates/,
     );
     expect(dockerfile).toContain("rm -rf /var/lib/apt/lists/*");
+    expect(dockerfile).toContain(
+      "chmod 0755 /app/apps/control-plane/scripts/publisher-askpass.sh",
+    );
     expect(dockerfile).toMatch(/^USER aac$/m);
     expect(dockerfile).toContain("NODE_ENV=production");
     expect(dockerfile).toContain('CMD ["node", "apps/control-plane/dist/cli.js"]');

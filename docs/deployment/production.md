@@ -76,9 +76,10 @@ docker compose --env-file .env.production ps
 What starts:
 
 - `postgres` on the private `internal` network with a health check and persistent `pgdata` volume.
-- `control-plane` built from the local Dockerfile (Node 22.23.1 plus `git` required by the fixed
-  publisher's isolated temp repositories), with a read-only root filesystem, dropped capabilities,
-  tmpfs `/tmp`, and the private `artifacts` volume. It waits for PostgreSQL health.
+- `control-plane` built from the local Dockerfile (Node 22.23.1 plus `git` and a baked executable
+  Publisher askpass helper, required by the fixed publisher's isolated temp repositories), with a
+  read-only root filesystem, dropped capabilities, tmpfs `/tmp` (kept `noexec`), and the private
+  `artifacts` volume. It waits for PostgreSQL health.
 - `caddy` publishing ports 80/443, obtaining TLS certificates, adding HSTS and security headers, and
   proxying to `control-plane:4320`.
 

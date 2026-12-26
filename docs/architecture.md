@@ -698,7 +698,7 @@ filter/rollout badge/admin retry"] --> State
 ## Deployment and source layout
 
 ```text
-Dockerfile                  Node 22.23.1 + git single-node control-plane image (non-root runtime)
+Dockerfile                  Node 22.23.1 + git image with baked executable publisher askpass helper (non-root runtime)
 docker-compose.yml          control-plane + PostgreSQL 18.7 + Caddy TLS proxy + volumes
 deploy/Caddyfile            HTTPS/WSS reverse proxy with security headers
 deploy/env.production.example  required/optional production env template (no real secrets)

@@ -550,7 +550,9 @@ endpoints; restore/download follow the same boundary.
   failure reports. Bundle bytes live only in the encrypted artifact store under
   `publications/<requestId>/candidate.bundle`; browser/API/event/audit/artifact metadata never
   include bundle bytes, storage keys, or tokens. Artifacts are removed by run/artifact retention.
-- **Fixed publisher:** the control-plane image includes `git` for the fixed publisher; the
+- **Fixed publisher:** the control-plane image includes `git` and a static executable
+  `apps/control-plane/scripts/publisher-askpass.sh` helper; `/tmp` remains `noexec` in production
+  and no askpass script is written to temp storage. The
   publisher validates the bundle without executing repository code/hooks (isolated temp Git
   config/home/empty hooks, fixed argv `shell:false`, base
   fetched from the configured/derived remote, bundle verify/ancestry/tree/diff/hash checks,

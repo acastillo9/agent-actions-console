@@ -14,7 +14,8 @@ COPY apps ./apps
 
 RUN pnpm install --frozen-lockfile && pnpm build
 
-RUN useradd --system --uid 10001 --create-home aac \
+RUN chmod 0755 /app/apps/control-plane/scripts/publisher-askpass.sh \
+  && useradd --system --uid 10001 --create-home aac \
   && mkdir -p /var/lib/aac/artifacts \
   && chown -R aac:aac /app /var/lib/aac
 
