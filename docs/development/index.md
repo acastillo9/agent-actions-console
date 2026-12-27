@@ -71,7 +71,7 @@ See [Documentation site](/development/documentation).
 | `apps/web/` | React + Vite console: run list/detail, local console, conversation, composer, dialogs, workflow views, checkpoint/resume, history client, socket, reducer, Playwright e2e. |
 | `.github/workflows/superpowers-agent.yml` | Trusted `workflow_dispatch` runner job with read-only contents and OIDC. |
 | `scripts/ci/` | Pinned Pi/Superpowers installer. |
-| `scripts/ops/` | Backup/restore scripts. |
+| `scripts/ops/` | Scheduled backup/retention/monitor/alert, guarded restore, and disposable drill scripts. |
 | `tests/fixtures/` | Fake Pi, target repo, dialog extension, fake GitHub API/JWKS/App server, e2e fixtures. |
 | `tests/integration/` | Real bridge/control-plane/runner integration, security, and resume tests with PostgreSQL. |
 | `tests/static/` | Workflow and installer security checks. |

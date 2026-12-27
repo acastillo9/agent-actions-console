@@ -4,7 +4,7 @@ description: Production deployment, configuration, remote runner mode, checkpoin
 outline: deep
 ---
 
-# Operations — Phases 1–4
+# Operations — Phases 1–5
 
 Phase 1 provides a loopback-only bridge for supervising Pi + Superpowers. Phase 2 adds a private
 PostgreSQL-backed control plane and outbound runner relay for `workflow_dispatch` GitHub Actions
@@ -18,10 +18,15 @@ boundary cross-run checkpoint/resume. Plan 4 adds signed Jira intake/lifecycle s
 through a transactional PostgreSQL outbox, configured status/transition policy, bounded
 metadata-only comments with deterministic markers, retry/dead-letter visibility and admin retry,
 loop prevention, dry-run/staged rollout, and console sync visibility; only independently verified
-GitHub publication receipts move issues to In Review (never auto-merge or Done). Production is a
-**containerized single-node** deployment behind TLS; shared Phase 2 tokens remain only for
-local/test mode and are rejected in production. See
-[Jira software factory verification](/verification/jira-software-factory).
+GitHub publication receipts move issues to In Review (never auto-merge or Done). Phase 5 adds
+scheduled paired backups, monitored retention, encrypted off-host copy support, content-free
+operational monitoring, disposable restore/key-rotation drills, and documented ownership,
+RPO/RTO, disable/rollback, and accepted single-node limits. Production is a **containerized
+single-node** deployment behind TLS; shared Phase 2 tokens remain only for local/test mode and are
+rejected in production. See
+[Jira software factory verification](/verification/jira-software-factory),
+[Phase 5 production operations verification](/verification/phase-5), and the
+[backup, retention, and rotation runbook](/deployment/backup-and-retention).
 The owner decisions and threat model are in [threat-model.md](threat-model.md).
 
 ## Requirements
@@ -262,18 +267,32 @@ tokens, keys, and database URLs.
 
 ### Backups, restore, retention, and key/credential rotation
 
-- **Backup:** `scripts/ops/backup.sh [dir]` requires Compose variables and writes
-  `database.dump` (`pg_dump -Fc`), `artifacts.tgz` (encrypted artifact volume), and `manifest.txt`
-  with mode `0600` inside a `0700` directory. Back up PostgreSQL and the artifact volume together;
-  store backups privately. The encrypted artifact blobs still require the encryption key ring.
-- **Restore:** `scripts/ops/restore.sh <backup-dir>` stops control-plane/Caddy, restores
-  PostgreSQL with `pg_restore`, replaces the artifact volume contents in a temporary one-shot
-  container, and restarts services. Verify `/readyz`, repository authorization, run history,
-  checkpoint metadata/artifact decryption, and audit rows before admitting operators. The
-  automated Phase 4 drill performs `pg_dump`/`pg_restore` into a fresh disposable database, copies
-  the encrypted artifact tree, and verifies run/events/audit and artifact decryption.
-- **Retention cleanup:** Run `node apps/control-plane/dist/cli.js --retention-cleanup` in the
-  control plane environment/container on a schedule (for example daily). It deletes ended runs,
+- **Backup:** `scripts/ops/backup.sh [dir]` requires Compose variables (or the host
+  `.env.production`) and atomically writes `database.dump` (`pg_dump -Fc`), `artifacts.tgz`
+  (encrypted artifact volume), and `manifest.txt` with SHA-256 hashes/counts, mode `0600` inside a
+  `0700` directory; `scripts/ops/verify-backup.sh` verifies modes/hashes/dump/archive readability.
+  The scheduled production job is the single systemd user timer
+  `agent-actions-console-backup.timer` (daily `03:30` UTC; see
+  [backup, retention, and rotation](/deployment/backup-and-retention)). The encrypted artifact
+  blobs still require the external secret-manager key ring; off-host copy is implemented but
+  currently disabled for the owner-accepted local-only interim (exit criterion BLOCKED).
+- **Restore:** Validation and drills use `scripts/ops/restore-drill.sh [backup-dir]` on isolated
+  disposable resources (separate project/volumes/loopback port, separate DB/session credentials,
+  dummy GitHub keys with dead loopback endpoints, Jira/publishing disabled, original artifact key
+  ring only for decryption), measuring restore-to-ready and validating schema counts, auth
+  denials, artifact decryption, disposable key rotation, cleanup, and production unchanged.
+  Production `scripts/ops/restore.sh <backup-dir>` is guarded by `RESTORE_LIVE_CONFIRM=YES` and an
+  explicit approved maintenance plan, uses the host proxy overlay/`console-ingress` when present
+  (never starting base Compose Caddy on ports 80/443), stops only console services, restores
+  PostgreSQL/artifact volume, and restarts only console services. Verify `/readyz`, repository
+  authorization, run history, checkpoint metadata/artifact decryption, and audit rows before
+  admitting operators. Never restore over production without separate approval.
+- **Retention cleanup:** Scheduled daily by `scripts/ops/scheduled-retention.sh` via the single
+  systemd user timer `agent-actions-console-retention.timer` (`04:30` UTC) with bounded timeout,
+  JSON/cutoff validation, successful `retention_cleanup` audit-row check, append-only audit trigger
+  update-denial check, active-run/work-item preservation, and failure alerting. Manual run:
+  `node apps/control-plane/dist/cli.js --retention-cleanup` in the control plane
+  environment/container. It deletes ended runs,
   events, commands, checkpoint rows, publication request/artifact/receipt metadata (cascading with
   the run), and encrypted artifact blobs (checkpoint + `publications/<requestId>/candidate.bundle`)
   older than `RUN_RETENTION_DAYS` (default 30; active runs with no `ended_at` are never deleted),
@@ -300,8 +319,82 @@ tokens, keys, and database URLs.
   bound/on re-check. Suspected runner compromise -> finalization/offline/cancel revokes bound runner
   sessions; rotate the workflow environment/OIDC audience if policy changes. Suspected model or
   GitHub App credential compromise -> rotate `PI_AUTH_JSON`/App private key/OAuth secret in
-  secrets storage, update repo/App settings, redeploy, and audit access. Disposable drill evidence
-  covers session revocation, PostgreSQL restore, and key-rotation read/write behavior.
+  secrets storage, update repo/App settings, redeploy, and audit access. Also rotate Publisher App,
+  Jira webhook/API token, and off-host SSH/passphrase credentials using the table in
+  [backup, retention, and rotation](/deployment/backup-and-retention#credential-and-session-revocation).
+  Disposable drill evidence covers session revocation, PostgreSQL restore, artifact decryption,
+  and key-rotation read/write behavior. Never rotate production credentials or remove old keys as
+  part of a drill; require a separate explicit maintenance plan.
+
+## Phase 5 production operations, monitoring, and rollback
+
+### Selected production topology
+
+```
+Internet HTTPS/WSS
+  -> Cloudflare edge TLS
+  -> Cloudflare Tunnel "vps-console" (console.acastillo.dev -> http://127.0.0.1:4330)
+  -> console-ingress Caddy container (loopback 127.0.0.1:4330 -> 8080; security headers;
+     read_only, cap_drop ALL, no-new-privileges)
+  -> control-plane:4320 on private Compose network (127.0.0.1:4320 direct listener)
+  -> PostgreSQL 18.7 private network/volume + encrypted artifact volume
+```
+
+The repository base Compose `caddy` service is **not** started; no competing Caddy binds host
+ports 80/443. Unrelated host applications (`budget-api`, its `caddy`/`nginx`, networks/volumes)
+must remain untouched. Host-local overlay/details are recorded in
+`/opt/agent-actions-console/.local/console-ingress/README.md`. PostgreSQL is not published on a host
+port.
+
+### Release/update and rollback (console-owned services only)
+
+1. Confirm no active runs/work items that should not be interrupted; take a pre-change backup:
+   `systemctl --user start agent-actions-console-backup.service` (or
+   `scripts/ops/backup.sh /opt/agent-actions-console/backups/agent-actions-console/<UTC>`), verify
+   with `scripts/ops/verify-backup.sh`.
+2. Update the checkout `/opt/agent-actions-console` to the approved commit.
+3. Build/recreate only the console control plane:
+   `docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml build control-plane`
+   then
+   `docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml up -d --no-deps --force-recreate control-plane`.
+   Never run an unqualified `up` (it would start base Caddy on 80/443).
+4. Verify loopback `http://127.0.0.1:4330/healthz` and `/readyz`, public
+   `https://console.acastillo.dev/healthz` and `/readyz`, auth denial on `/api/runs`, rollout flags,
+   and that `budget-api`/shared Caddy/nginx remain up and unchanged.
+5. Refresh the approved operations baseline (`scripts/ops/install-user-units.sh`, which also
+   verifies exactly one backup timer) and monitor state.
+6. Rollback: tag the known-good image as a rollback tag before release; to roll back, retag it to
+   `agent-actions-console-control-plane:local` and recreate only `control-plane` with
+   `up -d --no-deps --no-build control-plane` using the same overlay/env commands, then verify
+   health/readiness/auth. Do not restore the database automatically or roll back migrations except
+   under a separate approved maintenance plan.
+
+### Schedules, ownership, and recovery objectives
+
+- **Scheduled jobs (systemd user units, host/user `acastillo`):** one backup timer daily `03:30` UTC,
+  one retention timer daily `04:30` UTC, one monitor timer every 15 minutes; all logs in user
+  journald plus sanitized private state/log files. The unrelated `tasks-assistant`/`kandev` cron at
+  `03:15` is preserved; no duplicate console cron exists. Full details and commands are in
+  [backup, retention, and rotation](/deployment/backup-and-retention).
+- **Ownership/objectives:** alert/on-call owner `acastillo9`; RPO 24 hours; RTO 4 hours.
+  Single-node/no HA; no multi-region failover. Artifact key ring is owner-attested in an external
+  secret manager separately from backups; off-host backup copy and real external alert-channel
+  delivery are owner-deferred local-only interim items (exit criteria BLOCKED, follow-up target
+  2027-01-10). Do not paste credentials in chat or commit them.
+- **Monitoring:** content-free checks and alert payloads only (no issue/objective/session/secret
+  content) covering health/readiness, container restart/drift, disk/inodes, PostgreSQL/artifact
+  storage, backup/off-host/retention age/failure, dispatch/runner, publication stuck/failure, Jira
+  queue/retries/dead letters/In Review lag, and auth denial anomalies. Alert response table is in
+  [backup, retention, and rotation](/deployment/backup-and-retention#monitoring-and-alerts).
+- **Disable/rollback without data loss:** stop/disable only console timers
+  (`systemctl --user disable --now agent-actions-console-{backup,retention,monitor}.timer`) or use
+  application rollback flags (`PUBLISHING_ENABLED=false`, `JIRA_ENABLED=false`,
+  `JIRA_SYNC_MODE=disabled`) under approval; never delete data, restore over production, rotate
+  production credentials, or remove old keys automatically. Restore a prior schedule only after
+  confirming exactly one job will exist.
+- **Maintenance windows:** schedule production credential rotation, database restore, or
+  integration enablement only under a separate explicit approved maintenance plan; routine Phase 5
+  drills run only on disposable isolated resources with external Jira/GitHub writes disabled.
 
 ## Local development/test mode (not production)
 

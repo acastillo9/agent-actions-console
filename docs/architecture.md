@@ -704,8 +704,18 @@ Dockerfile                  Node 22.23.1 + git image with baked executable publi
 docker-compose.yml          control-plane + PostgreSQL 18.7 + Caddy TLS proxy + volumes
 deploy/Caddyfile            HTTPS/WSS reverse proxy with security headers
 deploy/env.production.example  required/optional production env template (no real secrets)
-scripts/ops/backup.sh       pg_dump + encrypted artifact volume backup
-scripts/ops/restore.sh      restore into a disposable/recovered single-node deployment
+deploy/ops.env.example      host-only operations config template (0600 outside repo; no secrets)
+deploy/systemd/user/        single backup/retention/monitor timers + alert-on-failure service
+scripts/ops/backup.sh       pg_dump + encrypted artifact volume paired backup (atomic/verified manifest)
+scripts/ops/verify-backup.sh  private modes, manifest hashes, pg_restore TOC, artifact archive checks
+scripts/ops/scheduled-backup.sh  one daily paired backup + optional encrypted off-host copy + prune + alert
+scripts/ops/offhost-copy.sh encrypted archive copy/checksum/remote-retention via SSH (configurable)
+scripts/ops/scheduled-retention.sh  bounded --retention-cleanup with JSON/cutoff/audit/active checks
+scripts/ops/monitor.sh      content-free health/drift/storage/backup/dispatch/publication/Jira/auth monitor
+scripts/ops/alert.sh        content-free local/webhook/ntfy/slack/discord alerts with cooldown/recovery
+scripts/ops/restore.sh      guarded live restore using host overlay/console-only services; never a drill
+scripts/ops/restore-drill.sh  isolated disposable restore + artifact decrypt + key-rotation drill
+scripts/ops/install-user-units.sh  installs console-only user timers, checks no duplicate cron, baseline
 apps/web/                   React dashboard: RunList/NewRun/RunDetail, HTTP history client, socket,
                             reducer, RunResult, CheckpointCard, Phase 3 workflow components,
                             preserved local Phase 1 console, Playwright e2e
@@ -722,7 +732,7 @@ packages/pi-extension/      Companion Pi extension: phase/verification reporting
                             dialogs, context injection, finish/cleanup safety guard
 .github/workflows/          Trusted workflow_dispatch runner job (read-only, id-token: write)
 scripts/ci/                 Pinned Pi/Superpowers installer
-scripts/ops/                Backup/restore operations scripts
+scripts/ops/                Scheduled backup/retention/monitor/alert, guarded restore, and disposable drill scripts
 tests/fixtures/             fake-pi.ts scenarios, disposable repo, dialog extension, fake GitHub API,
                             fake Jira API, CP/Phase 3/Jira e2e fixtures
 tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume + publication

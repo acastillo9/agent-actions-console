@@ -1,12 +1,12 @@
 ---
 title: Verification Evidence
-description: Phase 1–4 acceptance reports, test coverage, drills, and known verification limits.
+description: Phase 1–5 acceptance reports, test coverage, drills, and known verification limits.
 outline: deep
 ---
 
 # Verification evidence
 
-The Phase 1–4 reports record implementation and acceptance evidence for the project. They are
+The Phase 1–5 reports record implementation and acceptance evidence for the project. They are
 historical evidence and reproduction notes, **not** guarantees for your deployment. Repeat the
 relevant checks against your own environment and credentials.
 
@@ -22,6 +22,7 @@ relevant checks against your own environment and credentials.
 | Plan 4 | Transactional Jira lifecycle outbox, durable state-to-Jira mapping, safe transitions/comments with markers/idempotency, retry/dead-letter/admin retry, loop/withdrawal conflict policy, dry-run/staged rollout, console sync visibility, verified-PR-only In Review. | [Jira lifecycle sync verification](/verification/jira-software-factory) |
 | Readiness Phase 1 | Runner/control-plane final-outcome mismatch reproduction, authoritative accepted-outcome acknowledgment, duplicate/reconnect idempotency, negative factory/publication policy proofs, artifact/exit consistency. | [Terminal outcome consistency](/verification/terminal-outcome-consistency) |
 | Readiness Phase 1 runtime fixes | Hosted publication runtime prerequisites: `git` in the control-plane image and bounded runner-session refresh/retry on HTTP 401 for long human-in-the-loop runs. | [Publication runtime fixes](/verification/publication-runtime-fixes) |
+| Readiness Phase 5 | Production operations: single monitored backup/retention schedules, verified paired generations, encrypted off-host copy support (owner-deferred local-only interim), content-free monitoring/alerts (owner-deferred external channel), disposable restore/artifact-decryption/key-rotation drill, RPO/RTO, runbooks, and accepted limits. | [Phase 5 production operations](/verification/phase-5) |
 
 ## What the automated suites demonstrate
 

@@ -146,12 +146,26 @@ Use a disposable allowlisted repository and run:
 
 Before admitting operators:
 
-- Configure scheduled [retention cleanup](/deployment/backup-and-retention#retention-cleanup).
-- Schedule and test [backups and restore](/deployment/backup-and-retention).
+- Install one console-owned backup timer and one retention timer and run the
+  [Phase 5 operations validation](/verification/phase-5): copy
+  `deploy/ops.env.example` to `/home/acastillo/.config/agent-actions-console/ops.env` (`0600`,
+  outside the repo), populate non-secret thresholds and host-only alert/off-host settings privately,
+  then run `scripts/ops/install-user-units.sh` and verify
+  `systemctl --user list-timers --all` shows exactly one backup timer, one retention timer, and
+  one monitor timer. Do not add duplicate cron jobs.
+- Configure and verify [backups, off-host copy, restore drills, retention, key rotation, and
+  alerts](/deployment/backup-and-retention). Keep the artifact encryption key ring in the approved
+  external secret manager separately from backups and retain previous keys for the full artifact
+  retention window; never paste credentials/keys into chat or commit them.
+- Confirm the selected ingress topology in the host runbook (for example Cloudflare Tunnel to a
+  loopback-only `console-ingress` Caddy container, without starting base Compose Caddy on host ports
+  80/443) and preserve unrelated host applications.
 - Decide who is in `APPROVER_GITHUB_LOGINS` and `ADMIN_GITHUB_LOGINS`.
-- Protect the artifact volume, `.env.production`, backups, and the encryption key ring.
+- Protect the artifact volume, `.env.production`, host-side operations config, backups, and the
+  encryption key ring; set modes `0600`/`0700` and restrict host access.
 - Restrict network access to the host and review GitHub App installation scope.
-- Establish a key-rotation and credential-revocation procedure.
+- Establish a key-rotation and credential-revocation procedure and confirm the alert owner,
+  RPO/RTO, and maintenance-window approval process.
 
 ## Updating the deployment
 

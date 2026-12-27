@@ -56,8 +56,13 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   `workflow_dispatch` job (`contents: read`, `id-token: write`, no static runner token) and pinned
   Pi/Superpowers installer.
 - `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`, `deploy/env.production.example`,
-  `scripts/ops/{backup,restore}.sh` — reference containerized single-node deployment, TLS proxy,
-  env template, backup/restore runbook scripts.
+  `deploy/ops.env.example`, `deploy/systemd/user/agent-actions-console-*.{service,timer}`,
+  `scripts/ops/{backup,verify-backup,offhost-copy,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units}.sh`
+  — reference containerized single-node deployment, TLS proxy, env/ops templates, single
+  backup/retention/monitor user timers, content-free alerts, guarded restore, and disposable
+  restore/key-rotation drill scripts. Phase 5 evidence is
+  `docs/verification/phase-5.md`; runtime off-host copy and real external alert delivery are
+  owner-deferred local-only interim items pending follow-up.
 - `tests/fixtures/` — executable fake Pi (`fake-pi.ts` with session JSONL + hostile/safe-boundary
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
   (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario

@@ -142,7 +142,15 @@ See [Configuration](/reference/configuration) for every environment variable.
 |---|---|
 | `scripts/prepare-superpowers.sh` | Clone/check out pinned Superpowers into `.local/checkouts/superpowers`. |
 | `scripts/ci/install-agent-resources.sh` | Install pinned Pi 1.10.0 and Superpowers 7.1.0 into a local prefix with verification. |
-| `scripts/ops/backup.sh [dir]` | Back up PostgreSQL and the encrypted artifact volume. |
-| `scripts/ops/restore.sh <dir>` | Restore a backup into the single-node stack. |
+| `scripts/ops/backup.sh [dir]` | Atomically create and verify one paired PostgreSQL + encrypted artifact generation (`pg_dump`/artifact archive/manifest with hashes/counts). |
+| `scripts/ops/verify-backup.sh <dir>` | Check private modes, manifest hashes, `pg_restore` dump readability, and artifact archive readability. |
+| `scripts/ops/scheduled-backup.sh` | Single scheduled backup job: create/verify, optional encrypted off-host copy, local prune, state, failure alert. |
+| `scripts/ops/offhost-copy.sh <dir>` | Encrypt a verified generation with GPG AES-256 and copy/checksum/retain over key-only SSH when enabled. |
+| `scripts/ops/scheduled-retention.sh` | Bounded `--retention-cleanup` with JSON/cutoff/audit-row/append-only/active-preservation verification and alerting. |
+| `scripts/ops/monitor.sh` | Content-free operational monitoring and alert/recovery dispatch. |
+| `scripts/ops/alert.sh` | Content-free local/webhook/ntfy/slack/discord alerts with cooldown and recovery (`self-test` supported). |
+| `scripts/ops/restore.sh <dir>` | Guarded live restore (`RESTORE_LIVE_CONFIRM=YES`) using host overlay/console services; not for drills. |
+| `scripts/ops/restore-drill.sh [dir]` | Isolated disposable restore, artifact decryption, and key-rotation drill with cleanup and measured RTO/RPO context. |
+| `scripts/ops/install-user-units.sh` | Install console-owned systemd user units, verify one backup timer/no duplicate cron, write approved baseline. |
 | `pnpm live:smoke` | Opt-in paid live smoke with real Pi and browser. |
 | `pnpm live:phase3` | Opt-in paid Phase 3 design-to-PR acceptance against a disposable repository. |

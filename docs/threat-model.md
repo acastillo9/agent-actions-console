@@ -337,6 +337,21 @@ flowchart LR
   verified-publication linkage retained during that period), and audit rows after 365 days by
   default via an authenticated/maintenance cleanup path. Backups cover PostgreSQL and the encrypted
   artifact volume; restore and key rotation are documented/drilled.
+- Host operations (Phase 5): console-owned systemd user oneshot services/timers run one paired
+  backup (`03:30` UTC), one retention cleanup (`04:30` UTC), and a 15-minute content-free monitor.
+  Host-side `ops.env` (`0600`, outside the repository) holds non-secret thresholds and private
+  alert/off-host configuration; credentials never appear in repository files, command line, or
+  logs. The artifact encryption key ring is owner-attested in an external secret manager separately
+  from backups and retained as active/previous keys for the full artifact retention window.
+  Off-host copy encrypts each verified generation (GPG AES-256, passphrase file separate from
+  backups and vaulted) and sends it over key-only SSH with remote checksum verification and scoped
+  retention; this is currently disabled for an owner-accepted local-only interim (exit criterion
+  BLOCKED, follow-up target 2027-01-10). Alert payloads contain fixed check IDs/counts/ages/codes
+  only—no issue/objective/session/actor/credential content; external notifier delivery is likewise
+  owner-deferred local-only interim (BLOCKED) while sanitized local alerts/journal remain active.
+  Restore and key-rotation validation use isolated disposable projects with separate volumes,
+  credentials, loopback-only ports, dummy GitHub credentials/dead loopback endpoints, and Jira/
+  publishing disabled; production restore is separately approval-gated and never automatic.
 - Redaction is required at both the runner and control plane (configured secret values from
   environment/secrets plus common patterns: GitHub/OpenAI-style tokens, bearer/Authorization/cookie
   headers, JWTs, runner session tokens, private-key blocks). It is best-effort and **not complete
@@ -382,7 +397,7 @@ flowchart LR
 | Jira outbox replay/duplicate/backward state, false In Review, loop, or unsafe/secret-bearing Jira writes | Transactional trigger-enqueued monotonic desired state/version; deterministic dedupe keys/payload hashes; newest state supersedes pending/stale operations; verified correlated publication receipt only for In Review; bounded metadata-only marker comments with read-before-create; current-state-before-retry, configured/unique transitions, no forced invalid transitions/status creation; bounded concurrency/leases/backoff/Retry-After/dead-letter/admin retry; service-account and automation-status loop exclusion; Jira outage does not mutate authoritative run/publication state; staged dry-run/disabled/enabled rollout and fail-closed production targets; payload cleanup retention | `packages/protocol` mapping unit tests; `apps/control-plane/test/jira-sync.test.ts` config/client/mapping/role tests; `tests/integration/jira-lifecycle.test.ts` full To Do→Ready→factory→verified PR→In Review, uncertain transition/comment retry, stale op superseding, Retry-After/permanent-vs-retry/dead-letter/admin retry, dry-run/disabled/restart recovery, withdrawal/cancel/checkpoint/keep-branch/failure/unverified/publication-failure negatives, service-account loops, secret/content scans; Playwright Jira UI/OAuth-role/admin-retry spec |
 | Leaked secrets in logs/history/artifacts | Runner + control-plane redaction of configured values and patterns; bounded previews; encrypted checkpoint/session artifacts; no env streaming; redacted audit; no OIDC/session/cookie values in responses | Canary tests across event/tool/error/output/artifact paths, checkpoint encryption-at-rest test, log audit |
 | Long waits / deadline / GitHub termination | Deadline below 6h with reserve, inactivity and awaiting-human timeouts, non-approval timeout, safe-boundary checkpoint at agent_settled, no auto-approve, destructive failure if unsafe | Deterministic deadline/timeout tests, active tool/dialog/unsettled cannot checkpoint, cleanup/no orphan tests |
-| Backup corruption / credential rotation | Encrypted store key from secrets, hash/size/version/repo verification on restore, pg_dump + artifact volume backup procedure, key rotation/revocation docs, disposable restore/rotation drills | Compose/config validation, restore/retention/rotation tests and drill evidence in `docs/verification/phase-4.md` |
+| Backup corruption / credential rotation | Encrypted store key from external secrets, hash/size/version/repo verification on restore, atomic verified paired backup with private modes/manifest counts, single scheduled backup/retention jobs with failure alerts, disposable restore/rotation drill with isolated resources/integrations disabled, key rotation/revocation docs, host-only `0600` ops config, external-vault key-ring attestation; off-host copy encryption/SSH support ready but deferred local-only interim (BLOCKED) | Compose/config validation, restore/retention/rotation tests, Phase 4 drill evidence, and Phase 5 `docs/verification/phase-5.md` (verified generation/retention/audit row/append-only check, disposable restore counts/artifact decrypt/key rotation/cleanup, content-free alert capture, local-only owner exception) |
 
 ## Out of scope / residual risks to accept
 
