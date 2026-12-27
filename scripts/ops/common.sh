@@ -2,6 +2,8 @@
 # Shared helpers for Agent Actions Console host operations scripts.
 # Never print environment values, credentials, tokens, or key material.
 
+umask 077
+
 ac_timestamp() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
