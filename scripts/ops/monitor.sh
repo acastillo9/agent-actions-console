@@ -101,7 +101,7 @@ PUBLISHING_ENABLED="$(jq -r '.rollout.publishingEnabled // false' "${TMP}/rollou
 
 # --- Console schedule uniqueness/activity ------------------------------------
 if command -v systemctl >/dev/null 2>&1; then
-  backup_timers_enabled="$(systemctl --user list-unit-files --state=enabled --no-pager 2>/dev/null | grep -E 'agent-actions-console-.*backup.*\.timer' | wc -l | tr -d '[:space:]')"
+  backup_timers_enabled="$(systemctl --user list-unit-files --state=enabled --no-pager 2>/dev/null | { grep -E 'agent-actions-console-.*backup.*\.timer' || true; } | wc -l | tr -d '[:space:]')"
   retention_active="$(systemctl --user is-active agent-actions-console-retention.timer 2>/dev/null || true)"
   monitor_active="$(systemctl --user is-active agent-actions-console-monitor.timer 2>/dev/null || true)"
   backup_active="$(systemctl --user is-active agent-actions-console-backup.timer 2>/dev/null || true)"

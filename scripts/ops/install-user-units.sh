@@ -33,7 +33,9 @@ if [ -d "$UNIT_SRC" ]; then
     exit 1
   fi
   mkdir -p -m 700 "$STATE" "$STATE/logs"
-  ac_ensure_dir "$UNIT_DST"
+  if [ ! -d "$UNIT_DST" ]; then
+    mkdir -p -m 700 "$UNIT_DST"
+  fi
   # Copy only console-owned units.
   shopt -s nullglob
   units=("$UNIT_SRC"/agent-actions-console-*.service "$UNIT_SRC"/agent-actions-console-*.timer)
@@ -46,13 +48,11 @@ if [ -d "$UNIT_SRC" ]; then
   done
   shopt -u nullglob
   systemctl --user daemon-reload
-  # Ensure only one console backup timer can be enabled.
-  enabled_backup_timers="$(systemctl --user list-unit-files --state=enabled --no-pager 2>/dev/null | grep -E 'agent-actions-console-.*backup.*\.timer' | wc -l | tr -d '[:space:]')"
   systemctl --user enable --now \
     agent-actions-console-backup.timer \
     agent-actions-console-retention.timer \
     agent-actions-console-monitor.timer
-  enabled_backup_timers="$(systemctl --user list-unit-files --state=enabled --no-pager 2>/dev/null | grep -E 'agent-actions-console-.*backup.*\.timer' | wc -l | tr -d '[:space:]')"
+  enabled_backup_timers="$(systemctl --user list-unit-files --state=enabled --no-pager 2>/dev/null | { grep -E 'agent-actions-console-.*backup.*\.timer' || true; } | wc -l | tr -d '[:space:]')"
   if [ "$enabled_backup_timers" != "1" ]; then
     ac_log ERROR "install-units: expected exactly one enabled console backup timer"
     exit 1
