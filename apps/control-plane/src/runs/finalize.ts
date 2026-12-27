@@ -178,8 +178,10 @@ export async function finalizeOfflineRun(
       status: ControlRunStatus;
       runner_connection_id: string | null;
       ended_at: Date | string | null;
+      cancel_requested_at: Date | string | null;
     }>(
-      "SELECT latest_sequence, status, runner_connection_id, ended_at FROM runs WHERE id = $1 FOR UPDATE",
+      `SELECT latest_sequence, status, runner_connection_id, ended_at, cancel_requested_at
+       FROM runs WHERE id = $1 FOR UPDATE`,
       [runId],
     );
     const run = runResult.rows[0];
@@ -187,14 +189,17 @@ export async function finalizeOfflineRun(
     if (run.ended_at !== null || run.runner_connection_id !== null) {
       return { event: null };
     }
+    const cancelled = run.cancel_requested_at !== null;
     const event = makeRunFinalizedEvent(runId, run.latest_sequence + 1, {
-      status: "failed",
-      reason: "runner_unreachable",
-      summary: null,
+      status: cancelled ? "cancelled" : "failed",
+      reason: cancelled ? "cancelled" : "runner_unreachable",
+      summary: cancelled
+        ? "Run was cancelled by an operator before the runner finalized."
+        : null,
       branch: null,
       pullRequest: null,
       artifacts: [],
-      error: errorMessage,
+      error: cancelled ? null : errorMessage,
     });
     await events.appendInTransaction(client, runId, event, maxEventBytes);
     await applyRunEventInTransaction(client, runId, event);

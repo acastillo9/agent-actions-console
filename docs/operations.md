@@ -388,8 +388,9 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   OIDC exchange and durable high-water resync, redelivering only unpersisted events/unfinished
   commands. One active runner writer is allowed per run attempt; there is no implicit takeover.
   Finalization/cancellation revokes bound runner sessions with bounded grace; finished runs reject
-  late registrations. Offline timeout finalizes `failed/runner_unreachable`; browser dispatch timeout
-  finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
+  late registrations. Offline timeout finalizes `failed/runner_unreachable`, unless an operator
+  cancellation was requested, in which case it finalizes `cancelled/cancelled`; browser dispatch
+  timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
 - Operator reconnect with `resume` replays durable history after the cursor, buffers live
   broadcasts until replay completes, deduplicates overlaps, and closes slow/non-resuming clients
   with 1013 at configured bounds. Closing an operator never aborts Pi. Control-plane restart
@@ -852,8 +853,9 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   connects close with 1013; reconnecting resumes.
 - **Control plane/network loss:** Pi continues; bounded runner outbox retries/resyncs on reconnect
   using session/OIDC auth. Repeated failures back off with jitter. If the runner cannot report for
-  `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane marks `failed/runner_unreachable`, revokes runner
-  sessions, and rejects late runner connections. A control-plane restart preserves PostgreSQL state,
+  `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane marks `failed/runner_unreachable` (or
+  `cancelled/cancelled` when an operator cancellation was requested), revokes runner sessions, and
+  rejects late runner connections. A control-plane restart preserves PostgreSQL state,
   encrypted artifact store, sessions (hashes), audit, and checkpoints; operator replay works.
 - **Pi crash:** pending Pi requests reject (`PI_UNAVAILABLE`/`PI_PROCESS_EXIT`),
   `process_exit(expected:false)` is logged, state becomes `failed`, remote lifecycle finalizes

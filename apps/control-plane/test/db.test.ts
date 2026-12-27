@@ -359,6 +359,42 @@ describe("control plane PostgreSQL schema and repositories", () => {
     });
   });
 
+  it("finalizes offline runs as cancelled when operator cancellation was requested", async () => {
+    const db = await setup();
+    const runs = new RunsRepository(db.pool);
+    const events = new EventsRepository(db.pool);
+    const run = await runs.create(runInput());
+    const stateEvent = event(run.id, 1, "run_state", readyState());
+    await withTransaction(db.pool, async (client) => {
+      await events.appendInTransaction(client, run.id, stateEvent, 1_000_000);
+      await applyRunEventInTransaction(client, run.id, stateEvent);
+    });
+    await runs.markRunnerConnected(run.id, "conn-1");
+    await runs.markRunnerDisconnected(run.id, "conn-1");
+    await runs.markCancelRequested(run.id);
+    const finalized = await finalizeOfflineRun(
+      db.pool,
+      events,
+      run.id,
+      1_000_000,
+      "Runner offline after cancellation",
+    );
+    expect(finalized.event?.type).toBe("run_finalized");
+    if (finalized.event?.type === "run_finalized") {
+      expect(finalized.event.payload.status).toBe("cancelled");
+      expect(finalized.event.payload.reason).toBe("cancelled");
+      expect(finalized.event.payload.error).toBeNull();
+      expect(finalized.event.payload.summary).toContain("cancelled");
+    }
+    const finalRun = await runs.findById(run.id);
+    expect(finalRun?.status).toBe("cancelled");
+    expect(finalRun?.cancelRequestedAt).not.toBeNull();
+    expect(finalRun?.endedAt).not.toBeNull();
+    expect(await finalizeOfflineRun(db.pool, events, run.id, 1_000_000, "again")).toEqual({
+      event: null,
+    });
+  });
+
   it("deduplicates command ids by request hash and records completion", async () => {
     const db = await setup();
     const runs = new RunsRepository(db.pool);
