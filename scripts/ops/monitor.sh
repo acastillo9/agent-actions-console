@@ -71,7 +71,7 @@ int_ge() { [ "$1" -ge "$2" ]; }
 
 http_json_check() {
   local name="$1" url="$2" expr="$3" body="${TMP}/${1}.json" code
-  code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$url" 2>/dev/null || printf '000')"
+  code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$url" 2>/dev/null)" || code="000"
   if [ "$code" = "200" ] && jq -e "$expr" "$body" >/dev/null 2>&1; then
     record_ok "$name" "HTTP 200"
     return 0

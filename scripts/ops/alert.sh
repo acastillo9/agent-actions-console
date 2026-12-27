@@ -97,11 +97,11 @@ deliver() {
       -X POST -H "Content-Type: text/plain" \
       -H "Title: Agent Actions Console ${severity}" \
       -H "Priority: ${priority}" \
-      --data-binary @"$body" "$url" 2>/dev/null || printf '000')"
+      --data-binary @"$body" "$url" 2>/dev/null)" || http_code="000"
   else
     http_code="$(curl -sS --max-time 10 --retry 2 --retry-delay 1 -o /dev/null -w '%{http_code}' \
       -X POST -H "Content-Type: application/json" \
-      --data-binary @"$body" "$url" 2>/dev/null || printf '000')"
+      --data-binary @"$body" "$url" 2>/dev/null)" || http_code="000"
   fi
 
   if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
