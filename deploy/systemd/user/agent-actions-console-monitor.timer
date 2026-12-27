@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Agent Actions Console operations monitor every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=30s
+Persistent=false
+Unit=agent-actions-console-monitor.service
+
+[Install]
+WantedBy=timers.target

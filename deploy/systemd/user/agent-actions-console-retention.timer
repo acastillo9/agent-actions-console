@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Agent Actions Console retention cleanup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+RandomizedDelaySec=300
+AccuracySec=1min
+Persistent=true
+Unit=agent-actions-console-retention.service
+
+[Install]
+WantedBy=timers.target

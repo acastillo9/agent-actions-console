@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent Actions Console daily retention cleanup
+OnFailure=agent-actions-console-alert.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/agent-actions-console
+EnvironmentFile=-/home/acastillo/.config/agent-actions-console/ops.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/agent-actions-console/scripts/ops/scheduled-retention.sh
+TimeoutStartSec=1200

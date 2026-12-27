@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Agent Actions Console paired backup (single schedule)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=300
+AccuracySec=1min
+Persistent=true
+Unit=agent-actions-console-backup.service
+
+[Install]
+WantedBy=timers.target

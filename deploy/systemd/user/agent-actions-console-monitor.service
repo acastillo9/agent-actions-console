@@ -1,0 +1,10 @@
+[Unit]
+Description=Agent Actions Console content-free operations monitor
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/agent-actions-console
+EnvironmentFile=-/home/acastillo/.config/agent-actions-console/ops.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/agent-actions-console/scripts/ops/monitor.sh
+TimeoutStartSec=180

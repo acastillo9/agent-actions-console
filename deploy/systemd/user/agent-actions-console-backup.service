@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Actions Console nightly paired backup
+OnFailure=agent-actions-console-alert.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/agent-actions-console
+EnvironmentFile=-/home/acastillo/.config/agent-actions-console/ops.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/agent-actions-console/scripts/ops/scheduled-backup.sh
+TimeoutStartSec=1500
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
