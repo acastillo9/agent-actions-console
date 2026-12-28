@@ -26,16 +26,29 @@ flowchart TB
   CP -->|"Outbound HTTPS"| GitHub["GitHub OAuth / API / Actions"]
 ```
 
+**Selected production topology (validated on the single-node host):**
+
+```mermaid
+flowchart TB
+  Internet["Operators and GitHub Actions runners"] -->|"HTTPS / WSS"| CF["Cloudflare edge TLS / Tunnel"]
+  CF -->|"http://127.0.0.1:4330"| Ingress["console-ingress Caddy (loopback only)"]
+  Ingress -->|"control-plane:4320 (private network)"| CP["Control plane container"]
+  CP --> PG[("PostgreSQL 18.7 volume")]
+  CP --> Artifacts[("Encrypted artifact volume")]
+  CP -->|"Outbound HTTPS"| GitHub["GitHub OAuth / API / Actions"]
+```
+
 | Component | Reference implementation | Notes |
 |---|---|---|
-| TLS proxy | Caddy 2.10.2 Alpine | Terminates HTTPS/WSS, adds security headers, proxies only to the control plane. |
-| Control plane | `Dockerfile` image, Node 22.23.1 | Non-root, read-only root filesystem, dropped capabilities, tmpfs `/tmp`. |
-| Database | PostgreSQL 18.7 | Private network, persistent volume, health check. |
+| TLS/ingress | Base Compose `caddy` 2.10.2 Alpine **or** selected production `console-ingress` behind Cloudflare Tunnel | Reference Caddy exposes host 80/443; selected production uses loopback `127.0.0.1:4330 -> 8080` and **does not start base Caddy** on a shared-proxy host. Both add security headers and proxy only to the control plane. Sanitized templates: `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`, `deploy/cloudflare-tunnel.example.yml`. |
+| Control plane | `Dockerfile` image, Node 22.23.1 | Non-root, read-only root filesystem, dropped capabilities, tmpfs `/tmp`. Published only on loopback `127.0.0.1:4320` on the selected production host. |
+| Database | PostgreSQL 18.7 | Private network, persistent volume, health check; not published on a host port. |
 | Artifacts | Private named volume at `/var/lib/aac/artifacts` | Application-level AES-256-GCM encrypted blobs. |
-| Configuration | `.env.production` + Compose variables | Mode `0600`, never committed. |
+| Configuration | `.env.production` + Compose `--env-file` | Mode `0600`, never committed. Host-only `ops.env` lives outside the repo at `/home/acastillo/.config/agent-actions-console/ops.env` (`0600`). |
 
-The control plane's application port is not published directly. Only Caddy exposes ports 80 and
-443.
+Never run an unqualified `docker compose up` on the selected production host; it would start base
+Compose Caddy on ports 80/443 and conflict with the shared host proxy. Use explicit services and,
+on the production host, both `-f docker-compose.yml -f docker-compose.proxy.yml`.
 
 ## Which pages to read
 
@@ -69,9 +82,11 @@ control is missing or unsafe:
 - `ALLOWED_WORKFLOW_REFS` is empty, wildcarded, or not an exact `refs/heads/<branch>` entry.
 - `ALLOWED_MODELS` is empty or contains invalid identifiers.
 - The encrypted artifact store path/key is missing, invalid, or the GitHub endpoints are not HTTPS.
+- `PUBLISHING_ENABLED=true` without a complete separate Publisher App (distinct from the dispatch
+  App), exact allowlist, and encrypted artifact config.
 - Jira is enabled (`JIRA_ENABLED=true`) with missing/insecure site URL, webhook secret,
   service-account/API credential, Ready status, acceptance field mapping, or invalid/wildcard/
-  duplicate project mappings.
+  duplicate project mappings; `JIRA_SYNC_MODE=enabled` without complete status/transition targets.
 
 Startup diagnostics omit secrets, tokens, keys, and database URLs.
 
@@ -84,14 +99,24 @@ mode publicly.
 
 ## Availability and recovery expectations
 
-- **Single node:** one control plane, one PostgreSQL primary, one artifact volume, and one Caddy
-  instance.
-- **Control-plane restart:** PostgreSQL state, sessions (hashed), audit, checkpoint metadata, and
-  encrypted artifacts persist. Operators reconnect from their last sequence.
+- **Single node:** one control plane, one PostgreSQL primary, one artifact volume, and one ingress
+  Caddy container; no built-in HA or multi-region failover.
+- **Accepted limits:** single-node/no HA, one Jira Cloud site initially, best-effort redaction (not
+  complete secret detection), trusted repositories/refs only, explicit human design/plan/finish/
+  publish approval, no auto-merge/Jira Done, and no auto-requeue/auto-resume.
+- **Control-plane restart:** PostgreSQL state, sessions (hashed), audit, checkpoint/publication
+  metadata, and encrypted artifacts persist. Operators reconnect from their last sequence.
 - **Control-plane outage:** the Actions job and Pi keep running for a bounded time; the runner
   retries with a bounded outbox. If it cannot report within `RUNNER_OFFLINE_TIMEOUT_MS`, the run is
-  finalized as `failed/runner_unreachable` and late reconnects are rejected.
-- **Backups:** back up PostgreSQL and the encrypted artifact volume together. The encryption key
-  ring is still required to read encrypted blobs after restore.
+  finalized as `failed/runner_unreachable` (or `cancelled/cancelled` when operator cancellation was
+  requested) and late reconnects are rejected.
+- **Backups/schedules (Phase 5, 2026-12-27):** host-owned systemd user timers run one paired
+  PostgreSQL + artifact backup daily `03:30` UTC, retention cleanup daily `04:30` UTC, and a
+  15-minute content-free monitor; RPO 24h / RTO 4h; owner/on-call `acastillo9`. Local paired
+  backups and sanitized local alerts are active. Encrypted off-host copy and real external alert
+  delivery are owner-accepted **BLOCKED** interims with follow-up target 2027-01-10. The artifact
+  encryption key ring is owner-attested in an external vault separately from backups and remains
+  required to read encrypted blobs after restore.
 
-See [Backup, retention, and rotation](/deployment/backup-and-retention) before going live.
+See [Backup, retention, and rotation](/deployment/backup-and-retention) and
+[Phase 5 verification](/verification/phase-5) before going live.

@@ -123,5 +123,8 @@ Container verification for the Dockerfile fixes:
 - Runner-session TTL remains 15 minutes by default; long human-in-the-loop runs now rotate their
   session token through a fresh OIDC/session handshake for HTTP operations without weakening
   short-lived-token policy.
-- Existing production deployment acceptance evidence for the VPC release and any subsequent
-  Phase 3 rerun must be recorded separately after Phase 2 redeploy.
+- Existing production deployment acceptance evidence for the VPC release and subsequent Phase 3
+  rerun is recorded in
+  `docs/verification/production-readiness-phase-2-vpc-release.md` and
+  `docs/verification/production-readiness-phase-3-hosted-publication.md` (Phase 4 cutover in
+  `production-readiness-phase-4-jira-rollout.md`; operations in `phase-5.md`).

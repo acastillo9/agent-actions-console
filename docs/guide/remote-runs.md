@@ -116,11 +116,16 @@ The reviewed workflow lives at `.github/workflows/superpowers-agent.yml` in the 
 - Separate central source and target checkouts; target access comes only from the one-time
   brokered `contents:read` token returned to the pre-Pi step and is never persisted.
 - Validated inputs including target owner/name/immutable ID, target ref, bounded objective,
-  allowlisted model, control-plane run ID, and one-time dispatch nonce; 330-minute job timeout.
+  allowlisted model, execution mode, `start_mode`, `supervision_policy`, control-plane run ID,
+  one-time dispatch nonce, optional resume source run ID, and optional bounded inactivity timeout;
+  330-minute job timeout.
 - Ephemeral model credentials from the central `PI_AUTH_JSON` repository secret, written mode 0600.
 - Bounded, redacted `run-summary.json` and `events.jsonl` artifacts retained for seven days.
-- No automatic push, pull request, merge, or finish-publish option. Target repositories need no
-  `.github/workflows`, runner packages, or console integration files.
+- No automatic push, pull request, merge, or agent-side finish-publish option. For hosted
+  `factory_v1` runs, only the separate fixed control-plane Publisher App may push the exact
+  candidate-bound feature ref and create/reuse one PR after explicit human approval (never
+  auto-merge). Target repositories need no `.github/workflows`, runner packages, or console
+  integration files.
 
 The runner's default deadline is 325 minutes, below the workflow timeout. Inactivity and
 awaiting-human timeouts default to 30 minutes each. Awaiting-human timeouts never auto-approve.
@@ -145,17 +150,22 @@ new workflow dispatch with lineage back to the old run. The old run remains immu
 ## What you need to configure
 
 Remote mode requires a production control plane, GitHub OAuth credentials, a GitHub App, an OIDC
-audience, exact repository/workflow/model allowlists, and an artifact encryption key. The complete
-setup is in:
+audience, exact repository/workflow/model allowlists, and an artifact encryption key. Optional
+signed Jira intake/lifecycle sync, hosted publication (separate Publisher App), and Phase 5
+operations are configured separately. The complete setup is in:
 
 - [Production deployment](/deployment/production)
 - [GitHub setup](/deployment/github-setup)
+- [Jira Cloud intake and lifecycle sync setup](/deployment/jira-setup)
+- [Backup, retention, and rotation](/deployment/backup-and-retention)
 - [Configuration reference](/reference/configuration)
 - [Operations runbook](/operations)
 
 ::: tip Start with the reference deployment
 The production configuration fails closed on missing or unsafe settings. Use
 `deploy/env.production.example`, keep the resulting `.env.production` private with mode `0600`,
-and verify `/healthz`, `/readyz`, login, authorization, dispatch, runner registration, and
-checkpoint behavior before admitting operators.
+and verify `/healthz`, `/readyz`, login, authorization, dispatch, runner registration, rollout
+flags, and checkpoint behavior before admitting operators. On hosts with a shared proxy or
+Cloudflare Tunnel, use the loopback `console-ingress` overlay (`deploy/docker-compose.proxy.example.yml`)
+and never start base Compose Caddy on ports 80/443.
 :::

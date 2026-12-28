@@ -1,0 +1,9 @@
+# Example Cloudflare Tunnel ingress mapping for the console hostname.
+# Keep tunnel credentials/token private host-side; never commit them.
+tunnel: replace-with-tunnel-id
+credentials-file: /etc/cloudflared/replace-with-tunnel-credentials.json
+
+ingress:
+  - hostname: console.example.com
+    service: http://127.0.0.1:4330
+  - service: http_status:404

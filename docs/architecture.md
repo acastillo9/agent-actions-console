@@ -4,7 +4,7 @@ description: Components, trust boundaries, protocol, authentication, dispatch, a
 outline: deep
 ---
 
-# Architecture — Phases 1–4
+# Architecture — Phases 1–5
 
 Phase 1 proved that a browser can supervise a local, long-lived Pi process with Superpowers loaded
 through validated bridge contracts. Phase 2 preserves that local loopback bridge and adds a private
@@ -15,12 +15,20 @@ decision controls. Phase 4 replaces production shared tokens with verified GitHu
 identity and GitHub OAuth operator sessions/roles, adds least-privilege GitHub App browser dispatch
 and cancellation, per-action authorization, append-only audit, centralized limits/redaction,
 retention and an encrypted local artifact store, and safe-boundary cross-run checkpoint/resume.
-Production is a **containerized single-node deployment** behind a TLS-terminating proxy; multi-
-instance HA/multi-region failover remains out of scope. Non-production local/test mode keeps Phase
-1 loopback shared-token behavior for fixtures; production fails closed on shared tokens or insecure
-config. Owner decisions and the threat model are in [threat-model.md](threat-model.md).
+Plans 1–4 add automatic factory bootstrap/`factory_v1` gates, secure candidate-bound hosted
+publication via a fixed Publisher App and verified receipts, signed Jira intake, and transactional
+Jira lifecycle outbox synchronization. Phase 5 adds scheduled paired backups, monitored retention,
+content-free operational monitoring, disposable restore/key-rotation drills, and documented
+ownership/RPO/RTO/rollback/accepted limits; off-host copy and external alert delivery remain
+owner-accepted **BLOCKED** local-only interims (follow-up target 2027-01-10). Production is a
+**containerized single-node deployment** behind a TLS-terminating ingress; multi-instance
+HA/multi-region failover remains out of scope. Non-production local/test mode keeps Phase 1
+loopback shared-token behavior for fixtures; production fails closed on shared tokens or insecure
+config. Owner decisions and the threat model are in [threat-model.md](threat-model.md); operations
+schedules/backup/rollback are in [operations.md](operations.md) and
+[deployment/backup-and-retention.md](deployment/backup-and-retention.md).
 
-## Phase 4 production system diagram
+## Production system diagram
 
 ```mermaid
 flowchart LR
@@ -243,13 +251,19 @@ flowchart LR
 10. **Production deployment:** Reference deployment is `Dockerfile` + `docker-compose.yml` with one
     control-plane container (non-root, read-only root filesystem, dropped capabilities, private
     network), PostgreSQL 18.7 with a volume/healthcheck, Caddy TLS/WSS reverse proxy with security
-    headers, and a private encrypted artifact volume. Production (`NODE_ENV=production` or
-    `CONTROL_PLANE_ENV=production`) rejects shared tokens, non-HTTPS `PUBLIC_URL`/insecure cookie,
-    missing GitHub OAuth/OIDC/App/session/encryption/allowlist/workflow policy, wildcard/duplicate
-    repository entries, or missing repository ids. `/healthz`/`/readyz` are liveness/readiness only;
-    all run/artifact/WS/audit/metrics routes require authenticated authorized sessions. Backups
-    cover PostgreSQL plus the encrypted artifact volume; restore and key rotation/revocation are
-    runbooked/drilled.
+    headers, and a private encrypted artifact volume. The selected production topology instead runs
+    Cloudflare Tunnel -> loopback-only `console-ingress` Caddy (`127.0.0.1:4330`) ->
+    `control-plane:4320` using a host-local `docker-compose.proxy.yml` overlay; base Compose Caddy is
+    not started on ports 80/443. Sanitized templates are in `deploy/`. Production
+    (`NODE_ENV=production` or `CONTROL_PLANE_ENV=production`) rejects shared tokens, non-HTTPS
+    `PUBLIC_URL`/insecure cookie, missing GitHub OAuth/OIDC/App/session/encryption/allowlist/workflow
+    policy, wildcard/duplicate repository entries, missing repository ids, incomplete Publisher
+    config when publishing is enabled, and incomplete Jira/sync targets when enabled.
+    `/healthz`/`/readyz` are liveness/readiness (healthz includes safe public rollout flags); run/
+    artifact/WS/audit/metrics routes require authenticated authorized sessions and the Jira webhook
+    uses HMAC authentication. Phase 5 host-owned systemd user timers run paired backups, retention
+    cleanup, and a content-free monitor (RPO 24h/RTO 4h; off-host copy and external alert delivery
+    currently owner-deferred BLOCKED); restore and key rotation/revocation are runbooked/drilled.
 
 ## Phase 4 protocol additions (`packages/protocol`)
 
@@ -392,7 +406,8 @@ flowchart LR
   trusted repository, pinned actions/Node/pnpm/Pi/Superpowers, lockfile install, minimal
   `contents: read` plus `id-token: write` (no static runner token secret), validated inputs
   (`target_repository_owner/name/id`, target ref branch/tag/SHA, bounded objective, allowlisted
-  model, execution mode, `control_plane_run_id`, `checkout_nonce`, optional `resume_from_run_id`),
+  model, execution mode, `start_mode`, `supervision_policy`, `control_plane_run_id`,
+  `checkout_nonce`, optional `resume_from_run_id`, optional bounded `inactivity_timeout_ms`),
   verified resolved central commit, 330-minute job timeout, configurable inactivity timeout
   (default 30m), awaiting-human deadline env, and 7-day private redacted artifact upload. It checks
   out trusted source at `.agent-runner`, builds/installs resources, then calls
@@ -702,7 +717,10 @@ filter/rollout badge/admin retry"] --> State
 ```text
 Dockerfile                  Node 22.23.1 + git image with baked executable publisher askpass helper (non-root runtime)
 docker-compose.yml          control-plane + PostgreSQL 18.7 + Caddy TLS proxy + volumes
-deploy/Caddyfile            HTTPS/WSS reverse proxy with security headers
+deploy/Caddyfile            HTTPS/WSS reverse proxy (reference direct-TLS variant) with security headers
+deploy/docker-compose.proxy.example.yml  selected production ingress overlay (loopback console-ingress)
+deploy/Caddyfile.ingress    loopback-only ingress Caddyfile behind Cloudflare Tunnel
+deploy/cloudflare-tunnel.example.yml  sanitized Cloudflare Tunnel route example
 deploy/env.production.example  required/optional production env template (no real secrets)
 deploy/ops.env.example      host-only operations config template (0600 outside repo; no secrets)
 deploy/systemd/user/        single backup/retention/monitor timers + alert-on-failure service
@@ -735,9 +753,9 @@ scripts/ci/                 Pinned Pi/Superpowers installer
 scripts/ops/                Scheduled backup/retention/monitor/alert, guarded restore, and disposable drill scripts
 tests/fixtures/             fake-pi.ts scenarios, disposable repo, dialog extension, fake GitHub API,
                             fake Jira API, CP/Phase 3/Jira e2e fixtures
-tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume + publication
+tests/integration/          Bridge + control-plane/runner + Phase 3 workflow + Phase 4 security/resume + publication + Jira/factory
 tests/static/               Workflow/installer security checks
 docs/                       VitePress documentation site, guides, reference, architecture, operations,
-                            threat model, verification evidence (1–4 + factory/publication plans),
-                            and browser smoke tests
+                            threat model, verification evidence (Phases 1–5, Plans 1–4, production
+                            readiness Phases 1–5), and browser smoke tests
 ```

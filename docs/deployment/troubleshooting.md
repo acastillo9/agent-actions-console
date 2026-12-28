@@ -88,13 +88,30 @@ inspect audit records (`GET /api/audit`) and content-free metrics (`GET /api/met
 | `checkpoint_unsafe_boundary` | Deadline reached but no safe boundary was reachable | Inspect the blocking dialog/tool; the run fails closed. |
 | `pi_exit` / `provider_error` | Pi exited unexpectedly or provider failed | Inspect diagnostics, credentials, provider status, and runner artifacts. |
 
+## Publication and Jira
+
+| Symptom | Cause | Resolution |
+|---|---|---|
+| `PUBLICATION_UNAVAILABLE` / `publication_disabled` | Hosted publication not configured, non-`factory_v1` run, or candidate/approval invalid | Confirm `PUBLISHING_ENABLED=true` with separate Publisher App/allowlist/artifact config, `factory_v1` policy, and an explicit candidate-bound `push_pr` approval; never bypass approval or edit approval rows. |
+| `publication_failed` / `candidate_changed` / `approval_consumed` / `protected_path` / `remote_conflict` | Publication failure, stale candidate, consumed approval, protected workflow path, or conflicting branch/PR | Inspect `run.publication` state/failure and admin audit; take a fresh candidate + approval after fixes; resolve conflicting branch/PR manually; never force-push or auto-merge. |
+| Publication stuck in `uploading`/`publishing`/`pushed`/`pr_created` | Publisher worker interrupted/lease recovery stalled | Check control-plane health/logs and admin metrics; leases recover after expiry, otherwise restart only the console control plane under maintenance approval; verify persisted verified receipt before treating as published. |
+| Jira webhook `404 JIRA_NOT_CONFIGURED` / signature `401` / `415` / `413` | Jira disabled, wrong/malformed HMAC, wrong content type, or oversized body | Check `JIRA_ENABLED`, webhook secret and Jira admin webhook configuration; never disable HMAC or print secrets. |
+| Jira sync dead letter / `transition_not_available` / `transition_ambiguous` | Jira workflow/config drift, missing/ambiguous transition, auth/validation failure, or retry exhaustion | Inspect JiraSyncCard/admin metrics/audit, fix Jira workflow/targets or credentials, then use admin `POST /api/runs/:id/jira-sync/retry` for the latest dead letter; never edit outbox payloads. |
+| Jira issue not moving from In Review / Done | Expected boundary: only correlated verified publication receipts move In Review; Done/resolved and auto-merge are forbidden | Verify `publication_receipts` and Jira sync card; never fabricate completion or mark Done. |
+
 ## Storage and operations
 
 | Symptom | Cause | Resolution |
 |---|---|---|
-| Retention CLI fails | Incomplete config env or unmigrated database | Run with the same production env as the server after migrations complete. |
+| Retention CLI fails | Incomplete config env or unmigrated database | Run with the same production env as the server after migrations complete; verify `journalctl --user -u agent-actions-console-retention` and `retention-last-success.json`/failure marker. |
 | Restored checkpoints cannot decrypt | Missing previous encryption key or wrong artifact backup | Restore the matching key ring/backup generation; never disable authentication. |
-| Audit rows missing unexpectedly | Retention age exceeded | Audit retention defaults to 365 days; check cleanup logs and `AUDIT_RETENTION_DAYS`. |
-| Disk usage grows | Backups, artifacts, or retention cleanup not running | Schedule cleanup, monitor storage metrics, and review backup retention. |
+| Audit rows missing unexpectedly | Retention age exceeded | Audit retention defaults to 365 days; check cleanup logs, `retention-last-success.json`, and `AUDIT_RETENTION_DAYS`. |
+| Disk usage grows | Backups, artifacts, or retention cleanup not running | Verify the single retention timer is active and `monitor-last-run.json`/admin metrics show storage below thresholds; run retention/backup with approval; do not delete unrelated apps/volumes. |
+| `backup-*` / `offhost-*` / `retention-*` alert | Oneshot job failed or state exceeds age threshold | Read user journal and failure marker stage; re-run the oneshot service after fixing cause; verify state JSON/audit row; never mark success by deleting evidence. Off-host copy is currently disabled by owner-accepted interim (`AAC_OFFHOST_ENABLED=false`) and monitor reports it skipped. |
+| `console-schedules` / `image-config-drift` / `baseline-missing` alert | Timer state changed or approved baseline stale after deploy | Inspect `systemctl --user list-timers/status`; refresh baseline with `scripts/ops/install-user-units.sh` only after an approved deploy; preserve unrelated cron/services. |
+| Need to verify backup/restore without touching production | Validation requires disposable resources | Never run production restore as a drill; use `scripts/ops/verify-backup.sh <generation>` and `scripts/ops/restore-drill.sh`; production `restore.sh` requires `RESTORE_LIVE_CONFIRM=YES` plus separate maintenance approval. |
+| Alert delivery not configured | `AAC_ALERT_ENABLED=false` (current owner-accepted local-only interim) | Check sanitized `logs/alerts.log` and user journal; configure a real notifier only under owner follow-up (target 2027-01-10) and run `scripts/ops/alert.sh self-test`; never paste real webhook URLs/secrets. |
 
-For typed codes and byte/count limits, see [Errors and limits](/reference/errors-and-limits).
+For typed codes and byte/count limits, see [Errors and limits](/reference/errors-and-limits). For
+Phase 5 schedules, alerts, restore/key rotation, and host paths see
+[backup, retention, and rotation](/deployment/backup-and-retention).

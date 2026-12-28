@@ -55,14 +55,18 @@ non-production local/test mode keeps shared tokens for fixtures only (production
 - `.github/workflows/superpowers-agent.yml`, `scripts/ci/install-agent-resources.sh` — trusted
   `workflow_dispatch` job (`contents: read`, `id-token: write`, no static runner token) and pinned
   Pi/Superpowers installer.
-- `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`, `deploy/env.production.example`,
+- `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`,
+  `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`,
+  `deploy/cloudflare-tunnel.example.yml`, `deploy/env.production.example`,
   `deploy/ops.env.example`, `deploy/systemd/user/agent-actions-console-*.{service,timer}`,
   `scripts/ops/{backup,verify-backup,offhost-copy,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units}.sh`
-  — reference containerized single-node deployment, TLS proxy, env/ops templates, single
-  backup/retention/monitor user timers, content-free alerts, guarded restore, and disposable
-  restore/key-rotation drill scripts. Phase 5 evidence is
+  — reference containerized single-node deployment, direct-TLS and loopback console-ingress
+  templates, env/ops templates, single backup/retention/monitor user timers, content-free alerts,
+  guarded restore, and disposable restore/key-rotation drill scripts. On the shared-proxy
+  production host, base Compose Caddy is not started; use `--env-file .env.production` with both
+  `-f docker-compose.yml -f docker-compose.proxy.yml` and explicit services. Phase 5 evidence is
   `docs/verification/phase-5.md`; runtime off-host copy and real external alert delivery are
-  owner-deferred local-only interim items pending follow-up.
+  owner-deferred local-only interim items (BLOCKED, follow-up 2027-01-10) pending follow-up.
 - `tests/fixtures/` — executable fake Pi (`fake-pi.ts` with session JSONL + hostile/safe-boundary
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
   (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario
@@ -79,10 +83,14 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   `public/` assets, `guide/`, `console/`, `deployment/`, `reference/`, `development/` guides,
   `tests/docs/` browser smoke suite via root `playwright.docs.config.ts`) plus canonical
   `docs/threat-model.md`, `docs/architecture.md`, `docs/operations.md`,
-  `docs/verification/phase-{1,2,3,4}.md`, `docs/verification/factory-bootstrap.md`,
-  `docs/verification/secure-publication.md`, and `docs/verification/jira-intake.md` (confirmed owner
-  decisions + threat boundaries, env/CLI/limits/workflow, acceptance evidence, residual risks, and
-  unexecuted live acceptance runbook), plus `docs/deployment/jira-setup.md`.
+  `docs/verification/phase-{1,2,3,4,5}.md`, `docs/verification/factory-bootstrap.md`,
+  `docs/verification/secure-publication.md`, `docs/verification/jira-intake.md`,
+  `docs/verification/jira-software-factory.md`, `docs/verification/terminal-outcome-consistency.md`,
+  `docs/verification/publication-runtime-fixes.md`,
+  `docs/verification/production-readiness-phase-{2,3,4}*.md` (confirmed owner decisions + threat
+  boundaries, env/CLI/limits/workflow, acceptance evidence, residual risks, and historical
+  live-acceptance runbooks), plus `docs/deployment/jira-setup.md` and sanitized ingress/proxy
+  templates under `deploy/`.
 
 ## Setup and commands
 
@@ -365,4 +373,5 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   keep the lockfile updated.
 - Update `docs/architecture.md`/`docs/operations.md`/`docs/threat-model.md` when contracts, flags,
   env vars, workflow inputs, trust boundaries, deployment, retention, or auth roles change;
-  `docs/verification/phase-{1,2,3,4}.md` record acceptance evidence and known limits.
+  `docs/verification/phase-{1,2,3,4,5}.md` and the Plan/readiness reports under
+  `docs/verification/` record acceptance evidence and known limits.

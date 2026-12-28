@@ -64,16 +64,17 @@ See [Documentation site](/development/documentation).
 
 | Path | Responsibility |
 |---|---|
-| `packages/protocol/` | Versioned browser commands/events, relay frames, finalization, workflow/artifact/checkpoint contracts, limits, error codes. |
-| `packages/runner-bridge/` | Loopback Fastify HTTP/WS bridge, `LocalRun` aggregate, Pi process/client/session adapter, remote client/outbox/runner, OIDC auth, checkpoint capture/restore, lifecycle, Superpowers projector/parsers/collector/read-only Git. |
+| `packages/protocol/` | Versioned browser commands/events, relay frames, finalization, workflow/artifact/checkpoint/factory/publication/Jira contracts, limits, error codes. |
+| `packages/runner-bridge/` | Loopback Fastify HTTP/WS bridge, `LocalRun` aggregate, Pi process/client/session adapter, remote client/outbox/runner, OIDC auth, checkpoint capture/restore, publication candidate/bundle capture, lifecycle, Superpowers projector/parsers/collector/read-only Git. |
 | `packages/pi-extension/` | Companion Pi extension: reporting tools, approval dialogs, context injection, finish/cleanup guard. |
-| `apps/control-plane/` | Fastify control plane, config, PostgreSQL migrations/repositories, OAuth/OIDC/App clients, sessions/roles/audit/redaction/metrics, dispatch, encrypted artifact store, checkpoints/retention, relay sockets. |
-| `apps/web/` | React + Vite console: run list/detail, local console, conversation, composer, dialogs, workflow views, checkpoint/resume, history client, socket, reducer, Playwright e2e. |
+| `apps/control-plane/` | Fastify control plane, config, PostgreSQL migrations/repositories, OAuth/OIDC/App/Publisher clients, sessions/roles/audit/redaction/metrics, dispatch, encrypted artifact store, checkpoints/retention, orchestration/bootstrap, publication publisher/worker, Jira intake/scheduler/outbox/sync, relay sockets. |
+| `apps/web/` | React + Vite console: run list/detail, local console, conversation, composer, dialogs, workflow/orchestration/Jira-sync/publication views, checkpoint/resume, history client, socket, reducer, Playwright e2e. |
 | `.github/workflows/superpowers-agent.yml` | Trusted `workflow_dispatch` runner job with read-only contents and OIDC. |
 | `scripts/ci/` | Pinned Pi/Superpowers installer. |
-| `scripts/ops/` | Scheduled backup/retention/monitor/alert, guarded restore, and disposable drill scripts. |
-| `tests/fixtures/` | Fake Pi, target repo, dialog extension, fake GitHub API/JWKS/App server, e2e fixtures. |
-| `tests/integration/` | Real bridge/control-plane/runner integration, security, and resume tests with PostgreSQL. |
+| `scripts/ops/` | Scheduled backup/retention/monitor/alert, off-host copy, guarded restore, disposable restore drill, and user-unit installer scripts. |
+| `deploy/` | Reference Caddyfile/env template, sanitized proxy/ingress/Cloudflare Tunnel examples, host ops env template, and systemd user units. |
+| `tests/fixtures/` | Fake Pi, target repo, dialog extension, fake GitHub API/JWKS/App server, fake Jira fixture, e2e fixtures. |
+| `tests/integration/` | Real bridge/control-plane/runner integration, security, resume, publication, Jira intake/lifecycle, and factory tests with PostgreSQL. |
 | `tests/static/` | Workflow and installer security checks. |
 | `tests/docs/` | Documentation browser smoke tests. |
 | `docs/` | VitePress documentation, architecture, threat model, operations, verification evidence. |

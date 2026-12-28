@@ -27,6 +27,10 @@ Each summary can include:
 - Dispatch state and any pending-dispatch error or timeout.
 - GitHub run ID and attempt once correlated with the runner.
 - Model, execution mode, timestamps, result summary, and resume lineage where available.
+- Additive host orchestration metadata (start mode, supervision policy, bootstrap/factory state,
+  finish option), server-derived Jira source/sync state/dead-letter and rollout mode, and
+  bounded publication state/verified receipt evidence where present. The list filter accepts Jira
+  issue key or immutable id (always intersected with repository authorization).
 
 The list is filtered to repositories authorized for the signed-in operator. Opening a run the
 operator cannot view returns `403`.
@@ -43,11 +47,16 @@ workflow** form. It accepts only:
 - Model — selected from `ALLOWED_MODELS` exposed by `/api/session` (for example Kimi and
   DeepSeek when configured).
 - Execution mode — `inline` or `subagent` metadata.
+- Start mode — `manual` (default) or `automatic`; automatic runs are bootstrapped once by the
+  control plane after runner registration.
+- Supervision policy — `legacy` (default) or `factory_v1` host completion gates.
 
 Each submission generates an idempotency key so retrying the same browser request cannot dispatch
 the workflow twice. The new run is persisted as pending before GitHub is called. A runner must then
 register with the matching control-plane run ID and valid OIDC identity. Missing runners time out
-to `failed` with reason `dispatch_timeout`.
+to `failed` with `dispatch_timeout` (default `DISPATCH_TIMEOUT_MS=600000`); queued Jira work waiting
+for capacity is not counted. Jira source identity is server-derived and never accepted as browser
+input.
 
 ## The run workspace
 
@@ -61,9 +70,11 @@ contains:
   diagnostics, and process state.
 - **Composer** for prompts, steering, and follow-ups.
 - **Dialog host** for blocking extension UI requests.
-- **Workflow views** for phases, approvals, tasks, reviews, verification, execution mode, finish
-  decisions, artifacts, and diffs.
-- **Result and checkpoint panels** for final outcomes, artifacts, checkpoint metadata, and resume.
+- **Workflow views** for phases, approvals, tasks, reviews, verification, execution mode,
+  orchestration (`OrchestrationCard`), finish decisions with hosted publication candidate/receipt
+  evidence, artifacts, and diffs.
+- **Result, Jira, and checkpoint panels** for final outcomes, artifacts, checkpoint metadata,
+  resume, Jira sync/dead-letter retry (`JiraSyncCard`) and rollout badge.
 
 Connection and run status are separate. For example, the browser can be `disconnected` while the
 remote runner keeps working; reconnecting replays the missing events.

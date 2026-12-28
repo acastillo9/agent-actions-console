@@ -104,7 +104,19 @@ metadata and a declared capability, not proof that a subagent tool actually ran.
 The **FinishCard** appears during finishing or completion, or when finish approvals exist. It shows
 the environment (`local` or `detached_ci`), finish options, their availability and reasons,
 selected option, approval state, branch, commit, pull-request link, and any parked findings or
-deferred minima.
+deferred minima. For hosted publication it displays the bounded host-observed candidate preview
+(repository, base ref/SHA, feature branch, head SHA, candidate hash, clean-tree status,
+protected-path warnings, diff summary/verification evidence) and binds `push_pr` approval to the
+displayed request/candidate IDs; the result panel distinguishes agent-reported PR links from
+verified host/GitHub receipts.
+
+### Jira sync and rollout
+
+`RolloutBadge` visibly reflects `/api/session` rollout flags (`jiraEnabled`, `jiraDryRun`,
+`jiraSyncMode`, `publishingEnabled`). `JiraSyncCard` shows issue/site linkage, desired/applied
+state/version, outbox operation/attempts/next retry, last transition/comment, dead-letter errors, and
+verified PR evidence, with admin-only retry for the latest dead letter (no arbitrary payload
+editing). See [Jira setup](/deployment/jira-setup).
 
 See [Results and finishing](/console/results-and-finishing#finish-decisions).
 

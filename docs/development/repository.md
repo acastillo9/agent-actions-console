@@ -27,10 +27,10 @@ agent-actions-console/
 │   └── docs/                     documentation browser smoke tests
 ├── scripts/
 │   ├── ci/                       pinned Pi/Superpowers installer
-│   ├── ops/                      backup and restore
+│   ├── ops/                      scheduled backup/retention/monitor/alert, off-host copy, restore/drill, unit installer
 │   ├── prepare-superpowers.sh    local pinned checkout
 │   └── live-*.ts                 opt-in paid live checks
-├── deploy/                       Caddyfile and production env example
+├── deploy/                       Caddyfile + ingress/proxy/tunnel templates, env/ops templates, systemd user units
 ├── Dockerfile, docker-compose.yml
 └── .github/workflows/superpowers-agent.yml
 ```
@@ -47,6 +47,9 @@ agent-actions-console/
 - `workflow.ts` — phases, approvals, tasks, findings, verification, finish projections.
 - `artifacts.ts` — safe repo-relative paths and bounded artifact previews.
 - `checkpoint.ts` — checkpoint summary, artifacts, limits, restore payload.
+- `factory.ts` — start/supervision policy, bootstrap/factory gates, approval/exception contracts.
+- `publication.ts` — candidate/diff/bundle/approval/receipt/failure/PR-template contracts.
+- `jira.ts` — Jira receipt/work-item/sync categories/outbox states and durable-state mapping policy.
 
 Update these contracts first and adjust every consumer and test.
 
@@ -74,13 +77,19 @@ Update these contracts first and adjust every consumer and test.
 
 - `server.ts` — Fastify routes, operator/runner WebSockets, static dashboard, lifecycle.
 - `config.ts` — strict environment parsing and production fail-closed validation.
-- `auth/` — GitHub OAuth, App client, OIDC verifier, operator/runner session stores, role policy.
+- `auth/` — GitHub OAuth, App/Publisher clients, OIDC verifier, checkout grants, operator/runner
+  session stores, role policy.
 - `db/` and repositories — idempotent migrations under advisory lock, runs, events, commands,
-  dispatch, checkpoints, audit.
+  dispatch, checkpoints, publication, Jira work items/outbox/sync, audit.
 - `relay/` — operator and runner socket managers and one-writer registry.
 - `dispatch/` — validated idempotent dispatch and cancellation.
+- `orchestration/` — automatic bootstrap, durable approvals/verification exceptions, `factory_v1`
+  gates/finalization policy.
+- `publication/` — candidate/approval binding, fixed Publisher Git/GitHub client, recovery worker.
+- `jira/` — signed webhook intake, ADF/text/client, work-item repository/scheduler, transactional
+  outbox/lifecycle sync worker.
 - `artifacts/store.ts` — encrypted local AES-256-GCM artifact store and key ring.
-- `checkpoints/`, `retention.ts` — metadata, cleanup, and expiry.
+- `checkpoints/`, `retention.ts` — metadata, cleanup, expiry, and retention CLI.
 - `redaction.ts`, `metrics.ts`, `audit.ts` — centralized redaction, content-free metrics,
   append-only audit.
 
@@ -94,7 +103,8 @@ Update these contracts first and adjust every consumer and test.
   checkpoint card, run controls, result panel, new-run form, login.
 - `api/` — HTTP history/dispatch/auth client and WebSocket `ConsoleSocket`.
 - `state/` — sequence-idempotent `RunStore` reducer and sequencing helpers.
-- `e2e/` — Playwright flows for local, control-plane, and Phase 3 dashboards.
+- `e2e/` — Playwright flows for local, control-plane, Phase 3 dashboard, and Jira-linked UI/OAuth
+  roles/admin retry.
 
 ## Companion extension
 
@@ -107,7 +117,9 @@ command guard. It loads alongside pinned Superpowers without forking it.
 - `tests/fixtures/fake-pi.ts` is executable and simulates streaming, dialogs, hostile/stubborn
   scenarios, persisted session JSONL, and failure modes through `FAKE_PI_*` environment variables.
 - `tests/fixtures/fake-github.ts` is a local fake GitHub OAuth/API/App/JWKS server. Tests generate
-  keys per run; no real credentials are used.
+  keys per run; no real credentials are used. `tests/fixtures/fake-jira.ts` is a local
+  signed-webhook/authenticated Jira API fixture; `tests/fixtures/e2e-jira.ts` is the Playwright
+  Jira-linked OAuth-role fixture on port 4320.
 - Integration tests run with `pool: "forks"` and `fileParallelism: false` because they spawn
   processes and bind loopback ports.
 - `tests/static/` verifies workflow permissions, pinned resources, input validation, artifact
@@ -120,7 +132,7 @@ command guard. It loads alongside pinned Superpowers without forking it.
 - `docs/.vitepress/` — configuration, theme, styles.
 - `docs/guide/`, `console/`, `deployment/`, `reference/`, `development/` — reader-focused docs.
 - `docs/architecture.md`, `operations.md`, `threat-model.md` — canonical technical references.
-- `docs/verification/` — phase acceptance evidence.
+- `docs/verification/` — Phase 1–5, Plan 1–4, production-readiness, and support acceptance evidence.
 - `docs/public/` — static logo, favicon, and social card assets.
 
 See [Testing and quality gates](/development/testing) and [Documentation site](/development/documentation).

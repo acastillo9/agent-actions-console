@@ -10,6 +10,8 @@ This report records the Plan 4 implementation built on the accepted Plans 1–3 
 All automated verification uses local fake Jira/GitHub services, fake Pi, disposable Git/bare
 repositories, and temporary PostgreSQL databases. No real Jira transition/webhook/comment, real
 GitHub dispatch/publication, paid model call, or live acceptance was executed in this session.
+Post-plan live staged rollout and production cutover are recorded in
+[Production Readiness Phase 4](production-readiness-phase-4-jira-rollout.md).
 
 ## Implemented contract
 
@@ -168,7 +170,7 @@ Plan 4 focused coverage added:
   publication candidate-bound approval/upload/push/PR/verification/receipts, keep-branch, changed
   candidate failure, and crash/lease restart recovery across publication states.
 
-## Operator-only live acceptance runbook (not executed)
+## Operator-only live acceptance runbook (not executed in the Plan 4 implementation session)
 
 > Do not run this in automated/CI/test sessions. Do not use real business Jira projects or valuable
 > repositories. Use a disposable Jira Cloud project/site test and a private disposable GitHub
@@ -236,5 +238,10 @@ Plan 4 focused coverage added:
   payloads and eventually deletes aged work items/outbox/sync metadata (active preserved); minimal
   external linkage persists only within configured retention windows.
 - **No auto-merge/Done/PR-review automation** is intentional and not a defect. Real live acceptance
-  with paid model calls and real Jira/GitHub resources remains unexecuted in this session and must
-  be performed by an operator with disposable resources per the runbook above.
+  with paid model calls and real Jira/GitHub resources was not executed in this Plan 4
+  implementation session; it was subsequently executed as Production Readiness Phase 4
+  (`docs/verification/production-readiness-phase-4-jira-rollout.md`): Stages A–F passed, disposable
+  `ACAST4-4` reached In Review via verified receipt `b95880ad-2c69-4a8e-907a-2d040b2bdea7`, and
+  production `LM-1` reached In Review via verified receipt `a0776f88-abe5-41a4-876b-9bb835547aad`
+  with human-only approvals and no merge/Done. Operator-only runbook below remains for future
+  disposable validation.

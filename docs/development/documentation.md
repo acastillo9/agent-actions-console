@@ -50,13 +50,13 @@ git-ignored.
 | `docs/index.md` | Branded landing page with mode comparison, control loop, safety notice, and documentation map. |
 | `docs/guide/` | Introduction, installation, quick start, local bridge, remote runs. |
 | `docs/console/` | Console overview, runs/prompts, dialogs/approvals, workflow dashboard, checkpoints/resume, results/finishing. |
-| `docs/deployment/` | Deployment overview, production, GitHub setup, security/roles, backup/retention/rotation, troubleshooting. |
+| `docs/deployment/` | Deployment overview, production, GitHub setup, Jira setup, security/roles, backup/retention/rotation, troubleshooting. |
 | `docs/reference/` | Protocol model, commands, events, relay, HTTP API, authorization/lifecycle, CLI, configuration, errors/limits. |
 | `docs/development/` | Development overview, repository layout, testing, documentation site. |
 | `docs/architecture.md` | Canonical architecture reference. |
 | `docs/operations.md` | Canonical operations runbook. |
 | `docs/threat-model.md` | Canonical threat model and residual risks. |
-| `docs/verification/` | Phase 1–4 verification reports and index. |
+| `docs/verification/` | Phase 1–5, Plan 1–4, production-readiness, and support verification reports and index. |
 
 The architecture, operations, and threat-model documents remain canonical deep references. New
 guides link to them instead of duplicating large sections.
@@ -89,6 +89,8 @@ The docs build fails on broken internal Markdown links. The smoke suite in `test
 - Mobile navigation and dark mode.
 - Not-found behavior.
 - Internal links discovered from the landing page and primary sections.
+- Every Markdown page is present in the configured navigation (home excepted) and resolves on the
+  built preview, and every configured navigation link resolves.
 
 The dev-server smoke test in `tests/docs/dev/` starts `pnpm docs:dev`, verifies the landing page
 mounts, renders a Mermaid diagram, and fails on uncaught page or console errors. This catches

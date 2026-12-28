@@ -70,7 +70,9 @@ runner retries reconnect with bounded backoff and jitter only for recoverable tr
 Common codes include `UNAUTHORIZED`, `FORBIDDEN`, `INVALID_REQUEST`, `INVALID_QUERY`,
 `ORIGIN_NOT_ALLOWED`, `TOKEN_IN_QUERY_NOT_ALLOWED`, `TOKEN_AUTH_DISABLED`, `INVALID_TOKEN`,
 `OAUTH_NOT_CONFIGURED`, `OAUTH_STATE_INVALID`, `OAUTH_DENIED`, `OAUTH_FAILED`, `NOT_AUTHORIZED`,
-`PAYLOAD_TOO_LARGE`, and `INTERNAL_ERROR`.
+`PAYLOAD_TOO_LARGE`, and `INTERNAL_ERROR`. Jira integration endpoints also return
+`JIRA_NOT_CONFIGURED` (404 when disabled), `JIRA_SYNC_NOT_APPLICABLE` (409), and
+`NO_DEAD_LETTER_OPERATION` (409).
 
 ## Dispatch and cancellation errors
 

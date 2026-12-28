@@ -118,7 +118,7 @@ Integration and browser tests need additional services:
 - PostgreSQL must be reachable at `postgres://127.0.0.1:5432/postgres` or `TEST_DATABASE_URL`, and
   the test user must be allowed to create and drop temporary databases.
 - `pg_dump` and `pg_restore` are required for backup-drill tests.
-- Ports `4317`, `4318`, and `4319` must be free for the application e2e suite.
+- Ports `4317`, `4318`, `4319`, and `4320` must be free for the application e2e suite (docs tests use `4322`).
 
 See [Testing and quality gates](/development/testing) for the complete verification matrix.
 

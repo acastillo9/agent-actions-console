@@ -151,7 +151,8 @@ control-plane state.
 - `runner_registered.lastPersistedSequence` plus the runner's bounded outbox determines which
   unacknowledged events and unfinished commands must be resent.
 - If the runner remains unreachable past `RUNNER_OFFLINE_TIMEOUT_MS`, the control plane finalizes
-  `failed/runner_unreachable`, revokes sessions, and rejects late connections.
+  `failed/runner_unreachable` (or `cancelled/cancelled` when an operator cancellation was
+  requested), revokes sessions, and rejects late connections.
 
 The runner outbox is bounded by `--outbox-max-events` (default 10,000) and `--outbox-max-bytes`
 (default 32 MiB). Exceeding it fails closed rather than growing without bound.

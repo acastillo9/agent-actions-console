@@ -96,10 +96,12 @@ Mapping rules:
   independent of the central workflow’s `ALLOWED_WORKFLOW_REFS`.
 - One Jira site is configured initially; work-item identity is `(site_key, immutable issue_id)` so
   additional sites can be added later without changing run identity.
-- `JIRA_SYNC_TARGETS` is required for every category when sync is `enabled` (per-project overrides
-  are also supported in configuration code). When `@transitionId` is omitted, the worker resolves
-  exactly one currently available Jira transition whose `to` matches the configured status; zero or
-  multiple matching transitions fail visibly as dead letters. Prefer exact numeric transition ids.
+- `JIRA_SYNC_TARGETS` is required for every category when sync is `enabled`; it is the global
+  environment setting (per-project `syncTargets` exists only in internal programmatic configuration
+  input, not in the `JIRA_PROJECT_MAPPINGS` environment syntax). When `@transitionId` is omitted,
+  the worker resolves exactly one currently available Jira transition whose `to` matches the
+  configured status; zero or multiple matching transitions fail visibly as dead letters. Prefer
+  exact numeric transition ids.
 - Status names/ids are matched against current Jira issue status; already being in the target
   status is treated as success before any retry. Existing Jira status names are never created and
   unavailable/invalid transitions are never forced.
@@ -219,7 +221,7 @@ iteration.
   outcome `dry_run_validated`). Never manually edit outbox payloads or force invalid Jira
   transitions; diagnose via SQL correlation IDs and admin audit.
 - **Jira workflow changes/conflicts:** if a transition becomes unavailable/ambiguous, sync
-  dead-letters; update `JIRA_SYNC_TARGETS`/`JIRA_SYNC_TRANSITION_IDS` and redeploy, then admin retry.
+  dead-letters; update `JIRA_SYNC_TARGETS` and redeploy, then admin retry.
   If a human changes the issue status to conflict with an active run, sync reflects durable state
   or records post-dispatch withdrawal conflict according to policy; use explicit admin cancel/resume
   controls and audit rather than editing durable run rows.

@@ -1,0 +1,27 @@
+# Sanitized example overlay for the selected production ingress topology:
+# Cloudflare Tunnel -> loopback-only console-ingress Caddy -> control-plane:4320.
+# Copy/adapt privately on the host as docker-compose.proxy.yml (host-local, no secrets)
+# and pass with:
+#   docker compose --env-file .env.production \
+#     -f docker-compose.yml -f docker-compose.proxy.yml up -d --build \
+#     postgres control-plane console-ingress
+# Never start the base Compose caddy service on ports 80/443 on a host with a shared proxy.
+services:
+  console-ingress:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4330:8080"
+    volumes:
+      - ./deploy/Caddyfile.ingress:/etc/caddy/Caddyfile:ro
+    networks:
+      - internal
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config
+      - /data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

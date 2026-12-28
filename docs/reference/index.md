@@ -33,10 +33,14 @@ and the code ever differ.
 | Relay frames and registration | [`packages/protocol/src/relay.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/relay.ts) |
 | Workflow projections and artifacts | [`packages/protocol/src/workflow.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/workflow.ts), [`artifacts.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/artifacts.ts) |
 | Checkpoint contracts | [`packages/protocol/src/checkpoint.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/checkpoint.ts) |
+| Factory bootstrap / `factory_v1` policy | [`packages/protocol/src/factory.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/factory.ts) |
+| Secure publication contracts | [`packages/protocol/src/publication.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/publication.ts) |
+| Jira intake/lifecycle contracts and mapping | [`packages/protocol/src/jira.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/packages/protocol/src/jira.ts) |
 | Control-plane routes and auth | [`apps/control-plane/src/server.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/apps/control-plane/src/server.ts) |
 | Role policy | [`apps/control-plane/src/auth/policy.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/apps/control-plane/src/auth/policy.ts) |
 | Control-plane configuration | [`apps/control-plane/src/config.ts`](https://github.com/acastillo9/agent-actions-console/blob/main/apps/control-plane/src/config.ts) |
 | Trusted workflow | [`.github/workflows/superpowers-agent.yml`](https://github.com/acastillo9/agent-actions-console/blob/main/.github/workflows/superpowers-agent.yml) |
+| Host operations scripts/units | [`scripts/ops/`](https://github.com/acastillo9/agent-actions-console/tree/main/scripts/ops), [`deploy/systemd/user/`](https://github.com/acastillo9/agent-actions-console/tree/main/deploy/systemd/user), [`deploy/ops.env.example`](https://github.com/acastillo9/agent-actions-console/blob/main/deploy/ops.env.example) |
 
 ## Compatibility rule
 

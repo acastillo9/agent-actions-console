@@ -30,6 +30,7 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm docs:test
 pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 ```
@@ -97,18 +98,24 @@ pnpm --filter @agent-actions-console/web exec playwright test -g "pattern"
   1.10.0 is unavailable).
 - **Control plane:** config/auth/migrations/repositories/relay, production fail-closed config,
   OIDC signature/claims/replay/session revocation, OAuth/session/state/rotation/permission cache,
-  encrypted artifact store/key rotation, central redaction, append-only audit, retention.
+  encrypted artifact store/key rotation, central redaction, append-only audit, retention;
+  publication candidate/approval/upload/fixed-publisher/PR recovery/conflict/finalization; Jira
+  config/ADF/client/webhook/sync-mapping/outbox/retry; orchestration/bootstrap/exception tests.
 - **Web:** reducer idempotence/delta/replay, dialogs, composer, text-only rendering, workflow views,
-  XSS/remote image safety, checkpoint/new-run/login UI.
+  XSS/remote image safety, checkpoint/new-run/login UI, OrchestrationCard/FinishCard/
+  JiraSyncCard/RolloutBadge/verified-vs-reported receipt UI.
 - **Integration:** real Fastify/WebSocket bridge and PostgreSQL control plane with outbound runner
   and fake Pi; Phase 4 security and resume, load/reconnect, retention, backup/restore and key
-  rotation drills.
+  rotation drills; publication; Jira intake/lifecycle; factory bootstrap/terminal outcome.
 - **Static:** workflow_dispatch-only validation, pinned resources, read-only permissions, no static
-  runner token, no input/secret shell interpolation, bounded artifacts, no automatic push/PR.
+  runner token, no input/secret shell interpolation, bounded artifacts, no automatic push/PR;
+  Dockerfile git/askpass checks.
 - **E2E:** local console, control-plane login/list/detail/replay/completion/logout, Phase 3
-  dashboard workflow.
+  dashboard workflow, Jira-linked list/detail/roles/admin retry.
 - **Docs:** home/navigation/search/mobile/dark mode, protocol and installation pages, Mermaid
-  rendering, not-found page, and internal links.
+  rendering, not-found page, internal links, and full page/navigation coverage.
+- **Host operations:** `bash -n scripts/ops/*.sh`; Phase 5 backup/retention/restore-drill/monitor/
+  alert verification evidence recorded in `docs/verification/phase-5.md`.
 
 ## Documentation tests
 
@@ -147,4 +154,5 @@ sensitive content.
 - The pinned-Pi companion contract test skips cleanly when Pi 1.10.0 is not installed.
 - `pnpm dev`, `live:smoke`, and `live:phase3` are not automated gates.
 
-See [Verification evidence](/verification/) for recorded Phase 1–4 results and known limits.
+See [Verification evidence](/verification/) for recorded Phase 1–5, Plan 1–4, and production
+readiness results and known limits.

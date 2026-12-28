@@ -81,7 +81,7 @@ Production fails closed on incomplete/insecure values. See the
 | `JIRA_ENABLED` | `false` | Enables signed webhook/reconciliation intake; `JIRA_PROJECT_MAPPINGS` etc. are ignored while false. |
 | `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Bounded site identifier; HTTPS required for non-loopback Jira endpoints. |
 | `JIRA_WEBHOOK_SECRET` | required when enabled | 16–512 char no-whitespace secret for `X-Hub-Signature: sha256=...` HMAC over raw bytes. |
-| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` / `JIRA_SERVICE_ACCOUNT_ACCOUNT_ID` | email/token required when enabled; account id optional | Dedicated read-only service-account credential; never logged/returned/audited. Account id is an optional fallback loop guard when `/myself` is unavailable. |
+| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` / `JIRA_SERVICE_ACCOUNT_ACCOUNT_ID` | email/token required when enabled; account id optional | Dedicated Jira service account and API token: browse/read for intake; when `JIRA_SYNC_MODE=enabled`, grant only mapped-project issue transition + comment permissions (never administration/deletion; keep out of the Ready-transition group). Never logged/returned/audited. Account id is an optional fallback loop guard when `/myself` is unavailable. |
 | `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | name required; id optional | Exact Ready status name and optional numeric Jira status id. |
 | `JIRA_ALLOWED_ISSUE_TYPES` | `Task,Story,Bug` | Exact allowed issue type names. |
 | `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | empty | Optional exact actor account-id allowlist; empty relies on Jira workflow group restriction (service account always ignored). |
@@ -95,7 +95,7 @@ Production fails closed on incomplete/insecure values. See the
 | `JIRA_RECONCILE_INTERVAL_MS` / `JIRA_RECONCILE_LIMIT` | `60000` / `25` | Bounded Ready-JQL reconciliation and active-item withdrawal observation; automation-managed target statuses are not treated as human withdrawals. |
 | `JIRA_DRY_RUN` | `false` | Validation-only intake mode: validates webhook/issue/mapping/objective and returns receipt outcome `dry_run_validated` with no work item, GitHub dispatch, publication, or Jira write; forces sync mode `dry_run`. |
 | `JIRA_SYNC_MODE` | `disabled` | `disabled` (enqueue durable desired-state metadata but no writes), `dry_run` (simulate outbox operations with no Jira HTTP calls), or `enabled` (perform transitions/comments). Disabling sync never cancels active runs; persisted outbox metadata is retained. |
-| `JIRA_SYNC_TARGETS` | required when sync enabled | Comma-separated `category=StatusName[#statusId][@transitionId]` for `queued,in_progress,waiting_for_human,checkpointed,cancelled,failed,completed,in_review` (also configurable per-project in code); actual transition ids are recommended, otherwise exactly one available transition to the target status is resolved. Production fails closed without complete targets. |
+| `JIRA_SYNC_TARGETS` | required when sync enabled | Global comma-separated `category=StatusName[#statusId][@transitionId]` for `queued,in_progress,waiting_for_human,checkpointed,cancelled,failed,completed,in_review` (per-project `syncTargets` exists only in internal programmatic config input, not `JIRA_PROJECT_MAPPINGS` env syntax); actual transition ids are recommended, otherwise exactly one available transition to the target status is resolved. Production fails closed without complete targets. |
 | `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Bounded outbox worker concurrency, lease, and poll interval. |
 | `JIRA_SYNC_MAX_ATTEMPTS` / `JIRA_SYNC_RETRY_BASE_DELAY_MS` / `JIRA_SYNC_RETRY_MAX_DELAY_MS` | `8` / `1000` / `300000` | Exponential backoff+jitter and retry ceiling; Jira `Retry-After` is honored up to a one-hour hard bound; permanent 400/401/403/404/422 and retry exhaustion become visible dead letters (admin durable retry via `POST /api/runs/:id/jira-sync/retry`). |
 
@@ -154,6 +154,8 @@ Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
 | `RUN_DEADLINE_MS` | Variable | No | Default 325 minutes, below the 330-minute job timeout. |
 | `checkout_nonce` | Workflow dispatch input | Control-plane dispatch | Deterministic one-time dispatch binding; required for the pre-agent broker call and never passed to Pi. |
 | `target_repository_owner/name/id` | Workflow dispatch inputs | Control-plane dispatch | Exact allowlisted target checkout identity; target repositories need no console files. |
+| `start_mode` / `supervision_policy` | Workflow dispatch inputs | Control-plane dispatch | `manual`/`automatic` (default `manual`) and `legacy`/`factory_v1` (default `legacy`); host bootstrap/completion policy metadata. |
+| `resume_from_run_id` / `inactivity_timeout_ms` | Workflow dispatch inputs | Optional | Checkpointed source run UUID; optional bounded inactivity timeout override (60000–21600000). |
 
 There is no production `CONTROL_PLANE_RUNNER_TOKEN` secret. The workflow pins actions, Node, pnpm,
 Pi, and Superpowers and grants only `contents: read` and `id-token: write` for its own central
@@ -169,10 +171,17 @@ PR evidence; agent-reported PR links remain `reported`/unverified (`source`, `ve
 
 - `POSTGRES_PASSWORD` — required, also constructs the container `DATABASE_URL`.
 - `PUBLIC_URL` — required, overrides the env-file value for the container.
-- `PUBLIC_DOMAIN` — required by Caddy.
+- `PUBLIC_DOMAIN` — required by Caddy/Compose interpolation.
 
-Start with `docker compose --env-file .env.production up -d --build` so interpolation and the
-container env file use the same values.
-
-See [Operations runbook](/operations) and [Production deployment](/deployment/production) for
-procedures.
+Pass the same file for interpolation and container env: `--env-file .env.production`. On the
+validated production host with the host-local proxy overlay, start explicitly with:
+```bash
+docker compose --env-file .env.production \
+  -f docker-compose.yml -f docker-compose.proxy.yml \
+  up -d --build postgres control-plane console-ingress
+```
+For the reference direct-TLS stack only on a dedicated host with ports 80/443 free:
+`docker compose --env-file .env.production up -d --build postgres control-plane caddy`.
+Never run an unqualified `docker compose up` on the shared-proxy production host; it would start
+base Compose Caddy on ports 80/443. See [Operations runbook](/operations) and
+[Production deployment](/deployment/production) for procedures.

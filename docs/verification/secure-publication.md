@@ -1,6 +1,6 @@
 ---
 title: Secure GitHub PR Publication (Plan 2)
-description: Implemented candidate-bound approval, fixed Publisher App, encrypted bundle handoff, recoverable push/PR verification, tests, residual risks, and the unexecuted live acceptance runbook.
+description: Implemented candidate-bound approval, fixed Publisher App, encrypted bundle handoff, recoverable push/PR verification, tests, residual risks, and the historical live acceptance runbook (production acceptance is tracked in production-readiness verification).
 outline: deep
 ---
 
@@ -10,7 +10,9 @@ outline: deep
 **Scope:** Implemented Plan 2 on top of the accepted Plan 1 factory bootstrap/completion policy
 (commit `aab9472`). Uses fake Pi, disposable Git/bare repositories, local fake GitHub APIs, and
 temporary PostgreSQL databases only. No real publication, paid model calls, or live acceptance was
-run in this session.
+run in this session. Post-plan production acceptance is recorded in
+[Production Readiness Phase 3](production-readiness-phase-3-hosted-publication.md) and
+[Phase 4](production-readiness-phase-4-jira-rollout.md).
 
 ## Implemented contracts
 
@@ -277,7 +279,17 @@ calls. Final results:
   loopback bridge and legacy/manual runs and stays disabled by default; the trusted workflow never
   enables it, and hosted `factory_v1` publication never allows agent-side push/PR.
 
-## Opt-in live acceptance runbook (not executed)
+## Post-plan production acceptance status
+
+The Plan 2 session below did not execute live acceptance. Production readiness Phase 3
+(`docs/verification/production-readiness-phase-3-hosted-publication.md`) subsequently accepted
+hosted publication with a separate disposable Publisher App and human-only approvals, producing
+exactly one open PR and verified receipt `227a603e-0b15-499a-bc80-c22add5f8346`; production
+cutover in Phase 4 later produced verified receipt `a0776f88-abe5-41a4-876b-9bb835547aad` and PR
+#1 on `acastillo9/lora-marketplace`. Additional paid live negative/recovery runs were deferred to
+automated/fake coverage by explicit owner acceptance in Phase 3.
+
+## Opt-in live acceptance runbook (historical; not executed in the Plan 2 session)
 
 Do not run in the automated gate; it publishes to a real repository and may require paid model calls.
 

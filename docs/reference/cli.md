@@ -90,16 +90,20 @@ node packages/runner-bridge/dist/cli.js --remote \
 | `--github-run-attempt` | `RUN_GITHUB_RUN_ATTEMPT` | Required | GitHub Actions run attempt. |
 | `--run-ref` | `RUN_REF` | Required | Trusted target ref or base SHA for resume. |
 | `--run-sha` | `RUN_SHA` | Required | Resolved lowercase hex commit. |
+| `--target` | `RUN_TARGET` | None | Bounded target checkout path metadata supplied by the trusted workflow. |
 | `--objective` | `RUN_OBJECTIVE` | None | Bounded initial objective metadata. |
 | `--model` | `RUN_MODEL` | None | Allowlisted model passed to Pi. |
 | `--execution-mode` | `RUN_EXECUTION_MODE` | None | `inline` or `subagent` metadata. |
+| `--start-mode` | `RUN_START_MODE` | `manual` | `manual` or `automatic` host bootstrap metadata. |
+| `--supervision-policy` | `RUN_SUPERVISION_POLICY` | `legacy` | `legacy` or `factory_v1` host completion policy metadata. |
 | `--allow-finish-publish` | `RUN_FINISH_PUBLISH_ENABLED` | Off | Opt-in local finish publish choices; strict boolean env. Detached CI never offers local merge. |
+| `--publication-wait-timeout-ms` | `RUN_PUBLICATION_WAIT_TIMEOUT_MS` | `30000` | Bounded wait for verified publication receipt before `factory_v1` `push_pr` finalization; timeout fails `publication_failed`. |
 | `--inactivity-timeout-ms` | `RUN_INACTIVITY_TIMEOUT_MS` | `1800000` | `0` disables; resets on activity. |
 | `--awaiting-human-timeout-ms` | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | `1800000` | Separate pending-dialog timeout; never approves. |
 | `--deadline-ms` | `RUN_DEADLINE_MS` | `19500000` (325m) | Below GitHub's 6-hour limit. |
 | `--artifact-dir` | `RUN_ARTIFACT_DIR` | `.agent-actions-console/artifacts` | Writes `run-summary.json` and `events.jsonl`; use a temp path. |
 | `--final-ack-timeout-ms` | `RUN_FINAL_ACK_TIMEOUT_MS` | `15000` | Wait for durable `run_finalized` ack carrying canonical `acceptedOutcome`; fail closed exit `1` on missing/malformed/mismatched/timeout. |
-| `--heartbeat-interval-ms` | — | `15000` | Relay heartbeat interval. |
+| `--heartbeat-interval-ms` | `RUNNER_HEARTBEAT_INTERVAL_MS` | `15000` | Relay heartbeat interval (optional env override). |
 | `--reconnect-base-delay-ms` / `--reconnect-max-delay-ms` | — | `500` / `15000` | Backoff bounds with jitter. |
 | `--outbox-max-events` / `--outbox-max-bytes` | — | `10000` / `33554432` | Bounded unacknowledged-event memory. |
 | `--settle-timeout-ms` | — | `15000` | Wait for `agent_settled` during normal shutdown. |

@@ -159,7 +159,7 @@ remain distinct from `workflow_incomplete`.
 | `RUN_INACTIVITY_TIMEOUT_MS` | 30m | Resets on activity; timeout finalizes `failed/inactivity_timeout`. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | 30m | Attached to pending dialogs; does not reset on unrelated events; finalizes `failed/awaiting_human_timeout` without approval. |
 | `RUN_DEADLINE_MS` | 325m | Below the 330m workflow timeout. Requests safe-boundary checkpoint/finalization before GitHub termination. |
-| `DISPATCH_TIMEOUT_MS` | 120s | Pending browser dispatch with no runner finalizes `failed/dispatch_timeout`. |
+| `DISPATCH_TIMEOUT_MS` | 600s (`600000`) | Pending GitHub-dispatched run with no runner finalizes `failed/dispatch_timeout`; queued control-plane Jira work waiting for capacity is not counted. |
 | `RUNNER_OFFLINE_TIMEOUT_MS` | 300s | Disconnected runner finalizes `failed/runner_unreachable`. |
 | `--final-ack-timeout-ms` | 15s | Runner waits for durable acknowledgement of `run_finalized` carrying canonical `acceptedOutcome` before exit; mismatch/absence/timeout exits `1`. |
 | `--checkpoint-settle-timeout-ms` | 15s | Wait for `agent_settled` during checkpoint request. |

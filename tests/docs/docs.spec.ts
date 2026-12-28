@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import path from "node:path";
 
 test.describe("documentation site", () => {
   test("renders the landing page and primary calls to action", async ({ page }) => {
@@ -122,5 +124,50 @@ test.describe("documentation site", () => {
     }
 
     expect(checked.size).toBeGreaterThan(20);
+  });
+
+  test("covers every documentation page in navigation and resolves every route", async ({
+    request,
+  }) => {
+    const docsRoot = path.resolve(process.cwd(), "docs");
+    const config = fs.readFileSync(path.join(docsRoot, ".vitepress", "config.ts"), "utf8");
+    const internalLinks = [...config.matchAll(/link:\s*"(\/[^"#]*)"/g)].map(
+      (match) => match[1] ?? "",
+    );
+    const navigationBases = new Set(
+      internalLinks.map((link) => link.replace(/^\/|\/$/g, "")).filter(Boolean),
+    );
+    const pages: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === ".vitepress" || entry.name === "public") continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".md")) pages.push(full);
+      }
+    };
+    walk(docsRoot);
+
+    const routes = pages.map((file) => {
+      const relative = path.relative(docsRoot, file).replaceAll(path.sep, "/");
+      if (relative === "index.md") return "/";
+      const route = relative.replace(/\.md$/, "").replace(/\/index$/, "/");
+      return route.startsWith("/") ? route : `/${route}`;
+    });
+    const uncovered = routes.filter((route) => {
+      if (route === "/") return false;
+      const base = route.replace(/^\/|\/$/g, "");
+      return !navigationBases.has(base);
+    });
+    expect(uncovered, "Markdown pages missing from VitePress navigation").toEqual([]);
+
+    for (const route of routes) {
+      const response = await request.get(route);
+      expect(response.status(), `route ${route}`).toBeLessThan(400);
+    }
+    for (const link of internalLinks) {
+      const response = await request.get(link);
+      expect(response.status(), `navigation link ${link}`).toBeLessThan(400);
+    }
   });
 });

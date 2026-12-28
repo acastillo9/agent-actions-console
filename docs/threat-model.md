@@ -4,11 +4,13 @@ description: Confirmed production decisions, trust boundaries, threat controls, 
 outline: deep
 ---
 
-# Threat Model and Phase 4 Production Decisions
+# Threat Model and Production Decisions
 
-**Date:** 2026-12-20
-**Scope:** Phase 4 production hardening for the browser console that supervises `pi --mode rpc` +
-Superpowers on ephemeral GitHub Actions runners. Preserves the Phase 1 loopback bridge, Phase 2
+**Date:** 2026-12-20 (Phase 4), updated 2026-12-27 (Phase 5 operations)
+**Scope:** Production hardening and operations for the browser console that supervises
+`pi --mode rpc` + Superpowers on ephemeral GitHub Actions runners: Phase 4 auth/dispatch/audit/
+checkpoint hardening, Plans 1–4 factory bootstrap/publication/Jira intake and lifecycle sync, and
+Phase 5 host operations/backup/restore/monitoring. Preserves the Phase 1 loopback bridge, Phase 2
 durable control plane/relay, and Phase 3 Superpowers workflow/dashboard contracts.
 
 ## Confirmed owner decisions (recorded before infrastructure code)
@@ -17,7 +19,7 @@ These decisions were confirmed by the project owner before Phase 4 infrastructur
 
 | Decision | Confirmed choice |
 |---|---|
-| Deployment topology | **Containerized single-node.** One control-plane container behind a TLS-terminating reverse proxy (Caddy in the reference deployment), PostgreSQL 18.7 on a private volume/network, and an encrypted local artifact volume. HTTPS/WSS is terminated at the proxy; production `PUBLIC_URL` must be `https://`. No multi-instance/HA or multi-region failover. |
+| Deployment topology | **Containerized single-node.** One control-plane container behind a TLS-terminating ingress: base Compose Caddy in the reference direct-TLS variant, or the selected production topology Cloudflare Tunnel -> loopback-only `console-ingress` Caddy (`127.0.0.1:4330`) -> `control-plane:4320` (base Compose Caddy not started), with PostgreSQL 18.7 on a private volume/network and an encrypted local artifact volume. HTTPS/WSS is terminated at the public edge/proxy; production `PUBLIC_URL` must be `https://`. No multi-instance/HA or multi-region failover; one Jira Cloud site initially. |
 | Artifact storage | **Encrypted local artifact store.** Checkpoint session JSONL, Git state/diffs, untracked file payloads, and private artifacts are bounded and encrypted at rest with application-level AES-256-GCM using a key supplied from secrets/environment. Metadata/references live in PostgreSQL. Backup/restore covers PostgreSQL plus the artifact volume; retention deletion removes blobs and metadata. |
 | Repository allowlist | **Configurable exact allowlist, fail-closed.** `GITHUB_WORKFLOW_REPOSITORY=owner/name=repository_id` identifies the single trusted repository hosting the reviewed workflow and runner source (required with immutable ID in production). `ALLOWED_REPOSITORIES` separately lists exact target `owner/name=repository_id` entries (no wildcards, empty denies all); `ALLOWED_WORKFLOW_REFS` contains exact trusted central workflow refs (for example `refs/heads/main`). The fixed `.github/workflows/superpowers-agent.yml` and `workflow_dispatch` event are enforced. OIDC claims bind the central workflow repository/ID; pending run, target registration, checkout grant, permission checks, checkpoint, publication, and GitHub API metadata bind the separate target repository owner/name/immutable ID. Target repositories need no workflow or runner files. Documentation/tests use the `acastillo9/...` example owner; deployment configuration is environment-specific. |
 | Operator roles | **GitHub permission + explicit approver/admin lists.** `read`/`triage` -> `viewer`; `write`/`maintain` -> `operator` (view runs/artifacts, prompt, steer, follow-up, dialog response, RPC abort); explicit `APPROVER_GITHUB_LOGINS` or repository admin -> `approver` (finish/publish/PR approvals); explicit `ADMIN_GITHUB_LOGINS` or repository admin -> `admin` (browser dispatch, run cancellation, checkpoint/resume dispatch, retention/operations). Explicit approver/admin logins must still have current repository access. Permissions are re-checked with a bounded cache (default 60s, maximum 300s) so access removal is denied within the cache bound. |
@@ -197,9 +199,11 @@ flowchart LR
   timeouts are enforced. Valid signed events persist a bounded durable receipt and return quickly;
   temporary DB failures permit Jira retry, permanent signature/schema failures do not loop.
 - **Authenticated current state is authoritative:** webhook payloads are untrusted data. The
-  control plane uses a dedicated read-only Jira service-account credential over HTTPS/loopback-only
-  test endpoints with bounded timeouts/response sizes and no arbitrary redirects to fetch
-  `/rest/api/3/myself` and `/rest/api/3/issue/{id}?expand=changelog` and verify current site origin,
+  control plane uses a dedicated Jira service-account credential (browse/read for intake; when
+  `JIRA_SYNC_MODE=enabled`, mapped-project issue transition + comment rights only, never
+  administration/deletion, and excluded from the Ready-transition group; see Boundary 3c) over
+  HTTPS/loopback-only test endpoints with bounded timeouts/response sizes and no arbitrary redirects
+  to fetch `/rest/api/3/myself` and `/rest/api/3/issue/{id}?expand=changelog` and verify current site origin,
   immutable issue id/key, exact server-side project mapping, allowed issue type, exact Ready status
   identity, latest Ready-entering transition, and authorized source actor. The service account is
   ignored to prevent automation loops; optional exact actor allowlist plus Jira workflow group
@@ -370,7 +374,10 @@ flowchart LR
   before GitHub termination; if no safe boundary can be reached, the run fails closed with an
   explicit reason. Always enforce live-job deadlines even though cross-run resume is supported.
 - Single-node container deployment: control-plane and PostgreSQL volumes persist across restarts;
-  Caddy terminates TLS to the internal control-plane port. Production config fails closed if
+  the selected production ingress terminates public TLS at Cloudflare and routes through the
+  loopback-only `console-ingress` Caddy to the internal control-plane port (reference direct-TLS
+  variant uses base Compose Caddy); base Compose Caddy is not started on ports 80/443 where a shared
+  host proxy exists. Production config fails closed if
   `NODE_ENV=production`/`CONTROL_PLANE_ENV=production` with any shared Phase 2 token, non-HTTPS
   public URL, missing GitHub OAuth/OIDC/App/session/encryption config, empty allowlist/ref policy,
   or wildcard repository entries. `/healthz`/`/readyz` are liveness/readiness only (no secrets, no
@@ -451,8 +458,17 @@ flowchart LR
   URLs; tests that use dev tokens explicitly run in non-production mode and are not a production
   deployment path.
 - **GitHub App/OAuth live credentials** are deployment secrets; automated verification uses
-  generated OIDC keys/JWKS and local GitHub API fixtures. Live acceptance was executed on
+  generated OIDC keys/JWKS and local GitHub API fixtures. Initial live acceptance was executed on
   2026-12-21 with a disposable private repository, temporary Cloudflare tunnel, and disposable
   GitHub OAuth/App credentials; it exposed GitHub's immutable-ID OIDC `sub` claim format, fixed in
-  commit `6504002` and confirmed with a fresh live run. Those disposable resources were removed
-  afterward; real deployments still must configure and protect their own credentials.
+  commit `6504002` and confirmed with a fresh live run. Production readiness Phases 1–5 then
+  deployed and validated the persistent Hostinger VPS single-node deployment, selected
+  Cloudflare Tunnel/`console-ingress` topology, hosted publication/Jira cutover, schedules,
+  retention, restore drill, and monitoring. Disposable stack/tunnel/target-repo resources were
+  removed; the owner reported disposing of GitHub App registrations `6417183`/`6366879` on
+  2026-12-27 (owner-attested, not independently API-reverified by the agent), while production Apps
+  `6418365`/`6330513` remain in use. See
+  [production-readiness Phase 2](/verification/production-readiness-phase-2-vpc-release),
+  [Phase 3](/verification/production-readiness-phase-3-hosted-publication),
+  [Phase 4](/verification/production-readiness-phase-4-jira-rollout), and
+  [Phase 5](/verification/phase-5).

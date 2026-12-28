@@ -84,8 +84,13 @@ complete secret detector or a security boundary.
 :::
 
 The system never automatically pushes, opens a pull request, merges, approves a dialog, or restores
-in-flight tool state. Finish publishing is opt-in locally and unavailable in the read-only trusted
-Actions workflow. See the [threat model](/threat-model) and [roles and security](/deployment/security-and-roles).
+in-flight tool state. Finish publishing is opt-in locally; for hosted `factory_v1` runs, the
+separate fixed control-plane Publisher App may push one exact feature ref and create/reuse one PR
+only after an explicit candidate-bound human approval (never auto-merge, never agent-side push/PR).
+Jira lifecycle sync reflects durable state to configured statuses/comments and moves issues to In
+Review only from a correlated verified GitHub publication receipt; it never marks Done/resolved or
+auto-requeues failures. See the [threat model](/threat-model) and
+[roles and security](/deployment/security-and-roles).
 
 ## Next steps
 

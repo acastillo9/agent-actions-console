@@ -25,9 +25,9 @@ this console and must be preserved; there is no console cron entry.
 
 | Schedule (UTC) | Unit | Purpose |
 |---|---|---|
-| Daily `03:30` (+ randomized ≤5m) | `agent-actions-console-backup.timer` → `.service` | One paired PostgreSQL + artifact backup generation, verification, optional encrypted off-host copy, local retention, alert on failure |
-| Daily `04:30` (+ randomized ≤5m) | `agent-actions-console-retention.timer` → `.service` | One `--retention-cleanup` run with bounded timeout, JSON/cutoff/audit/active-data verification, alert on failure |
-| Every 15 minutes | `agent-actions-console-monitor.timer` → `.service` | Content-free operational checks and alert/recovery dispatch |
+| Daily `03:30` (+ randomized ≤5m, `Persistent=true`) | `agent-actions-console-backup.timer` → `.service` | One paired PostgreSQL + artifact backup generation, verification, optional encrypted off-host copy, local retention, alert on failure |
+| Daily `04:30` (+ randomized ≤5m, `Persistent=true`) | `agent-actions-console-retention.timer` → `.service` | One `--retention-cleanup` run with bounded timeout, JSON/cutoff/audit/active-data verification, alert on failure |
+| Every 15 minutes (`OnCalendar=*:0/15`) | `agent-actions-console-monitor.timer` → `.service` | Content-free operational checks and alert/recovery dispatch |
 | On timer/service failure | `agent-actions-console-alert.service` | Generic sanitized failure alert if a job exits abnormally |
 
 Host paths:
@@ -37,9 +37,9 @@ Host paths:
 | `/opt/agent-actions-console` | Release checkout, Compose files, scripts, `.env.production` (`0600`) |
 | `/opt/agent-actions-console/backups/agent-actions-console/<UTC timestamp>/` | Private local paired generation (`0700` dir; `0600` files) |
 | `/home/acastillo/.config/agent-actions-console/ops.env` | Host-only operations config (`0600`, outside repository); copy from `deploy/ops.env.example` |
-| `/home/acastillo/.config/agent-actions-console/offhost_ed25519` | Dedicated SSH key for the approved off-host destination (`0600`) |
-| `/home/acastillo/.config/agent-actions-console/secrets/backup-passphrase` | Backup archive encryption passphrase file (`0600`), separate from backups and vaulted externally |
-| `/home/acastillo/.local/state/agent-actions-console/` | Content-free job state JSON, baseline, sanitized logs, `alerts.log` (`0700`/`0600`) |
+| `/home/acastillo/.config/agent-actions-console/offhost_ed25519` (+ `.pub`) | Dedicated SSH key pair for the approved off-host destination (`0600`; pair already generated, destination authorization pending off-host enablement) |
+| `/home/acastillo/.config/agent-actions-console/secrets/backup-passphrase` | Backup archive encryption passphrase file (`0600`), **create when off-host copy is enabled**; separate from backups and vaulted externally |
+| `/home/acastillo/.local/state/agent-actions-console/` | Content-free job state JSON, baseline, and private `logs/` directory (`alerts.log`, job logs) with `0700`/`0600` modes |
 
 **Recovery objectives and owners (confirmed 2026-12-27):** RPO **24 hours**, RTO **4 hours**;
 on-call/alert owner **`acastillo9`**. Single-node deployment has no HA; HA/multi-region failover
@@ -81,7 +81,9 @@ jq . /home/acastillo/.local/state/agent-actions-console/monitor-last-run.json
 State files are content-free JSON (`backup-last-success.json`, `retention-last-success.json`,
 `offhost-last-success.json`/`offhost-last-skipped.json`, `restore-drill-last-result.json`,
 `monitor-last-run.json`, plus failure markers). They contain counts, timestamps, hashes, sizes, and
-fixed codes only.
+fixed codes only. Human-readable sanitized logs (`alerts.log`, backup/retention/restore-drill/
+operations logs) live under `/home/acastillo/.local/state/agent-actions-console/logs/`; cooldown/
+active alert markers live under the state directory `alerts/`.
 
 ## Backup
 
@@ -104,9 +106,9 @@ success/failure state plus a sanitized alert.
 
 When a separate SSH host is provisioned:
 
-1. Generate/authorize the dedicated SSH key already present at
+1. Authorize the dedicated SSH key already present at
    `/home/acastillo/.config/agent-actions-console/offhost_ed25519` (public key:
-   `~/.config/agent-actions-console/offhost_ed25519.pub`).
+   `~/.config/agent-actions-console/offhost_ed25519.pub`) on the separate destination host.
 2. Create the passphrase file (`0600`) with a high-entropy passphrase, store it in the approved
    external secret manager (separately from backups), and populate the `AAC_OFFHOST_*` fields in
    `ops.env` plus `AAC_OFFHOST_ENABLED=true`.
@@ -158,10 +160,13 @@ scripts/ops/restore-drill.sh [backup-generation-dir]
 ```
 
 `restore-drill.sh` selects a verified generation, creates a separate disposable Compose project and
-network/volumes, publishes only a loopback port, uses new random DB/session secrets and dummy GitHub
-keys, points GitHub endpoints at dead loopback, sets `JIRA_ENABLED=false`,
-`JIRA_SYNC_MODE=disabled`, `PUBLISHING_ENABLED=false`, and uses the original private artifact key
-ring only to decrypt restored artifacts. It:
+network/volumes, publishes only a loopback port, builds a sanitized disposable copy of the base
+Compose file (removing the `.env.production` `env_file` mount so unrelated production credentials
+are not loaded), uses new random DB/session secrets and dummy GitHub keys, points GitHub endpoints
+at dead loopback, sets `JIRA_ENABLED=false`, `JIRA_SYNC_MODE=disabled`,
+`PUBLISHING_ENABLED=false`, and uses the original private artifact key ring only to decrypt restored
+artifacts. Operational prerequisites on the host: `bash`, `docker compose`, `jq`, `timeout`,
+`flock`, `python3` (required by `restore-drill.sh`), and `gpg`/`ssh` for off-host-copy. It:
 
 1. Restores `database.dump` and `artifacts.tgz` into the disposable stack, starts the control plane,
    and measures restore-to-ready time.
@@ -262,6 +267,11 @@ maintenance action requiring separate approval; Phase 5 drills use disposable re
 
 ## Disable/rollback and accepted limits
 
+- Host paths and ingress recovery: use the sanitized templates
+  `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`, and
+  `deploy/cloudflare-tunnel.example.yml` if the host-local `.local/console-ingress/` files or
+  `docker-compose.proxy.yml` must be reconstructed; keep a private backup of those host-local
+  files and never commit tunnel credentials.
 - Disable schedules safely without stopping the application or deleting data:
   `systemctl --user disable --now agent-actions-console-monitor.timer agent-actions-console-retention.timer agent-actions-console-backup.timer`.
 - Restore a prior schedule only after confirming exactly one console job will exist; preserve the

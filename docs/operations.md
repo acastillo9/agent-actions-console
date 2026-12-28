@@ -14,16 +14,17 @@ Phase 4 adds production authentication and hardening: GitHub OIDC runner identit
 operator sessions with per-repository roles, least-privilege GitHub App browser dispatch/cancel,
 per-action authorization, append-only audit, centralized limits/redaction, content-free metrics,
 30-day run/artifact and 365-day audit retention, an encrypted local artifact store, and safe-
-boundary cross-run checkpoint/resume. Plan 4 adds signed Jira intake/lifecycle synchronization
+boundary cross-run checkpoint/resume. Plans 3–4 add signed Jira intake and lifecycle synchronization
 through a transactional PostgreSQL outbox, configured status/transition policy, bounded
 metadata-only comments with deterministic markers, retry/dead-letter visibility and admin retry,
 loop prevention, dry-run/staged rollout, and console sync visibility; only independently verified
 GitHub publication receipts move issues to In Review (never auto-merge or Done). Phase 5 adds
-scheduled paired backups, monitored retention, encrypted off-host copy support, content-free
-operational monitoring, disposable restore/key-rotation drills, and documented ownership,
-RPO/RTO, disable/rollback, and accepted single-node limits. Production is a **containerized
-single-node** deployment behind TLS; shared Phase 2 tokens remain only for local/test mode and are
-rejected in production. See
+scheduled paired backups, monitored retention, content-free operational monitoring, disposable
+restore/key-rotation drills, and documented ownership, RPO/RTO, disable/rollback, and accepted
+single-node limits. Encrypted off-host copy and real external alert delivery remain owner-accepted
+**BLOCKED** interims (local paired backups and sanitized local alerts are active; follow-up target
+2027-01-10). Production is a **containerized single-node** deployment behind TLS; shared Phase 2
+tokens remain only for local/test mode and are rejected in production. See
 [Jira software factory verification](/verification/jira-software-factory),
 [Phase 5 production operations verification](/verification/phase-5), and the
 [backup, retention, and rotation runbook](/deployment/backup-and-retention).
@@ -101,8 +102,8 @@ pnpm docs:test:dev  # dev-server regression suite only
 
 The site is rooted at `docs/index.md`. Reader guides live under `docs/guide/`, `docs/console/`,
 `docs/deployment/`, `docs/reference/`, and `docs/development/`; the existing architecture,
-operations, threat model, and Phase 1–4 verification reports remain canonical references and are
-linked from the navigation. Configuration, sidebar entries, branding, and Mermaid options live in
+operations, threat model, and Phase 1–5 / Plan 1–4 / production-readiness verification reports
+remain canonical references and are linked from the navigation. Configuration, sidebar entries, branding, and Mermaid options live in
 `docs/.vitepress/config.ts`; theme and brand CSS live in `docs/.vitepress/theme/`; static assets
 live in `docs/public/`. `playwright.docs.config.ts` and `tests/docs/docs.spec.ts` cover landing
 content, navigation, local search, Mermaid rendering, mobile navigation, dark mode, not-found
@@ -115,30 +116,56 @@ calls.
 ## Production deployment (containerized single-node)
 
 Reference files: `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`,
-`deploy/env.production.example`, `scripts/ops/backup.sh`, `scripts/ops/restore.sh`.
+`deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`,
+`deploy/cloudflare-tunnel.example.yml`, `deploy/env.production.example`,
+`deploy/ops.env.example`, `deploy/systemd/user/agent-actions-console-*.{service,timer}`, and
+`scripts/ops/*`.
+
+The validated single-node topology has two variants. The **reference direct-TLS** variant runs the
+base Compose `caddy` service on host ports 80/443 and is only for a dedicated host with those ports
+free. The **selected production topology** runs Cloudflare Tunnel → loopback-only `console-ingress`
+Caddy container (`127.0.0.1:4330` → `control-plane:4320`); base Compose `caddy` is **not** started.
+Never run an unqualified `docker compose up` on the production host or start base Compose Caddy on
+ports 80/443 (see [Selected production topology](#selected-production-topology) and the sanitized
+templates in `deploy/`).
 
 1. **Prepare secrets/config privately.** Copy `deploy/env.production.example` to `.env.production`
-   (git-ignored; never commit), fill random high-entropy secrets, and export `POSTGRES_PASSWORD`,
-   `PUBLIC_URL`, and `PUBLIC_DOMAIN` for Compose. Keep the file mode `0600`. Production starts with
-   `NODE_ENV=production`; config validation fails closed if any shared Phase 2 token is present,
-   `PUBLIC_URL` is not `https://`, `COOKIE_SECURE` is disabled, or GitHub OAuth/OIDC/App, exact
-   repository allowlist/id, workflow-ref policy, `SESSION_SECRET`, artifact store path/key, or
-   GitHub endpoints are missing/invalid.
+   (git-ignored; never commit), fill random high-entropy secrets, and keep the file mode `0600`.
+   Pass the same file to Compose with `--env-file .env.production` for interpolation; do not export
+   secrets into shell history. Production starts with `NODE_ENV=production`; config validation fails
+   closed if any shared Phase 2 token is present, `PUBLIC_URL` is not `https://`, `COOKIE_SECURE` is
+   disabled, GitHub OAuth/OIDC/App, exact repository allowlist/id, workflow-ref policy,
+   `SESSION_SECRET`, artifact store path/key, or GitHub endpoints are missing/invalid; publishing
+   and Jira sync configuration also fail closed when enabled incompletely.
 2. **Configure GitHub OAuth/App/OIDC.** See “GitHub production configuration” below. The control
    plane container only needs outbound HTTPS to GitHub APIs over the internal/network path; the
-   runner connects outbound to `PUBLIC_URL` through Caddy.
-3. **Start the single-node stack.**
+   runner connects outbound to `PUBLIC_URL` through the selected ingress. Jira webhook ingress and
+   optional hosted Publisher configuration are documented in [Jira setup](/deployment/jira-setup)
+   and [GitHub setup](/deployment/github-setup).
+3. **Start the single-node stack.** On the selected production host with the host-local proxy
+   overlay (`docker-compose.proxy.yml`, adapted from `deploy/docker-compose.proxy.example.yml`):
    ```bash
-   docker compose up -d --build
-   docker compose ps
+   docker compose --env-file .env.production \
+     -f docker-compose.yml -f docker-compose.proxy.yml \
+     up -d --build postgres control-plane console-ingress
+   docker compose --env-file .env.production \
+     -f docker-compose.yml -f docker-compose.proxy.yml ps
+   ```
+   For the reference direct-TLS variant on a dedicated host only (ports 80/443 free):
+   ```bash
+   docker compose --env-file .env.production up -d --build postgres control-plane caddy
+   docker compose --env-file .env.production ps
    ```
    Compose runs one control-plane container (non-root, read-only root filesystem, dropped
    capabilities, tmpfs `/tmp`, private artifact volume `/var/lib/aac/artifacts`), PostgreSQL 18.7
-   with a persistent volume/healthcheck, and Caddy terminating HTTPS/WSS with security headers and
-   proxying only to the internal control-plane port. The app port is not published directly.
-4. **Verify liveness/readiness/TLS.** `GET https://<domain>/healthz` returns protocol metadata with
-   no secrets; `/readyz` checks PostgreSQL. All run/artifact/WebSocket/audit/metrics routes require
-   a GitHub-authenticated operator session. Do not bypass Caddy or publish shared tokens.
+   with a persistent volume/healthcheck, and either `console-ingress` (loopback-only security-header
+   Caddy behind Cloudflare Tunnel) or reference `caddy` (direct HTTPS/WSS on 80/443). The app port
+   is not published publicly.
+4. **Verify liveness/readiness/TLS.** `GET https://<domain>/healthz` returns protocol metadata and
+   safe public rollout flags with no secrets; `/readyz` checks PostgreSQL. Operator run/artifact/
+   WebSocket/audit/metrics routes require a GitHub-authenticated operator session; `/api/session`
+   is auth-mode discovery and the Jira webhook is HMAC-authenticated. Do not bypass ingress or
+   publish shared tokens or database/metrics/audit ports.
 5. **Allow only trusted workflow/target repositories/refs.** Production is not a sandbox for
    untrusted repository code: the central workflow builds trusted console source first, brokers a
    one-time read-only target token, then runs Pi in the allowlisted target checkout with model
@@ -174,9 +201,11 @@ tokens, keys, and database URLs.
 | `JIRA_ENABLED` | `false` | Feature-disabled-by-default signed Jira Cloud intake; production fails closed when enabled with incomplete/insecure config |
 | `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Site identifier and base URL (HTTPS required for non-loopback) |
 | `JIRA_WEBHOOK_SECRET` | required when enabled | HMAC-SHA256 webhook secret (`X-Hub-Signature: sha256=...` over raw bytes); never logged |
-| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` | required when enabled | Dedicated read-only Jira service-account credential; never logged/returned/audited |
+| `JIRA_SERVICE_ACCOUNT_EMAIL` / `JIRA_API_TOKEN` | required when enabled | Dedicated Jira service account and API token: browse/read for intake; when `JIRA_SYNC_MODE=enabled`, grant only mapped-project issue transition + comment permissions (never admin/delete; keep out of the Ready-transition group). Never logged/returned/audited |
+| `JIRA_SERVICE_ACCOUNT_ACCOUNT_ID` | empty | Optional fallback service-account account id for loop prevention when `/myself` is unavailable |
 | `JIRA_READY_STATUS` / `JIRA_READY_STATUS_ID` | required/optional | Exact Ready status name and optional numeric status id |
 | `JIRA_ALLOWED_ISSUE_TYPES` / `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | `Task,Story,Bug` / empty | Allowed issue types and optional exact actor account-id allowlist (service account always ignored) |
+| `JIRA_ACCEPTANCE_CRITERIA_FIELD` | optional fallback | Global acceptance-criteria Jira field id used when a mapping omits its per-project field id |
 | `JIRA_PROJECT_MAPPINGS` | required when enabled | Exact comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; allowlisted immutable target repository id + exact target baseRef (independent of central workflow refs) + configured model + `automatic + factory_v1` |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Bounded raw webhook body, Jira API timeout, and response size |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded content conversion; missing/oversized acceptance criteria or oversized objective reject with typed outcomes |
@@ -277,10 +306,11 @@ tokens, keys, and database URLs.
   blobs still require the external secret-manager key ring; off-host copy is implemented but
   currently disabled for the owner-accepted local-only interim (exit criterion BLOCKED).
 - **Restore:** Validation and drills use `scripts/ops/restore-drill.sh [backup-dir]` on isolated
-  disposable resources (separate project/volumes/loopback port, separate DB/session credentials,
-  dummy GitHub keys with dead loopback endpoints, Jira/publishing disabled, original artifact key
-  ring only for decryption), measuring restore-to-ready and validating schema counts, auth
-  denials, artifact decryption, disposable key rotation, cleanup, and production unchanged.
+  disposable resources (separate project/volumes/loopback port, sanitized disposable Compose file
+  without `.env.production`, separate DB/session credentials, dummy GitHub keys with dead loopback
+  endpoints, Jira/publishing disabled, original artifact key ring only for decryption), measuring
+  restore-to-ready and validating schema counts, auth denials, artifact decryption, disposable key
+  rotation, cleanup, and production unchanged.
   Production `scripts/ops/restore.sh <backup-dir>` is guarded by `RESTORE_LIVE_CONFIRM=YES` and an
   explicit approved maintenance plan, uses the host proxy overlay/`console-ingress` when present
   (never starting base Compose Caddy on ports 80/443), stops only console services, restores
@@ -343,8 +373,9 @@ Internet HTTPS/WSS
 The repository base Compose `caddy` service is **not** started; no competing Caddy binds host
 ports 80/443. Unrelated host applications (`budget-api`, its `caddy`/`nginx`, networks/volumes)
 must remain untouched. Host-local overlay/details are recorded in
-`/opt/agent-actions-console/.local/console-ingress/README.md`. PostgreSQL is not published on a host
-port.
+`/opt/agent-actions-console/.local/console-ingress/README.md`; sanitized recovery templates are
+versioned at `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`, and
+`deploy/cloudflare-tunnel.example.yml` (no secrets). PostgreSQL is not published on a host port.
 
 ### Release/update and rollback (console-owned services only)
 
@@ -458,20 +489,20 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
 
 ## Durable data, audit, and recovery behavior
 
-- PostgreSQL migration 2 tables: `runs` (adds dispatch/resume/workflow fields and `checkpointed`
-  status), `run_events` (unique `(run_id, sequence)`), `commands` (unique `(run_id, command_id)`),
-  `operator_sessions` (hashed tokens/encrypted OAuth token), `oauth_states` (single-use hashed
-  state/nonce), `runner_sessions` (hashed bound tokens/revocation/grace), `oidc_replays` (hashed
-  `jti`/token expiry), `dispatch_requests` (actor idempotency key/request hash/state),
-  `checkpoints`/`checkpoint_artifacts` (bounded metadata/references), `audit_log` (append-only
-  trigger rejects UPDATE/DELETE), and `schema_migrations`. Migration 3 adds `run_orchestration`
-  (one-to-one policy/bootstrap/factory gate state, backfilled manual/legacy), durable
-  `run_approval_records` (decision/choice/actor role/correlation/revision), `run_verification_exceptions`
-  (authorized host-recorded exceptions), and command sender actor columns. Migration 5 adds
-  `runs.work_item_id`, `dispatch_requests` `retrying` state support, `jira_webhook_receipts` (bounded
-  webhook/reconciliation inbox and delivery dedupe), and `work_items` (server-derived Jira identity/
-  mapping/state/retry/lease/run/publication linkage). Migrations run under an advisory lock and are
-  idempotent.
+- PostgreSQL migrations 1–7 are applied automatically under an advisory lock and are idempotent:
+  migration 1 creates baseline run/event/command tables; migration 2 adds Phase 4 auth/dispatch/
+  checkpoint/audit tables (`operator_sessions`, `oauth_states`, `runner_sessions`, `oidc_replays`,
+  `dispatch_requests`, `checkpoints`/`checkpoint_artifacts`, append-only `audit_log`), workflow/run
+  columns and `checkpointed` status; migration 3 adds `run_orchestration`, durable
+  `run_approval_records`, `run_verification_exceptions`, and command sender actor columns;
+  migration 4 adds secure publication tables (`publication_requests`, `publication_artifacts`,
+  `publication_receipts`) and approval binding/consumption columns; migration 5 adds
+  `runs.work_item_id`, `dispatch_requests.retrying`, `jira_webhook_receipts`, and `work_items`;
+  migration 6 adds `jira_work_item_sync_states`, `jira_outbox_operations`, mapping SQL/triggers;
+  migration 7 adds central workflow repository identity (`runs.workflow_repository_*`),
+  `runs.checkout_binding_hash`, central-repo workflow-run uniqueness, and
+  `runner_checkout_grants`. Publication bundle bytes/session/checkpoint artifacts live only in the
+  encrypted artifact store with metadata/references in PostgreSQL.
 - Runner events are bounded/validated, centrally redacted deterministically, persisted
   transactionally with run/command state updates, acknowledged, then broadcast. Duplicate
   sequence same-hash retry is idempotent; conflicting/gap/oversized/over-limit events are rejected
@@ -1001,37 +1032,50 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   credentials; trust the allowlisted repositories/refs. Checkpoint/restore does not execute
   artifact content and fails closed on conflicts/corruption/version/repository mismatch, but Pi/
   extensions run with the job's OS permissions inside the trusted repo.
-- Single control-plane instance/PostgreSQL/artifact volume, reference Compose deployment behind
-  Caddy TLS; no multi-instance HA or multi-region failover. Backups/restore and key rotation are
-  documented/drilled; operators must schedule backups + retention cleanup and protect secrets/
-  backup/artifact volumes.
+- Single control-plane instance/PostgreSQL/artifact volume with no multi-instance HA or
+  multi-region failover; accepted limits are single-node/no HA, one Jira site initially, best-effort
+  redaction (not complete secret detection), trusted repositories/refs only, explicit human
+  design/plan/finish/publish approval, no auto-merge/Jira Done, and no auto-requeue/auto-resume.
+  Host-owned systemd user timers provide one monitored paired backup, one retention cleanup, and a
+  15-minute content-free monitor with RPO 24h / RTO 4h and owner/on-call `acastillo9`; off-host copy
+  and real external alert delivery remain owner-accepted **BLOCKED** local-only interims until the
+  2027-01-10 follow-up. Restore/drills are documented and drilled; protect secrets/backup/artifact
+  volumes.
 - Cross-run resume is implemented only at safe `agent_settled` boundaries; live processes/in-flight
   tools/subagents/commands/blocking dialogs are never suspended/restored. Deadline/awaiting-human
   timeouts may end a long wait at the configured deadline/checkpoint boundary. Prior push/PR side
   effects are never replayed automatically.
-- Production GitHub OAuth/OIDC/App flows were verified with generated keys/local GitHub API fixtures,
-  real-pinned-Pi live smoke/Phase 3 local loopback checks, and a disposable Docker/Compose/Caddy
-  production acceptance deployment on 2026-12-21 (temporary Cloudflare tunnel, real GitHub OAuth
-  login + least-privilege App dispatch + GitHub OIDC runner handshake). That acceptance exposed
-  GitHub's immutable-ID OIDC `sub` claim format; fixed in commit `6504002` and re-tested live.
-  The disposable stack, tunnel, target repo, and credentials were removed afterward; operators
-  must repeat deployment acceptance with their own persistent production credentials and follow
-  `deploy/env.production.example` and [verification/phase-4.md](verification/phase-4.md).
+- Production GitHub OAuth/OIDC/App flows were initially verified with generated keys/local GitHub
+  API fixtures and a disposable Docker/Compose/Caddy production acceptance deployment on 2026-12-21
+  (temporary Cloudflare tunnel, real GitHub OAuth login + least-privilege App dispatch + GitHub OIDC
+  runner handshake; OIDC immutable-ID `sub` claim fix `6504002`). Production readiness Phases 1–5
+  then deployed and validated the persistent Hostinger VPS single-node deployment, selected
+  Cloudflare Tunnel/loopback `console-ingress` topology, Jira/publication rollout, schedules,
+  retention, disposable restore/key-rotation drill, and monitoring. Disposable GitHub App
+  registrations `6417183`/`6366879` were reported deleted by the owner on 2026-12-27
+  (owner-attested, not API-reverified by the agent); production Apps `6418365`/`6330513` remain in
+  use. See [production-readiness Phase 2](/verification/production-readiness-phase-2-vpc-release),
+  [Phase 3](/verification/production-readiness-phase-3-hosted-publication),
+  [Phase 4](/verification/production-readiness-phase-4-jira-rollout), and
+  [Phase 5](/verification/phase-5).
 - Phases/tasks/verification remain best-effort model/event driven; evidence sources never imply
   authority, and unrelated successful commands/documents never prove approval or green tests.
   Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
   `factory_v1` completion gates are host-owned durable policy, but Pi/Superpowers and the companion
   extension still execute inside the trusted job with OS permissions; the pattern guard is not a
-  sandbox. Plan 2 adds secure hosted publication via a separate fixed Publisher App and verified
-  receipts; Jira ingress/status mapping remains for Plans 3–4. Publication requires a branch-like
-  base ref and default-denies only `.github/workflows/**`; other sensitive paths need operator
-  policy/manual handling. Publisher App/control-plane credential compromise remains critical.
-- Artifact previews are bounded and stored as durable preview events; the Phase 4 encrypted artifact
-  store holds private checkpoint/session artifacts (not arbitrary repository browsing/downloads).
-  GitHub Actions artifact upload remains bounded/redacted with 7-day retention.
-- macOS arm64/Node 22.23.1/PostgreSQL 18.7 was used for local automated/drill/live acceptance;
-  the Docker/Compose/Caddy production stack was validated on macOS arm64 via Colima/Linux
-  containers on 2026-12-21; other OSes and deployment topologies remain unverified.
+  sandbox. Plans 1–4 implement automatic bootstrap/`factory_v1`, secure hosted publication via a
+  separate fixed Publisher App and verified receipts, signed Jira intake, and transactional Jira
+  lifecycle outbox sync; only verified correlated publication receipts move issues to In Review
+  (never auto-merge/Done). Publication requires a branch-like base ref and default-denies only
+  `.github/workflows/**`; other sensitive paths need operator policy/manual handling. Publisher
+  App/Jira/control-plane credential compromise remains critical.
+- Artifact previews are bounded and stored as durable preview events; the encrypted artifact store
+  holds private checkpoint/session and publication bundle artifacts (not arbitrary repository
+  browsing/downloads). GitHub Actions artifact upload remains bounded/redacted with 7-day retention.
+- Local automated/drill/live acceptance used macOS arm64/Node 22.23.1/PostgreSQL 18.7; the
+  reference Docker/Compose/Caddy stack was initially validated via Colima/Linux containers on
+  2026-12-21, and the persistent single-node Hostinger VPS production deployment was validated by
+  production-readiness Phases 2–5. Other OSes and multi-instance topologies remain unverified.
 
 ## Opt-in live checks
 

@@ -1,0 +1,17 @@
+# Loopback-only console ingress behind Cloudflare Tunnel (no public TLS listener).
+# Mounted read-only into the console-ingress container; proxies to the private
+# control-plane service on the Compose internal network.
+:8080 {
+	admin off
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy control-plane:4320
+}

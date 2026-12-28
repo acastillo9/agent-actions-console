@@ -3,8 +3,11 @@ set -euo pipefail
 
 # Disposable restore + artifact decryption + key-rotation drill.
 # Uses a separate Compose project/network/volumes, loopback-only unpublished-to-
-# internet port, new DB/session/dummy GitHub credentials, Jira and publishing
-# disabled, and dead loopback GitHub endpoints. Never touches production.
+# internet port, a sanitized copy of the base Compose file with .env.production
+# removed, new DB/session/dummy GitHub credentials, Jira and publishing disabled,
+# and dead loopback GitHub endpoints. Never touches production. The original
+# private artifact key ring is read only inside the disposable container for
+# decryption/key-rotation validation.
 # Usage: scripts/ops/restore-drill.sh [backup-generation-dir]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,6 +70,41 @@ PROD_ACTIVE_WORK_BEFORE="$(ac_docker_compose exec -T postgres psql -U aac -d aac
 
 WORK="$(mktemp -d "${STATE}/drill.XXXXXX")"
 chmod 700 "$WORK"
+BASE_COMPOSE="${WORK}/base-compose.yml"
+if ! python3 - "$REPO_DIR" "$BASE_COMPOSE" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+repo = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+text = (repo / "docker-compose.yml").read_text()
+text = re.sub(
+    r"(?m)^[ \t]*env_file:\n(?:[ \t]*-[ \t]*\.env\.production[ \t]*\n)+",
+    "",
+    text,
+)
+if ".env.production" in text:
+    raise SystemExit("sanitized drill compose still references .env.production")
+text = re.sub(
+    r"(?m)^([ \t]*)build:\s*\.\s*$",
+    lambda match: f"{match.group(1)}build: {json.dumps(str(repo))}",
+    text,
+)
+text = re.sub(
+    r"(?m)^([ \t]*)-\s+\./deploy/Caddyfile(:.*)$",
+    lambda match: f"{match.group(1)}- {json.dumps(str(repo / 'deploy' / 'Caddyfile') + match.group(2))}",
+    text,
+)
+out.write_text(text)
+PY
+then
+  rm -rf -- "$WORK"
+  ac_log ERROR "restore-drill: failed to build sanitized disposable Compose file"
+  exit 1
+fi
+chmod 600 "$BASE_COMPOSE"
 PROJECT="aac-drill-$(date -u +%Y%m%d%H%M%S)-$$"
 DRILL_PORT=""
 for candidate in $(seq 14420 14460); do
@@ -143,7 +181,7 @@ drill_compose() {
     extra+=(-f "${WORK}/override-rotated.yml")
   fi
   docker compose -p "$PROJECT" --env-file "${WORK}/compose.env" \
-    -f "${REPO_DIR}/docker-compose.yml" -f "${WORK}/override.yml" "${extra[@]}" "$@"
+    -f "${BASE_COMPOSE}" -f "${WORK}/override.yml" "${extra[@]}" "$@"
 }
 
 cleanup_done="false"
@@ -151,7 +189,7 @@ cleanup() {
   if [ "$cleanup_done" = "true" ]; then return; fi
   cleanup_done="true"
   docker compose -p "$PROJECT" --env-file "${WORK}/compose.env" \
-    -f "${REPO_DIR}/docker-compose.yml" -f "${WORK}/override.yml" \
+    -f "${BASE_COMPOSE}" -f "${WORK}/override.yml" \
     down -v --remove-orphans --timeout 15 >/dev/null 2>&1 || true
   docker rm -f $(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT}" 2>/dev/null) >/dev/null 2>&1 || true
   rm -rf -- "$WORK" 2>/dev/null || true

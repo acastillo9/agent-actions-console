@@ -22,7 +22,10 @@ relevant checks against your own environment and credentials.
 | Plan 4 | Transactional Jira lifecycle outbox, durable state-to-Jira mapping, safe transitions/comments with markers/idempotency, retry/dead-letter/admin retry, loop/withdrawal conflict policy, dry-run/staged rollout, console sync visibility, verified-PR-only In Review. | [Jira lifecycle sync verification](/verification/jira-software-factory) |
 | Readiness Phase 1 | Runner/control-plane final-outcome mismatch reproduction, authoritative accepted-outcome acknowledgment, duplicate/reconnect idempotency, negative factory/publication policy proofs, artifact/exit consistency. | [Terminal outcome consistency](/verification/terminal-outcome-consistency) |
 | Readiness Phase 1 runtime fixes | Hosted publication runtime prerequisites: `git` in the control-plane image and bounded runner-session refresh/retry on HTTP 401 for long human-in-the-loop runs. | [Publication runtime fixes](/verification/publication-runtime-fixes) |
-| Readiness Phase 5 | Production operations: single monitored backup/retention schedules, verified paired generations, encrypted off-host copy support (owner-deferred local-only interim), content-free monitoring/alerts (owner-deferred external channel), disposable restore/artifact-decryption/key-rotation drill, RPO/RTO, runbooks, and accepted limits. | [Phase 5 production operations](/verification/phase-5) |
+| Readiness Phase 2 | VPC release of `2fe6099` with runtime fixes, backup/rollback references, `DISPATCH_TIMEOUT_MS=600000`, loopback `console-ingress`/Cloudflare Tunnel topology, security headers, and unrelated host apps preserved. | [VPC release and console ingress](/verification/production-readiness-phase-2-vpc-release) |
+| Readiness Phase 3 | Human-approved hosted GitHub publication acceptance with a separate disposable Publisher App, verified PR receipt, secret scans, deferred paid negative checks by owner acceptance, and disposable cleanup (App deletion owner-attested). | [Hosted publication acceptance](/verification/production-readiness-phase-3-hosted-publication) |
+| Readiness Phase 4 | Cancellation finalization fix `4e6c423`, Jira staged rollout Stages A–F, disposable vertical path, production `LM-1` cutover to Jira In Review via verified receipt, no merge/Done, and disposable cleanup (App deletion owner-attested). | [Jira staged rollout and cutover](/verification/production-readiness-phase-4-jira-rollout) |
+| Readiness Phase 5 | Production operations: **4 PASS / 2 BLOCKED** — single monitored backup/retention schedules, verified paired generations, encrypted off-host copy support disabled for owner-accepted local-only interim (BLOCKED, follow-up 2027-01-10), content-free monitoring/local alerts (external channel BLOCKED, follow-up 2027-01-10), disposable restore/artifact-decryption/key-rotation drill (38m backup age, 5s restore-to-ready), RPO 24h/RTO 4h, runbooks, and accepted limits. | [Phase 5 production operations](/verification/phase-5) |
 
 ## What the automated suites demonstrate
 
@@ -49,16 +52,28 @@ where applicable, known limitations, and reproduction steps. Live checks use rea
 paid model calls; they are opt-in and never part of the automated gate.
 
 Phase 4's report records a disposable production deployment acceptance using temporary GitHub
-credentials and a temporary tunnel. Those resources were removed afterward. Real deployments must
-repeat deployment acceptance with their own persistent credentials.
+credentials and a temporary tunnel; stack/tunnel/target-repo resources were removed afterward.
+Disposable GitHub App registrations `6417183` and `6366879` were reported deleted by the owner on
+2026-12-27 (`docs/verification/phase-5.md#owner-cleanup-attestation-2026-12-27`), owner-attested and
+not independently API-reverified by the agent; production Apps `6418365` and `6330513` remain in
+use. Persistent production deployment acceptance was subsequently completed on the Hostinger VPS
+in Production Readiness Phases 2–4 and operations were validated in Phase 5.
 
 ## Limits of the evidence
 
 - Automated tests do not call paid models; model quality and provider behavior are outside the
   deterministic gate.
 - Redaction is tested with canaries and patterns but is not complete secret detection.
-- The reference production stack was validated on Linux containers via macOS arm64/Colima; other
-  operating systems and topologies require independent validation.
+- The reference production stack was initially validated on Linux containers via macOS
+  arm64/Colima; the persistent single-node Hostinger VPS production deployment was validated by
+  production-readiness Phases 2–5. Other operating systems and multi-instance topologies require
+  independent validation.
+- Documented paid negative/recovery publication runs in Readiness Phase 3 were deferred to
+  automated/fake coverage by explicit owner acceptance; Phase 4 reused fake/automated coverage where
+  allowed by its plan.
+- Host operations: local paired backups and sanitized local alerts are active; encrypted off-host
+  copy and real external alert delivery are owner-accepted BLOCKED interims (follow-up target
+  2027-01-10).
 - Single-node deployment has no HA/failover drill.
 - Workflow phase/verification projections are evidence-aware but remain best-effort model/event
   driven.

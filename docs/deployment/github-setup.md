@@ -173,11 +173,14 @@ The fixed workflow accepts only validated inputs:
   `ALLOWED_MODELS`; target repositories need no change. Confirm your Pi provider credentials accept
   the exact model identifier.
 - `execution_mode` — `inline` or `subagent`.
+- `start_mode` — `manual` (default) or `automatic`; automatic runs are bootstrapped once by the
+  control plane after runner registration.
+- `supervision_policy` — `legacy` (default) or `factory_v1` host completion gates.
 - `control_plane_run_id` — required pending run UUID supplied by control-plane dispatch.
 - `checkout_nonce` — required deterministic one-time binding from control-plane dispatch, used only
   by the trusted pre-agent checkout broker step and never passed to Pi.
 - `resume_from_run_id` — optional checkpointed source run UUID.
-- `inactivity_timeout_ms` — optional bounded override.
+- `inactivity_timeout_ms` — optional bounded override (60000–21600000).
 
 Arbitrary workflow files, shell commands, package URLs, setup scripts, and fork refs are not
 accepted. Target checkout uses a separate `contents:read` installation token issued by

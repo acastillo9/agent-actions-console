@@ -174,8 +174,10 @@ Focused Jira/static runs were also executed during development (`apps/control-pl
   pending run/dispatch request.
 - **Jira service account/credential compromise is critical.** The account is read-only in Plan 3
   but can read issues in mapped projects; protect `JIRA_API_TOKEN`/`JIRA_WEBHOOK_SECRET`, rotate
-  both, and restrict the Jira webhook/Ready transition group. Best-effort redaction is not complete
-  secret detection.
+  both, and restrict the Jira webhook/Ready transition group. (Plan 4 adds mapped-project issue
+  transition/comment rights only when `JIRA_SYNC_MODE=enabled`; see
+  `docs/verification/jira-software-factory.md` and `docs/deployment/jira-setup.md`.) Best-effort
+  redaction is not complete secret detection.
 - **Plan 4 interface:** use `work_items` (`id`, `site_key`, `issue_id`, `issue_key`, `project_key`,
   `ready_transition_id`, `state`, `run_id`, `run_status`, `run_reason`, `publication_ref`,
   `withdrawn_after_dispatch_at`), `JiraRepository`, `RunSourceRef`, `JiraClient` (extend with

@@ -100,6 +100,18 @@ checkpoint, and resume are denied even when the caller knows the run ID.
 - Dispatch/cancel use a least-privilege GitHub App installation token scoped to the central
   workflow repository; target metadata and checkout use tokens downscoped to one target and
   `contents:read`. No browser PAT is accepted.
+- Hosted GitHub PR publication (disabled by default) uses a **separate** least-privilege Publisher
+  App installed only on exact allowlisted repositories (`contents: write` + `pull_requests:
+  write`); only the fixed control-plane publisher pushes one deterministic feature ref/create/reuse
+  one PR after explicit candidate-bound one-shot human approval and persists an independently
+  GitHub-GET-verified receipt. The agent Actions workflow never receives publisher credentials or
+  write permissions; auto-merge/PR approval/branch-protection changes are forbidden.
+- Signed Jira intake (`POST /api/integrations/jira/webhook`) is authenticated by bounded raw-body
+  HMAC-SHA256 with `JIRA_WEBHOOK_SECRET` and unique delivery IDs; current-issue reads use the
+  dedicated Jira service account (browse/read for intake; mapped-project transition/comment rights
+  only when `JIRA_SYNC_MODE=enabled`), never trusting webhook content for status/project/actor
+  decisions. Only correlated verified publication receipts move issues to In Review; never
+  auto-merge/Jira Done or auto-requeue/auto-resume.
 - The reviewed workflow file, central workflow refs/repository, target repositories, immutable
   IDs, models, and inputs are allowlisted and validated. Forks and target mismatches are rejected.
 - Dispatch is idempotent, creates a durable pending run before calling GitHub, and persists central
@@ -140,17 +152,27 @@ redacted details. `audit_log` has a database trigger that rejects `UPDATE` and `
 maintenance retention path can purge expired rows.
 
 **Retention** deletes ended runs, events, commands, checkpoints, and artifact blobs after
-`RUN_RETENTION_DAYS` (default 30) and audit metadata after `AUDIT_RETENTION_DAYS` (default 365).
-Active runs are excluded.
+`RUN_RETENTION_DAYS` (default 30), processed Jira receipts after run retention, inactive Jira
+work items/closed dispatch requests after `WORK_ITEM_RETENTION_DAYS` (default 365; active work and
+retained verification/linkage preserved), and audit metadata after `AUDIT_RETENTION_DAYS`
+(default 365). Active runs are excluded.
 
 ## Residual risks
 
-- No complete secret detection.
-- Arbitrary untrusted repository code is not made safe to run with credentials.
+- No complete secret detection; redaction is best-effort and not a security boundary.
+- Arbitrary untrusted repository code is not made safe to run with credentials; trusted
+  repositories/refs only.
+- Human approval is required for design/plan/finish/publish; no auto-merge, Jira Done/resolved,
+  PR-review automation, auto-requeue, or auto-resume.
 - In-flight tools, dialogs, commands, and subagents are never restored.
 - Push/PR/merge side effects are never replayed automatically; auto-merge is not implemented.
-- Single-node deployment has no built-in HA or multi-region failover.
+- Single-node deployment has no built-in HA or multi-region failover; one Jira Cloud site is
+  configured initially.
 - GitHub-hosted job lifetime is bounded; the runner enforces a shorter deadline with reserve.
 - Cross-run resume works only at safe `agent_settled` boundaries.
+- Host operations: local paired backups and sanitized local alerts are active; encrypted off-host
+  copy and real external alert delivery are owner-accepted **BLOCKED** interims until the
+  2027-01-10 follow-up. See [Phase 5 verification](/verification/phase-5) and
+  [backup, retention, and rotation](/deployment/backup-and-retention).
 
 Read the full [threat model](/threat-model) for every boundary, threat case, and accepted risk.

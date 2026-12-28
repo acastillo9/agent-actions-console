@@ -310,7 +310,12 @@ deleted after inspection; git-ignored local evidence remains only for operator i
   in-repo. The automated gate/drills below remain reproducible evidence for backup/restore, key
   rotation, retention, limits, checkpoint/resume, and session revocation. Disposable OAuth/App
   credentials must not be reused; production deployments must configure and protect their own
-  persistent credentials.
+  persistent credentials. Post-Phase-4 update (2026-12-27): disposable GitHub App registrations
+  `6417183`/`6366879` were reported deleted by the owner on 2026-12-27 (owner-attested, not
+  independently API-reverified by the agent); production Apps `6418365` and `6330513` remain in
+  use. Persistent Hostinger VPS deployment acceptance and production cutover were completed in
+  Production Readiness Phases 2–5 (see `docs/verification/production-readiness-phase-2-vpc-release.md`
+  through `production-readiness-phase-4-jira-rollout.md` and `phase-5.md`).
 
 ## Exit criteria status
 
@@ -335,13 +340,17 @@ deleted after inspection; git-ignored local evidence remains only for operator i
   Pi/extensions run with job OS permissions inside the trusted repo.
 - Live production GitHub OAuth/OIDC/App deployment and Docker Compose runtime were validated on a
   disposable deployment (temporary Cloudflare tunnel, disposable GitHub repo/credentials,
-  2026-12-21; OIDC immutable-subject fix in `6504002`). Disposable resources were removed afterward
-  and the raw live run transcript was not committed. Persistent target-environment deployment
-  acceptance, live backup/restore/key-rotation/scheduled retention operations, and credential
-  hygiene must still be performed by operators; automated tests/drills cover those behaviors.
+  2026-12-21; OIDC immutable-subject fix in `6504002`). Disposable stack/tunnel/repo resources were
+  removed afterward and the raw live run transcript was not committed. Post-Phase-4 status:
+  persistent Hostinger VPS production deployment acceptance was completed in Production Readiness
+  Phases 2–4, and live backup/restore/key-rotation/scheduled retention operations were validated in
+  Phase 5 (`docs/verification/phase-5.md`); disposable GitHub App registration deletion
+  `6417183`/`6366879` is owner-attested (2026-12-27, not independently API-reverified).
 - Single-node control plane/PostgreSQL/artifact volume with documented backups/restore and key
-  rotation; no multi-instance HA or multi-region failover. Operators must schedule backups and
-  retention cleanup and protect secrets/backup/artifact volumes.
+  rotation; no multi-instance HA or multi-region failover. Phase 5 now provides single monitored
+  backup/retention timers and a content-free monitor (RPO 24h/RTO 4h; owner/on-call `acastillo9`);
+  encrypted off-host copy and real external alert delivery remain owner-accepted BLOCKED interims
+  until 2027-01-10. Protect secrets/backup/artifact volumes.
 - Resume is intentionally limited to safe `agent_settled` boundaries; in-flight tools, subagents,
   RPC commands, blocking dialogs, and live processes are never suspended/restored. Deadline/
   awaiting-human/inactivity timeouts can end long waits; prior push/PR side effects are never
@@ -438,10 +447,10 @@ The trusted workflow/runner-source repository and target checkout are decoupled:
   Integration target dispatch tests now prove no target source/workflow assumption is required by
   the control plane.
 
-Run the full gate under Node `v22.23.1` after these changes (no paid model calls). Live paid
-acceptance against `acastillo9/lora-marketplace` remains opt-in and requires operator deployment of
-the central workflow and control-plane environment variables; automated tests never call real
-GitHub/Jira/model services.
+Run the full gate under Node `v22.23.1` after these changes (no paid model calls). Automated tests
+never call real GitHub/Jira/model services. (Post-Phase-4 update: the later production cutover used
+`acastillo9/lora-marketplace` as target `LM-1`; see
+docs/verification/production-readiness-phase-4-jira-rollout.md.)
 
 ## Changed files (summary)
 

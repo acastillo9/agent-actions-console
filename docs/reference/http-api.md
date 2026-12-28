@@ -21,7 +21,7 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 
 | Method and path | Authentication / role | Purpose |
 |---|---|---|
-| `GET /healthz` | Public | Liveness and protocol metadata. |
+| `GET /healthz` | Public | Liveness, protocol metadata, and safe public rollout flags. |
 | `GET /readyz` | Public | PostgreSQL readiness. |
 | `POST /api/integrations/jira/webhook` | Public, HMAC-SHA256 signed | Jira Cloud intake receipt ingress when Jira is enabled (`404 JIRA_NOT_CONFIGURED` otherwise). |
 | `GET /api/session` | Optional session | Auth mode and current operator/session info. |
@@ -47,7 +47,7 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 | `GET /ws?runId=<uuid>` | Viewer on repository | Operator WebSocket: commands, replay, live events. |
 | `GET /runner` | Runner OIDC or bound session token | Outbound runner WebSocket. |
 
-## Health
+## Jira integration
 
 ### `POST /api/integrations/jira/webhook` (Jira enabled only)
 
@@ -62,6 +62,8 @@ disabled, and `503` on temporary DB failure so Jira can retry. Issue content is 
 the webhook body; authenticated current-issue fetch/policy/scheduling is asynchronous and never
 returns raw issue content or secrets. See [Jira setup](/deployment/jira-setup).
 
+## Health
+
 ### `GET /healthz`
 
 ```json
@@ -69,9 +71,18 @@ returns raw issue content or secrets. See [Jira setup](/deployment/jira-setup).
   "ok": true,
   "service": "agent-actions-console-control-plane",
   "protocolVersion": 1,
-  "timestamp": "2026-12-21T10:00:00.000Z"
+  "timestamp": "2026-12-21T10:00:00.000Z",
+  "rollout": {
+    "jiraEnabled": true,
+    "jiraDryRun": false,
+    "jiraSyncMode": "enabled",
+    "publishingEnabled": true
+  }
 }
 ```
+
+`rollout` contains only safe feature/rollout flags used by the UI and host monitor (no secrets or
+content).
 
 ### `GET /readyz`
 
@@ -92,6 +103,7 @@ Returns the detected auth mode and, when authenticated, the operator and accessi
     { "owner": "your-org", "name": "your-repo", "role": "operator" }
   ],
   "canDispatch": false,
+  "allowedModels": ["kimi-k3.1-pro", "deepseek-v4.1-flash"],
   "rollout": {
     "jiraEnabled": true,
     "jiraDryRun": false,

@@ -19,11 +19,15 @@ dispatch scheduling, JQL reconciliation, and per-run workflow concurrency. Plan 
 transactional Jira lifecycle outbox and safe writes: durable factory state maps to configured Jira
 statuses/comments with markers/idempotency, retries/dead-letter/admin retry, loop prevention, staged
 `JIRA_DRY_RUN`/`JIRA_SYNC_MODE` rollout, console sync visibility, and only independently verified
-GitHub publication receipts move issues to In Review (never auto-merge or Done). Production is a
+GitHub publication receipts move issues to In Review (never auto-merge or Done). Phase 5 adds
+scheduled paired backups, monitored retention, content-free operational monitoring, disposable
+restore/key-rotation drills, and documented ownership/RPO/RTO/rollback/accepted limits; encrypted
+off-host copy and real external alert delivery are owner-accepted **BLOCKED** interims with follow-up
+target 2027-01-10 (local paired backups and sanitized local alerts are active). Production is a
 containerized single-node deployment behind TLS; multi-instance HA is out of scope. See
 [docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md),
-[docs/operations.md](docs/operations.md), and
-[docs/verification/phase-4.md](docs/verification/phase-4.md).
+[docs/operations.md](docs/operations.md), [docs/verification/phase-4.md](docs/verification/phase-4.md),
+and [docs/verification/phase-5.md](docs/verification/phase-5.md).
 
 > **Security status:** production fails closed on shared Phase 2 tokens, insecure URLs, missing
 > GitHub auth/App/OIDC/allowlists/encryption keys, and anonymous operator paths. Local/test mode
@@ -142,16 +146,29 @@ What the suites cover:
 
 ## Production deployment (reference)
 
-Production is **single-node containerized**: one control-plane container, PostgreSQL 18.7, a
-TLS/WSS-terminating Caddy proxy, and a private encrypted artifact volume. See
-[deploy/env.production.example](deploy/env.production.example) and
+Production is **single-node containerized**: one control-plane container, PostgreSQL 18.7, an
+encrypted artifact volume, and either a direct TLS Caddy proxy (reference stack) or the selected
+production ingress topology: Cloudflare Tunnel → loopback-only `console-ingress` Caddy container
+(`127.0.0.1:4330`) → `control-plane:4320`. On the selected production host the base Compose `caddy`
+service is **not** started because a shared host Caddy owns ports 80/443. See
+[deploy/env.production.example](deploy/env.production.example),
+[deploy/docker-compose.proxy.example.yml](deploy/docker-compose.proxy.example.yml),
+[deploy/Caddyfile.ingress](deploy/Caddyfile.ingress), and
 [docs/operations.md](docs/operations.md).
 
 ```bash
-cp deploy/env.production.example .env.production   # fill privately; never commit
-# export POSTGRES_PASSWORD, PUBLIC_URL, PUBLIC_DOMAIN (or use a private env file)
-docker compose up -d --build
+cp deploy/env.production.example .env.production   # fill privately; never commit; chmod 600
+# Production host with host-local proxy overlay (never run an unqualified `up`):
+docker compose --env-file .env.production \
+  -f docker-compose.yml -f docker-compose.proxy.yml \
+  up -d --build postgres control-plane console-ingress
+
+# Reference dedicated-host direct-TLS stack only (ports 80/443 must be free):
+# docker compose --env-file .env.production up -d --build postgres control-plane caddy
 ```
+
+Never run an unqualified `docker compose up` on a host with a shared proxy; it would start base
+Compose Caddy on ports 80/443.
 
 Configure:
 
@@ -172,7 +189,8 @@ Configure:
   control-plane publisher after candidate-bound approval; disabled by default and fail-closed in
   production. Agent jobs never receive publisher credentials or write permissions.
 - **Exact allowlist:** `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id` (no wildcards),
-  `ALLOWED_WORKFLOW_REFS=refs/heads/main`, `ALLOWED_MODELS=kimi-k3.1-pro`.
+  `ALLOWED_WORKFLOW_REFS=refs/heads/main`, `ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash`
+  (keep the workflow choice/runtime allowlist aligned).
 - **Encrypted artifact store:** `ARTIFACT_ENCRYPTION_KEY` (32-byte base64/hex), optional previous
   keys for rotation; app-level AES-256-GCM for checkpoint session JSONL/Git/untracked artifacts.
 - **Retention:** default 30 days ended runs/events/checkpoints/artifact blobs, 365 days append-only
@@ -193,13 +211,27 @@ Configure:
   and only a correlated verified GitHub publication receipt can move an issue to In Review; it
   never auto-merges or marks Done. See [docs/deployment/jira-setup.md](docs/deployment/jira-setup.md)
   and [docs/verification/jira-software-factory.md](docs/verification/jira-software-factory.md).
-- **Backups:** `scripts/ops/backup.sh` (PostgreSQL `pg_dump` + encrypted artifact volume) and
-  `scripts/ops/restore.sh <dir>`.
+- **Operations (Phase 5):** host-owned scripts and systemd **user** timers run one paired backup
+  (`03:30` UTC, `scripts/ops/scheduled-backup.sh` / `backup.sh` + `verify-backup.sh`), one retention
+  cleanup (`04:30` UTC, `scheduled-retention.sh`), and a 15-minute content-free monitor
+  (`monitor.sh` + `alert.sh`), with RPO 24 hours / RTO 4 hours and owner/on-call `acastillo9`.
+  Host-only `ops.env` lives at `/home/acastillo/.config/agent-actions-console/ops.env` (`0600`;
+  template `deploy/ops.env.example`), outside the repository. Production `restore.sh <dir>` is
+  guarded by `RESTORE_LIVE_CONFIRM=YES` and an explicit maintenance plan; validation uses
+  `restore-drill.sh` on disposable isolated resources. **Current BLOCKED owner-accepted interims
+  (follow-up target 2027-01-10):** encrypted off-host copy (`AAC_OFFHOST_ENABLED=false`; local
+  same-host paired backups only) and real external alert delivery (`AAC_ALERT_ENABLED=false`;
+  sanitized local `alerts.log` + journal only). The artifact encryption key ring is owner-attested
+  in an external vault separately from backups. See
+  [docs/deployment/backup-and-retention.md](docs/deployment/backup-and-retention.md) and
+  [docs/verification/phase-5.md](docs/verification/phase-5.md).
 
 The trusted workflow `.github/workflows/superpowers-agent.yml` remains `workflow_dispatch`-only
 on a trusted same-repository ref with pinned actions/Node/pnpm/Pi/Superpowers, `contents: read` +
-`id-token: write`, validated inputs (`target_ref`, bounded objective, allowlisted model, execution
-mode, optional `control_plane_run_id`/`resume_from_run_id` UUIDs), `PI_AUTH_JSON` secret written
+`id-token: write`, validated inputs (`target_repository_owner/name/id`, `target_ref`, bounded
+objective, allowlisted model, `execution_mode`, `start_mode`, `supervision_policy`, required
+`control_plane_run_id`/`checkout_nonce`, optional `resume_from_run_id`, optional bounded
+`inactivity_timeout_ms`), `PI_AUTH_JSON` secret written
 mode 0600 ephemerally, 330-minute job timeout (runner deadline default 325 minutes with
 inactivity/awaiting-human defaults 30 minutes), and bounded redacted 7-day artifact upload. The
 agent job never receives repository-write credentials and blocks agent-side push/PR/merge. Detached
@@ -243,7 +275,14 @@ pnpm live:smoke
 Phase 3 live design-to-PR acceptance procedure/status is in
 [docs/verification/phase-3.md](docs/verification/phase-3.md). Phase 4 automated security, resume,
 load, drill, and available live smoke evidence is in
-[docs/verification/phase-4.md](docs/verification/phase-4.md).
+[docs/verification/phase-4.md](docs/verification/phase-4.md). Production-readiness Phases 2–4
+evidence is in
+[docs/verification/production-readiness-phase-2-vpc-release.md](docs/verification/production-readiness-phase-2-vpc-release.md),
+[docs/verification/production-readiness-phase-3-hosted-publication.md](docs/verification/production-readiness-phase-3-hosted-publication.md),
+and
+[docs/verification/production-readiness-phase-4-jira-rollout.md](docs/verification/production-readiness-phase-4-jira-rollout.md);
+Phase 5 operations/recovery evidence is in
+[docs/verification/phase-5.md](docs/verification/phase-5.md).
 
 ## Documentation
 
@@ -259,20 +298,25 @@ pnpm docs:test:dev  # dev-server regression test only
 
 The site starts at [docs/index.md](docs/index.md) and includes reader guides for installation,
 local and remote runs, console usage, dialogs/approvals, workflow views, checkpoints, deployment,
-GitHub setup, security/roles, backup/retention, troubleshooting, the protocol v1 and service
-reference, and development. The VitePress config, branding, and static assets live in
-`docs/.vitepress/` and `docs/public/`. Documentation tooling is included in `pnpm lint`,
-`pnpm typecheck`, and the [documentation site guide](docs/development/documentation.md).
+GitHub setup, Jira setup, security/roles, backup/retention, troubleshooting, the protocol v1 and
+service reference, verification evidence, and development. The VitePress config, branding, and
+static assets live in `docs/.vitepress/` and `docs/public/`. Documentation tooling is included in
+`pnpm lint`, `pnpm typecheck`, and the [documentation site guide](docs/development/documentation.md).
 
 ### Canonical references
 
-- [docs/threat-model.md](docs/threat-model.md) — confirmed Phase 4 deployment/allowlist/roles/
-  retention/resume decisions, trust boundaries, threat controls, residual risks.
+- [docs/threat-model.md](docs/threat-model.md) — confirmed Phase 4/Phase 5 deployment/allowlist/
+  roles/retention/resume/operations decisions, trust boundaries, threat controls, residual risks.
 - [docs/architecture.md](docs/architecture.md) — component/trust-boundary diagrams, protocol,
-  auth/dispatch/audit/checkpoint/resume/lifecycle/artifact-store design.
+  auth/dispatch/audit/checkpoint/resume/lifecycle/publication/Jira/artifact-store design.
 - [docs/operations.md](docs/operations.md) — production deployment, configuration, GitHub
-  OAuth/App/OIDC setup, limits/redaction/metrics, retention/backup/rotation, checkpoint/resume
-  runbook, recovery, limitations.
+  OAuth/App/OIDC setup, limits/redaction/metrics, retention/backup/rotation, Phase 5 operations,
+  checkpoint/resume runbook, recovery, limitations.
 - [docs/verification/phase-1.md](docs/verification/phase-1.md),
   [phase-2.md](docs/verification/phase-2.md), [phase-3.md](docs/verification/phase-3.md),
-  [phase-4.md](docs/verification/phase-4.md) — acceptance evidence and known limits.
+  [phase-4.md](docs/verification/phase-4.md), [phase-5.md](docs/verification/phase-5.md),
+  [production-readiness-phase-2-vpc-release.md](docs/verification/production-readiness-phase-2-vpc-release.md),
+  [production-readiness-phase-3-hosted-publication.md](docs/verification/production-readiness-phase-3-hosted-publication.md),
+  [production-readiness-phase-4-jira-rollout.md](docs/verification/production-readiness-phase-4-jira-rollout.md),
+  and the Plan 1–4 / readiness verification pages under `docs/verification/` — acceptance evidence
+  and known limits.

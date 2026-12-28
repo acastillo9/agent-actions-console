@@ -6,7 +6,8 @@ outline: deep
 
 # Phase 5 — Production operations, recovery, and monitoring
 
-**Date:** 2026-12-27 (UTC)  
+**Date:** 2026-12-27 (UTC; final host revalidation 2026-12-28 UTC)
+
 **Scope:** Production-readiness Phase 5 only, on the validated single-node deployment after Phases 1–4
 and the production Jira/publication cutover. No paid model calls, no production restore, no
 production credential rotation, no old-key removal, and no change to unrelated host applications.
@@ -48,13 +49,14 @@ Production remained live with its existing rollout flags (`jiraEnabled=true`,
 |---|---|
 | Off-host destination | Initially selected separate SSH host; owner does not have one yet and explicitly accepted **local same-host paired backups** for now with the off-host setup changeable later. Off-host copy script implemented, tested disabled path, `AAC_OFFHOST_ENABLED=false`; exit criterion **BLOCKED** (follow-up target 2027-01-10). |
 | Secret manager | External password/secret manager for the artifact key ring (active + previous keys retained for the full artifact retention window) separately from backups; host-only `0600` `ops.env` outside the repository for non-secret config and private copy. Owner **attested** the artifact key ring is stored in the external vault. Never request/paste credentials in chat. |
-| Alert channel | Selected webhook/ntfy, but no notifier endpoint exists yet; owner accepted **local sanitized alerts** (`alerts.log` + journald) for now and will configure a real channel later. Exit criterion **BLOCKED** (follow-up target 2027-01-10). |
+| Alert channel | Selected webhook/ntfy, but no notifier endpoint exists yet; owner accepted **local sanitized alerts** (`logs/alerts.log` + journald) for now and will configure a real channel later. Exit criterion **BLOCKED** (follow-up target 2027-01-10). |
 | RPO / RTO / owner | RPO **24 hours**, RTO **4 hours**, alert/on-call owner **`acastillo9`**. |
 | Maintenance approval | Approved console-owned host changes (scripts/config/systemd user timers/monitoring), one-time production backup/retention verification, and isolated disposable restore/key-rotation drills with Jira/GitHub writes disabled. No production downtime; no production restore; no production credential rotation; no old-key removal. |
 
 ## Implemented changes and host settings
 
-Repository files (commits `09f2f63`, `76fef41`, `07aa468` plus this documentation/evidence update):
+Repository files (commits `09f2f63`, `76fef41`, `07aa468`, `57b2670` private-umask hardening,
+`cd0b3d0` documentation/runbooks, and `09c0ece` owner cleanup attestation):
 
 - `scripts/ops/common.sh`, `alert.sh`, `verify-backup.sh`, `backup.sh` (enhanced atomic
   generation, manifest SHA-256 + content-free row counts, dump/archive verification),
@@ -185,10 +187,10 @@ Command: `scripts/ops/restore-drill.sh` on the latest verified generation `20261
   contained only fixed check IDs and HTTP status (`HTTP 000`), and a scan for tokens/URLs/
   issue/objective/secret terms was clean. Generic/Slack/Discord/ntfy payload shapes and
   cooldown/recovery behavior were also exercised; `alert.sh self-test` wrote a sanitized
-  `alerts.log` entry. Systemd `OnFailure` sanitized alert service is installed.
+  `logs/alerts.log` entry. Systemd `OnFailure` sanitized alert service is installed.
 - **Current channel:** real external channel delivery is not configured
   (`AAC_ALERT_ENABLED=false`, placeholder URL); owner explicitly accepted local sanitized
-  `alerts.log`/journald for now. Exit criterion **BLOCKED** (follow-up target 2027-01-10);
+  `logs/alerts.log`/journald for now. Exit criterion **BLOCKED** (follow-up target 2027-01-10);
   never paste URLs/tokens in chat.
 
 ## Exit criteria
@@ -199,7 +201,7 @@ Command: `scripts/ops/restore-drill.sh` on the latest verified generation `20261
 | Recent paired backups are copied to the approved encrypted off-host destination. | **BLOCKED** | Owner has no separate SSH host yet and explicitly accepted local same-host paired backups for now; off-host script implemented/disabled (`offhost=disabled`), encrypted copy/verification not executed; follow-up target 2027-01-10. |
 | Disposable restore proves database/artifact/key-ring recovery and measured RPO/RTO. | **PASS** | Isolated drill `20261227T151552Z`: counts/migrations match, 5/5 artifacts decrypted, key rotation checks pass, anonymous 401s, cleanup complete, production unchanged; backup age 38 min (24h RPO), restore-to-ready 5s (4h RTO target). |
 | Key rotation and credential recovery procedures are validated or explicitly owner-accepted with a dated follow-up. | **PASS** | Disposable active/previous key rotation validated (old readable, new writes new key, old-only/new-only negatives); credential recovery table reviewed/updated; owner attested external-vault key ring; dated follow-up records off-host passphrase vaulting. |
-| Alerts reach the selected owner/channel and contain no issue/objective/secrets. | **BLOCKED** | Content-free payloads verified via local HTTP capture/self-test and local sanitized `alerts.log`; owner has no notifier endpoint yet and accepted local-only interim; real channel delivery not performed, follow-up target 2027-01-10. |
+| Alerts reach the selected owner/channel and contain no issue/objective/secrets. | **BLOCKED** | Content-free payloads verified via local HTTP capture/self-test and local sanitized `logs/alerts.log`; owner has no notifier endpoint yet and accepted local-only interim; real channel delivery not performed, follow-up target 2027-01-10. |
 | Runbook documents release, ingress, schedules, alert response, disable/rollback, restore, and accepted single-node limits. | **PASS** | `docs/operations.md`, `docs/deployment/backup-and-retention.md`, `docs/threat-model.md`, `docs/architecture.md`, deployment/reference/development docs updated; docs gate passed. |
 
 ## Automated verification gate
@@ -240,13 +242,38 @@ scripts/ops/restore-drill.sh
 scripts/ops/alert.sh self-test
 ```
 
+## Final host state revalidation (2026-12-28 UTC)
+
+Read-only revalidation after Phase 5 documentation/evidence commits confirmed:
+
+- Production checkout `/opt/agent-actions-console` at `09c0ece97e8a447286dcc41268a5fcd86b8fcd6b`;
+  running/tagged control-plane image unchanged at
+  `sha256:31d01478cd220b265682fba6482dcff50c524544377f5610b63e9671189f4aa0` (restart count 0).
+- Public `https://console.acastillo.dev/healthz` and `/readyz` healthy/ready; rollout flags
+  `jiraEnabled=true`, `jiraDryRun=false`, `jiraSyncMode=enabled`, `publishingEnabled=true`;
+  unauthenticated `/api/runs`, `/api/audit`, and `/api/metrics` return `401`; security headers
+  present.
+- Timers enabled/active: `agent-actions-console-{backup,retention,monitor}.timer`; unrelated
+  `tasks-assistant` `03:15` cron and `docker builder prune` entries unchanged.
+- Latest content-free state: backup generation `20261228T033329Z` `status=ok` with
+  `offhost=disabled`; retention `status=ok` at `2026-12-28T04:31:32Z`; monitor `ok=true`,
+  `failedCount=0`, 34 checks; `offhost-last-skipped.json` present; `restore-drill-last-result.json`
+  matches the 2026-12-27 drill evidence.
+- Host-only `ops.env` and `.env.production` mode `0600`; `offhost_ed25519`/`.pub` present mode
+  `0600`; `secrets/` directory exists but is empty (backup passphrase not yet created because
+  off-host copy is disabled); host-local `docker-compose.proxy.yml` present and
+  `.local/console-ingress/README.md` present.
+- `console-ingress` and `control-plane` containers verified read-only root filesystem,
+  `cap_drop: ALL`, and `no-new-privileges`; base Compose Caddy not started; unrelated `budget-api`,
+  shared `caddy`, and `nginx` still running.
+
 ## Owner cleanup attestation (2026-12-27)
 
 The owner reported deleting the remaining disposable GitHub App registrations from Phase 3/4
-(`aac-phase4-publisher-20261226` ID `6417183`, and `aac-phase3-publisher` ID `6366879` if present);
-the production `aac-production-publisher` App (`6418365`) and dispatch App `aac-pdn` (`6330513`)
-remain in use. This is an owner attestation; the agent did not independently API-verify the
-registrations after deletion. This closes the Phase 4 user-only GitHub UI cleanup item.
+(`aac-phase4-publisher-20261226` ID `6417183`, and `aac-phase3-publisher` ID `6366879`); the
+production `aac-production-publisher` App (`6418365`) and dispatch App `aac-pdn` (`6330513`) remain
+in use. This is an owner attestation; the agent did not independently API-verify the registrations
+after deletion. This closes the Phase 4 user-only GitHub UI cleanup item.
 
 ## Rollback, residual risks, and limits
 
@@ -258,7 +285,7 @@ registrations after deletion. This closes the Phase 4 user-only GitHub UI cleanu
   change production image/env/DB data except the approved retention audit rows.
 - **Blocked residuals (owner accepted interim / dated follow-up 2027-01-10):** no off-host backup
   copy yet (host loss also loses backups); no external alert-channel delivery yet (local sanitized
-  `alerts.log`/journald only); artifact key ring vault storage is owner-attested and cannot be
+  `logs/alerts.log`/journald only); artifact key ring vault storage is owner-attested and cannot be
   independently verified by the agent; future off-host passphrase still needs vaulting.
 - **Measurement limits:** reported RPO/RTO are technical drill measurements (38-minute latest
   backup age, 5-second restore-to-ready); they exclude human detection, approval, and secret
