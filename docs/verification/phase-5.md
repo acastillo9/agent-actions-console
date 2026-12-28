@@ -240,6 +240,14 @@ scripts/ops/restore-drill.sh
 scripts/ops/alert.sh self-test
 ```
 
+## Owner cleanup attestation (2026-12-27)
+
+The owner reported deleting the remaining disposable GitHub App registrations from Phase 3/4
+(`aac-phase4-publisher-20261226` ID `6417183`, and `aac-phase3-publisher` ID `6366879` if present);
+the production `aac-production-publisher` App (`6418365`) and dispatch App `aac-pdn` (`6330513`)
+remain in use. This is an owner attestation; the agent did not independently API-verify the
+registrations after deletion. This closes the Phase 4 user-only GitHub UI cleanup item.
+
 ## Rollback, residual risks, and limits
 
 - **Rollback:** disable/remove only the console user timers/units (`systemctl --user disable --now
