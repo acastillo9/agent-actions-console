@@ -20,11 +20,13 @@ export function TaskBoard({ projection }: TaskBoardProps) {
             const mark =
               task.status === "completed"
                 ? "[x]"
-                : task.status === "parked"
-                  ? "[parked]"
-                  : task.status === "deferred"
-                    ? "[deferred]"
-                    : "[ ]";
+                : task.status === "in_progress"
+                  ? "[~]"
+                  : task.status === "parked"
+                    ? "[parked]"
+                    : task.status === "deferred"
+                      ? "[deferred]"
+                      : "[ ]";
             return (
               <li
                 key={task.id}

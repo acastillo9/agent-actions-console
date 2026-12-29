@@ -54,6 +54,7 @@ describe("companion context injection", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("report_superpowers_phase");
     expect(COMPANION_INSTRUCTIONS).toContain("report_verification");
     expect(COMPANION_INSTRUCTIONS).toContain("request_superpowers_approval");
+    expect(COMPANION_INSTRUCTIONS).toContain("todo_write");
     expect(COMPANION_INSTRUCTIONS).toContain("Cancellation, dismissal, or timeout is never approval");
     expect(COMPANION_INSTRUCTIONS).toContain("Never auto-approve");
     expect(COMPANION_INSTRUCTIONS).toContain("git clean/checkout/reset/stash");

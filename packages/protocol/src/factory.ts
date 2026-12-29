@@ -531,7 +531,7 @@ export function deriveFactoryPolicyEvidence(
             source: report.source,
             sequence: event.sequence,
           });
-        } else {
+        } else if (report.reportType === "approval") {
           let record = approvals.get(report.approvalId);
           if (!record) {
             record = toInternal(report.approvalId, report.approvalKind);

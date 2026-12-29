@@ -3,6 +3,7 @@ import {
   APPROVAL_DIALOG_METHODS,
   ArgumentError,
   LIMITS,
+  TASK_STATUSES,
   VERIFICATION_OUTCOMES,
   WORKFLOW_PHASES,
   WORKFLOW_PHASE_STATUSES,
@@ -15,6 +16,7 @@ import {
   validateRepoRelativePath,
   type WorkflowPhase,
   type WorkflowPhaseStatus,
+  type WorkflowTaskStatus,
   type VerificationOutcome,
 } from "./validation.ts";
 
@@ -48,6 +50,30 @@ const verificationToolParameters = {
     artifactPath: { type: "string", maxLength: LIMITS.maxPathChars },
   },
   required: ["command", "outcome"],
+} as const;
+
+const todoWriteToolParameters = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    tasks: {
+      type: "array",
+      maxItems: LIMITS.maxTasks,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          id: { type: "string", minLength: 1, maxLength: LIMITS.maxTaskIdChars },
+          title: { type: "string", minLength: 1, maxLength: LIMITS.maxSummaryChars },
+          status: { type: "string", enum: TASK_STATUSES },
+          evidence: { type: "string", maxLength: LIMITS.maxEvidenceChars },
+          artifactPath: { type: "string", maxLength: LIMITS.maxPathChars },
+        },
+        required: ["id", "title", "status"],
+      },
+    },
+  },
+  required: ["tasks"],
 } as const;
 
 export interface ParsedPhaseReportArgs {
@@ -129,6 +155,52 @@ export function parseVerificationReportArgs(
   };
 }
 
+export interface ParsedTodoTaskItem {
+  id: string;
+  title: string;
+  status: WorkflowTaskStatus;
+  evidence?: string;
+  artifactPath?: string;
+}
+
+export function parseTodoWriteArgs(
+  params: unknown,
+  ctx: Pick<PiExtensionContext, "cwd">,
+): { tasks: ParsedTodoTaskItem[] } {
+  if (!isRecord(params)) throw new ArgumentError("arguments must be an object");
+  rejectUnknownKeys(params, ["tasks"]);
+  if (!Array.isArray(params.tasks)) throw new ArgumentError("tasks must be an array");
+  if (params.tasks.length > LIMITS.maxTasks) {
+    throw new ArgumentError(`tasks must contain at most ${LIMITS.maxTasks} entries`);
+  }
+  const seenIds = new Set<string>();
+  const tasks: ParsedTodoTaskItem[] = [];
+  for (const raw of params.tasks) {
+    if (!isRecord(raw)) throw new ArgumentError("Each task must be an object");
+    rejectUnknownKeys(raw, ["id", "title", "status", "evidence", "artifactPath"]);
+    const id = requireBoundedString("task.id", raw.id, LIMITS.maxTaskIdChars, { trim: true });
+    if (seenIds.has(id)) throw new ArgumentError(`Duplicate task id: ${id}`);
+    seenIds.add(id);
+    const title = requireBoundedString("task.title", raw.title, LIMITS.maxSummaryChars, {
+      trim: true,
+    });
+    const status = requireEnum("task.status", raw.status, TASK_STATUSES);
+    const evidence = optionalBoundedString("task.evidence", raw.evidence, LIMITS.maxEvidenceChars, {
+      allowEmpty: true,
+      trim: true,
+    });
+    const artifactPath = validateRepoRelativePath("task.artifactPath", raw.artifactPath, ctx.cwd);
+    tasks.push({
+      id,
+      title,
+      status,
+      ...(evidence !== undefined && evidence.length > 0 ? { evidence } : {}),
+      ...(artifactPath !== undefined ? { artifactPath } : {}),
+    });
+  }
+  return { tasks };
+}
+
 export function registerReportingTools(pi: PiExtensionApi): void {
   pi.registerTool({
     name: "report_superpowers_phase",
@@ -201,6 +273,47 @@ export function registerReportingTools(pi: PiExtensionApi): void {
           kind: "verification_report",
           independentlyVerified: false,
           report,
+        },
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "todo_write",
+    label: "Update task checklist",
+    description:
+      "Update the session's in-memory task checklist for the operator dashboard Tasks tab without " +
+      "writing extra plan/TODO files to the repository. Pass the full ordered task list on each " +
+      "update. Reported tasks are agent-reported progress, not proof of verification or approval.",
+    promptSnippet:
+      "Track live implementation/review tasks in memory with todo_write (agent-reported progress).",
+    promptGuidelines: [
+      "Use todo_write to publish and update your planned tasks (pending, in_progress, completed, parked, deferred) so the console Tasks tab stays current without dirtying the repository.",
+      "Always pass the complete ordered list of tasks with stable ids; todo_write is agent-reported progress, not proof of passing verification.",
+    ],
+    parameters: todoWriteToolParameters,
+    executionMode: "sequential",
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const parsed = parseTodoWriteArgs(params, ctx);
+      let completed = 0;
+      let inProgress = 0;
+      let pending = 0;
+      for (const task of parsed.tasks) {
+        if (task.status === "completed") completed += 1;
+        else if (task.status === "in_progress") inProgress += 1;
+        else if (task.status === "pending") pending += 1;
+      }
+      return textResult(
+        `Updated agent-reported task list (${parsed.tasks.length} task${
+          parsed.tasks.length === 1 ? "" : "s"
+        }: ${completed} completed, ${inProgress} in_progress, ${pending} pending). ` +
+          "Task status is agent-reported progress, not independent verification.",
+        {
+          kind: "tasks_report",
+          acknowledged: true,
+          report: {
+            tasks: parsed.tasks,
+          },
         },
       );
     },

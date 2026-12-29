@@ -3,12 +3,16 @@ import {
   CompanionApprovalToolArgsSchema,
   CompanionPhaseResultDetailsSchema,
   CompanionPhaseToolArgsSchema,
+  CompanionTodoWriteResultDetailsSchema,
+  CompanionTodoWriteToolArgsSchema,
   CompanionVerificationResultDetailsSchema,
   CompanionVerificationToolArgsSchema,
   WORKFLOW_LIMITS,
   type ApprovalChoice,
   type ApprovalReportRecord,
   type PhaseReportRecord,
+  type TasksReportRecord,
+  type TodoTaskItem,
   type VerificationReportRecord,
   type WorkflowReportPayload,
 } from "@agent-actions-console/protocol";
@@ -17,6 +21,7 @@ export const COMPANION_TOOL_NAMES = [
   "report_superpowers_phase",
   "request_superpowers_approval",
   "report_verification",
+  "todo_write",
 ] as const;
 export type CompanionToolName = (typeof COMPANION_TOOL_NAMES)[number];
 
@@ -40,6 +45,11 @@ export type PendingCompanionCall =
       tool: "report_verification";
       toolCallId: string;
       args: ReturnType<typeof CompanionVerificationToolArgsSchema.parse>;
+    }
+  | {
+      tool: "todo_write";
+      toolCallId: string;
+      args: ReturnType<typeof CompanionTodoWriteToolArgsSchema.parse>;
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -79,6 +89,11 @@ export function parseCompanionToolStart(
   }
   if (toolName === "report_verification") {
     const parsed = CompanionVerificationToolArgsSchema.safeParse(args);
+    if (!parsed.success) return null;
+    return { tool: toolName, toolCallId: normalizedCallId, args: parsed.data };
+  }
+  if (toolName === "todo_write") {
+    const parsed = CompanionTodoWriteToolArgsSchema.safeParse(args);
     if (!parsed.success) return null;
     return { tool: toolName, toolCallId: normalizedCallId, args: parsed.data };
   }
@@ -197,6 +212,36 @@ export function parseCompanionToolEnd(
       ...(args.artifactPath !== undefined ? { artifactPath: args.artifactPath } : {}),
       independentlyVerified: false,
     };
+  }
+
+  if (pending.tool === "todo_write") {
+    if (isError) return null;
+    const normalizeItems = (items: TodoTaskItem[]): TodoTaskItem[] =>
+      items.slice(0, WORKFLOW_LIMITS.maxTasks).map((item) => ({
+        id: bounded(item.id, 128),
+        title: bounded(item.title, WORKFLOW_LIMITS.maxSummaryChars),
+        status: item.status,
+        ...(item.evidence !== undefined
+          ? {
+              evidence:
+                item.evidence !== null
+                  ? bounded(item.evidence, WORKFLOW_LIMITS.maxEvidenceChars)
+                  : null,
+            }
+          : {}),
+        ...(item.artifactPath !== undefined ? { artifactPath: item.artifactPath } : {}),
+      }));
+    const details = CompanionTodoWriteResultDetailsSchema.safeParse(extractDetails(result));
+    const tasks = details.success
+      ? normalizeItems(details.data.report.tasks)
+      : normalizeItems(pending.args.tasks);
+    const parsed: TasksReportRecord = {
+      reportType: "tasks",
+      source: "reported",
+      toolCallId: pending.toolCallId,
+      tasks,
+    };
+    return parsed;
   }
 
   if (isError) return approvalBase(pending);

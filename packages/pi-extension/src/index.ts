@@ -14,6 +14,7 @@ export const COMPANION_TOOL_NAMES = [
   "report_superpowers_phase",
   "request_superpowers_approval",
   "report_verification",
+  "todo_write",
 ] as const;
 
 export { COMPANION_INSTRUCTIONS_MARKER, COMPANION_INSTRUCTIONS } from "./context.ts";
@@ -25,7 +26,11 @@ export {
   finishChoiceIsPushPr,
 } from "./approvals.ts";
 export { parseApprovalArgs, executeApprovalTool } from "./approvals.ts";
-export { parsePhaseReportArgs, parseVerificationReportArgs } from "./reporting.ts";
+export {
+  parsePhaseReportArgs,
+  parseTodoWriteArgs,
+  parseVerificationReportArgs,
+} from "./reporting.ts";
 export { applyCompanionContext } from "./context.ts";
 export {
   isSafeRepoRelativePath,
