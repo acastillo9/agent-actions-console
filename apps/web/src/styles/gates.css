@@ -1,0 +1,144 @@
+/* Human-in-the-loop gates: interactive dialogs, approvals, and finish decisions */
+
+.dialog-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dialog {
+  border: 1px solid var(--brand);
+  border-radius: var(--radius-md);
+  padding: 0.6rem;
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dialog h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.dialog-message {
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+}
+
+.dialog-options,
+.dialog-actions,
+.dialog-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.dialog-form {
+  flex-direction: column;
+}
+
+.approval-area {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.approval-card {
+  border: 2px solid var(--brand);
+  box-shadow: var(--shadow-md);
+  background: var(--surface-elevated);
+}
+
+.approval-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin-bottom: var(--space-1);
+}
+
+.approval-kind {
+  background: var(--brand);
+  color: var(--brand-on);
+  border-color: var(--brand);
+  font-weight: 600;
+}
+
+.approval-summary {
+  font-weight: 600;
+  margin: var(--space-1) 0;
+  overflow-wrap: anywhere;
+}
+
+.approval-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.approval-dialog-title {
+  font-weight: 600;
+  margin: 0;
+}
+
+.approval-dialog-message {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.approval-choices,
+.finish-actions,
+.finish-fallback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.approval-feedback-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.finish-card {
+  border-color: var(--brand);
+  box-shadow: var(--shadow-sm);
+}
+
+.finish-options {
+  font-size: 0.8rem;
+  padding-left: 1rem;
+}
+
+.finish-option-unavailable {
+  color: var(--text-muted);
+}
+
+.finish-summary {
+  border-top: 1px solid var(--border);
+  margin-top: var(--space-2);
+  padding-top: 0.4rem;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.finish-summary p {
+  margin: 0.2rem 0;
+}
+
+@media (max-width: 600px) {
+  .approval-card,
+  .finish-card {
+    padding: 0.6rem;
+  }
+
+  .approval-choices button,
+  .finish-actions button,
+  .finish-fallback button {
+    min-height: 2.75rem;
+    flex: 1 1 auto;
+  }
+}

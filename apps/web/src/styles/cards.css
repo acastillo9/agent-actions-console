@@ -1,0 +1,63 @@
+/* Domain cards: CheckpointCard, JiraSyncCard, OrchestrationCard, ExecutionModeCard, RunResult */
+
+.checkpoint-card {
+  margin-bottom: var(--space-4);
+}
+
+.checkpoint-card label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.checkpoint-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: inherit;
+}
+
+.checkpoint-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.checkpoint-meta {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 1fr;
+  gap: var(--space-1) var(--space-3);
+  font-size: 0.78rem;
+}
+
+.checkpoint-meta dt {
+  color: var(--text-muted);
+}
+
+.checkpoint-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.checkpoint-question pre {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.45rem;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.jira-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}

@@ -1,0 +1,247 @@
+/* Deep Teal & Cool Slate design tokens (aligned with docs/.vitepress/theme/custom.css) */
+
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --font-sans: "Inter", "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Spacing scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  /* Transitions */
+  --transition-fast: 120ms ease;
+  --transition-base: 180ms ease;
+
+  /* Backward-compatible legacy variable aliases */
+  --bg: var(--canvas);
+  --panel: var(--surface);
+  --text: var(--text-primary);
+  --muted: var(--text-muted);
+  --accent: var(--brand);
+  --accent-text: var(--brand-on);
+  --error-bg: var(--danger-bg);
+  --error-text: var(--danger-text);
+}
+
+:root,
+:root[data-theme="light"] {
+  /* Light surfaces & borders */
+  --canvas: #f6f8fa;
+  --surface: #ffffff;
+  --surface-subtle: #f1f5f7;
+  --surface-elevated: #ffffff;
+  --surface-hover: #edf3f5;
+  --border: rgba(18, 50, 56, 0.13);
+  --border-strong: rgba(18, 50, 56, 0.24);
+
+  /* Light text */
+  --text-primary: #132a30;
+  --text-secondary: #445c63;
+  --text-muted: #5d737a;
+
+  /* Light brand & accents */
+  --brand: #0b6b63;
+  --brand-fg: #0b6b63;
+  --brand-hover: #0f8278;
+  --brand-active: #08544e;
+  --brand-soft: rgba(11, 107, 99, 0.11);
+  --brand-on: #ffffff;
+  --cobalt: #3567b8;
+
+  /* Light semantic tokens (WCAG AA >= 4.5:1) */
+  --success-bg: #e6f6ee;
+  --success-text: #0f5c3a;
+  --success-border: rgba(15, 92, 58, 0.28);
+
+  --warning-bg: #fef3d6;
+  --warning-text: #7c4700;
+  --warning-border: rgba(124, 71, 0, 0.28);
+
+  --danger-bg: #fde8e8;
+  --danger-text: #991b1b;
+  --danger-border: rgba(153, 27, 27, 0.28);
+
+  --info-bg: #e4effd;
+  --info-text: #1d4a8a;
+  --info-border: rgba(29, 74, 138, 0.28);
+
+  --paused-bg: #eceafd;
+  --paused-text: #3d3391;
+  --paused-border: rgba(61, 51, 145, 0.28);
+
+  /* Light code & diff */
+  --code-bg: #edf2f5;
+  --diff-add-bg: #e6f6ee;
+  --diff-add-text: #0f5c3a;
+  --diff-del-bg: #fde8e8;
+  --diff-del-text: #991b1b;
+  --diff-hunk-bg: #e4effd;
+  --diff-hunk-text: #1d4a8a;
+
+  /* Light shadows */
+  --shadow-xs: 0 1px 2px rgba(12, 34, 40, 0.05);
+  --shadow-sm: 0 2px 6px rgba(12, 34, 40, 0.07);
+  --shadow-md: 0 6px 18px rgba(12, 34, 40, 0.1);
+  --shadow-focus: 0 0 0 3px rgba(11, 107, 99, 0.28);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Dark surfaces & borders */
+  --canvas: #0c171b;
+  --surface: #112026;
+  --surface-subtle: #0f1b20;
+  --surface-elevated: #152830;
+  --surface-hover: #193039;
+  --border: rgba(174, 224, 226, 0.13);
+  --border-strong: rgba(174, 224, 226, 0.24);
+
+  /* Dark text */
+  --text-primary: #e6f2f2;
+  --text-secondary: #a6bec2;
+  --text-muted: #7f9ba1;
+
+  /* Dark brand & accents */
+  --brand: #20a696;
+  --brand-fg: #69dfd0;
+  --brand-hover: #2db9a8;
+  --brand-active: #17897d;
+  --brand-soft: rgba(69, 207, 192, 0.14);
+  --brand-on: #041917;
+  --cobalt: #6ea3f7;
+
+  /* Dark semantic tokens (WCAG AA >= 4.5:1) */
+  --success-bg: #0f3224;
+  --success-text: #86efac;
+  --success-border: rgba(134, 239, 172, 0.28);
+
+  --warning-bg: #3b2809;
+  --warning-text: #fcd34d;
+  --warning-border: rgba(252, 211, 77, 0.3);
+
+  --danger-bg: #3f1519;
+  --danger-text: #fca5a5;
+  --danger-border: rgba(252, 165, 165, 0.3);
+
+  --info-bg: #132c4c;
+  --info-text: #93c5fd;
+  --info-border: rgba(147, 197, 253, 0.28);
+
+  --paused-bg: #211f4a;
+  --paused-text: #c4b5fd;
+  --paused-border: rgba(196, 181, 253, 0.28);
+
+  /* Dark code & diff */
+  --code-bg: #091317;
+  --diff-add-bg: #0f3224;
+  --diff-add-text: #86efac;
+  --diff-del-bg: #3f1519;
+  --diff-del-text: #fca5a5;
+  --diff-hunk-bg: #132c4c;
+  --diff-hunk-text: #93c5fd;
+
+  /* Dark shadows */
+  --shadow-xs: 0 1px 2px rgba(2, 10, 13, 0.35);
+  --shadow-sm: 0 2px 8px rgba(2, 10, 13, 0.45);
+  --shadow-md: 0 8px 24px rgba(2, 10, 13, 0.55);
+  --shadow-focus: 0 0 0 3px rgba(105, 223, 208, 0.34);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    /* Dark surfaces & borders */
+    --canvas: #0c171b;
+    --surface: #112026;
+    --surface-subtle: #0f1b20;
+    --surface-elevated: #152830;
+    --surface-hover: #193039;
+    --border: rgba(174, 224, 226, 0.13);
+    --border-strong: rgba(174, 224, 226, 0.24);
+
+    /* Dark text */
+    --text-primary: #e6f2f2;
+    --text-secondary: #a6bec2;
+    --text-muted: #7f9ba1;
+
+    /* Dark brand & accents */
+    --brand: #20a696;
+    --brand-fg: #69dfd0;
+    --brand-hover: #2db9a8;
+    --brand-active: #17897d;
+    --brand-soft: rgba(69, 207, 192, 0.14);
+    --brand-on: #041917;
+    --cobalt: #6ea3f7;
+
+    /* Dark semantic tokens (WCAG AA >= 4.5:1) */
+    --success-bg: #0f3224;
+    --success-text: #86efac;
+    --success-border: rgba(134, 239, 172, 0.28);
+
+    --warning-bg: #3b2809;
+    --warning-text: #fcd34d;
+    --warning-border: rgba(252, 211, 77, 0.3);
+
+    --danger-bg: #3f1519;
+    --danger-text: #fca5a5;
+    --danger-border: rgba(252, 165, 165, 0.3);
+
+    --info-bg: #132c4c;
+    --info-text: #93c5fd;
+    --info-border: rgba(147, 197, 253, 0.28);
+
+    --paused-bg: #211f4a;
+    --paused-text: #c4b5fd;
+    --paused-border: rgba(196, 181, 253, 0.28);
+
+    /* Dark code & diff */
+    --code-bg: #091317;
+    --diff-add-bg: #0f3224;
+    --diff-add-text: #86efac;
+    --diff-del-bg: #3f1519;
+    --diff-del-text: #fca5a5;
+    --diff-hunk-bg: #132c4c;
+    --diff-hunk-text: #93c5fd;
+
+    /* Dark shadows */
+    --shadow-xs: 0 1px 2px rgba(2, 10, 13, 0.35);
+    --shadow-sm: 0 2px 8px rgba(2, 10, 13, 0.45);
+    --shadow-md: 0 8px 24px rgba(2, 10, 13, 0.55);
+    --shadow-focus: 0 0 0 3px rgba(105, 223, 208, 0.34);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-fast: 0ms;
+    --transition-base: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
+}
