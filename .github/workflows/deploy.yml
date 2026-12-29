@@ -1,0 +1,194 @@
+name: Deploy Control Plane
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Deployment action (deploy current main HEAD or rollback to an existing rollback-* image tag)
+        required: true
+        default: deploy
+        type: choice
+        options:
+          - deploy
+          - rollback
+      rollback_tag:
+        description: Existing rollback tag on VPS (required only for rollback, e.g. rollback-20261229T170000Z-379d314)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    name: Determine deployment scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_deploy: ${{ steps.scope.outputs.should_deploy }}
+      action: ${{ steps.scope.outputs.action }}
+    steps:
+      - name: Check out repository history for change detection
+        if: github.event_name == 'push'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether production deploy is required
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            case "${INPUT_ACTION}" in
+              deploy)
+                echo "action=deploy" >> "$GITHUB_OUTPUT"
+                echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+                ;;
+              rollback)
+                if ! [[ "${INPUT_ROLLBACK_TAG}" =~ ^(rollback-[A-Za-z0-9._-]{1,80}|pre-[A-Za-z0-9._-]{1,80}-rollback)$ ]]; then
+                  echo "Invalid rollback_tag for rollback action" >&2
+                  exit 1
+                fi
+                echo "action=rollback" >> "$GITHUB_OUTPUT"
+                echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "Unsupported deployment action" >&2
+                exit 1
+                ;;
+            esac
+            exit 0
+          fi
+
+          echo "action=deploy" >> "$GITHUB_OUTPUT"
+          if [ -z "${EVENT_BEFORE}" ] || [ "${EVENT_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES="$(git diff --name-only "${EVENT_BEFORE}" "${EVENT_AFTER}" || true)"
+          if [ -z "${CHANGED_FILES}" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DEPLOY_REQUIRED="false"
+          while IFS= read -r path; do
+            [ -n "${path}" ] || continue
+            case "${path}" in
+              docs/*|README.md|AGENTS.md)
+                ;;
+              *)
+                DEPLOY_REQUIRED="true"
+                break
+                ;;
+            esac
+          done <<< "${CHANGED_FILES}"
+          echo "should_deploy=${DEPLOY_REQUIRED}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify
+    needs: changes
+    if: needs.changes.outputs.action == 'deploy'
+    uses: ./.github/workflows/verify.yml
+
+  deploy:
+    name: Deploy to production VPS
+    needs: [changes, verify]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.should_deploy == 'true' &&
+      (
+        (needs.changes.outputs.action == 'deploy' && needs.verify.result == 'success') ||
+        (needs.changes.outputs.action == 'rollback' && needs.verify.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: https://console.acastillo.dev
+    steps:
+      - name: Trigger forced-command VPS deployment over pinned SSH
+        env:
+          DEPLOY_ACTION: ${{ needs.changes.outputs.action }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          for required in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            if [ -z "${!required:-}" ]; then
+              echo "Missing required production environment secret: ${required}" >&2
+              exit 1
+            fi
+          done
+
+          case "${DEPLOY_ACTION}" in
+            deploy)
+              if ! [[ "${DEPLOY_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Invalid commit SHA" >&2
+                exit 1
+              fi
+              REMOTE_CMD="deploy ${DEPLOY_SHA}"
+              ;;
+            rollback)
+              if ! [[ "${DEPLOY_ROLLBACK_TAG}" =~ ^(rollback-[A-Za-z0-9._-]{1,80}|pre-[A-Za-z0-9._-]{1,80}-rollback)$ ]]; then
+                echo "Invalid rollback tag" >&2
+                exit 1
+              fi
+              REMOTE_CMD="rollback ${DEPLOY_ROLLBACK_TAG}"
+              ;;
+            *)
+              echo "Unsupported deployment action" >&2
+              exit 1
+              ;;
+          esac
+
+          SSH_DIR="$(mktemp -d "${RUNNER_TEMP}/deploy-ssh.XXXXXX")"
+          cleanup() {
+            rm -rf -- "${SSH_DIR}"
+          }
+          trap cleanup EXIT
+
+          KEY_FILE="${SSH_DIR}/id_ed25519"
+          KNOWN_HOSTS_FILE="${SSH_DIR}/known_hosts"
+          printf '%s\n' "${DEPLOY_SSH_KEY}" > "${KEY_FILE}"
+          printf '%s\n' "${DEPLOY_KNOWN_HOSTS}" > "${KNOWN_HOSTS_FILE}"
+          chmod 600 "${KEY_FILE}" "${KNOWN_HOSTS_FILE}"
+
+          ssh \
+            -i "${KEY_FILE}" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=4 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "${REMOTE_CMD}"

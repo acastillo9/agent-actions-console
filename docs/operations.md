@@ -380,6 +380,20 @@ versioned at `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingres
 
 ### Release/update and rollback (console-owned services only)
 
+**Automated path (`.github/workflows/deploy.yml` + `scripts/ops/deploy.sh`):** Merges to `main`
+(after PR verification in `.github/workflows/ci.yml` and `main` branch-protection checks) re-run
+the full `.github/workflows/verify.yml` gate and trigger the VPS forced-command SSH wrapper
+(`/home/acastillo/.local/bin/aac-deploy-trigger`, installed from `scripts/ops/deploy-trigger.sh`)
+using credentials isolated in the `main`-only GitHub `production` environment (`DEPLOY_HOST`,
+`DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`). `scripts/ops/deploy.sh` executes steps 1–5
+below atomically, drains active publication leases before recreating only `control-plane`, rolls
+back automatically on health/readiness/auth verification failure (without modifying the database),
+refreshes `baseline.env`, runs `monitor.sh`, and keeps the latest 5 auto-created `rollback-*` tags.
+Manual rollback is available via `workflow_dispatch` (`action: rollback`, `rollback_tag: ...`) or
+`scripts/ops/deploy.sh rollback <tag>` on the host.
+
+**Manual procedure (fallback):**
+
 1. Confirm no active runs/work items that should not be interrupted; take a pre-change backup:
    `systemctl --user start agent-actions-console-backup.service` (or
    `scripts/ops/backup.sh /opt/agent-actions-console/backups/agent-actions-console/<UTC>`), verify
