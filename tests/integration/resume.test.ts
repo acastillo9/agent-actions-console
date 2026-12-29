@@ -25,7 +25,7 @@ import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/f
 import {
   DEV_OPERATOR_TOKEN,
   DEV_RUNNER_TOKEN,
-  CollectingSocket,
+  type CollectingSocket,
   collectAudit,
   fetchJson,
   openSocket,
@@ -254,14 +254,14 @@ async function openRunnerOperatorSocket(
   harness: ResumeHarness,
   runId: string,
 ): Promise<CollectingSocket<BridgeEvent>> {
-  const opened = await openSocket(
+  const opened = await openSocket<BridgeEvent>(
     `${harness.server.wsUrl}?runId=${encodeURIComponent(runId)}`,
     { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
   );
   if (opened.responseStatus !== 101) {
     throw new Error(`Operator handshake rejected with HTTP ${opened.responseStatus}`);
   }
-  return new CollectingSocket<BridgeEvent>(opened.ws);
+  return opened.socket;
 }
 
 async function sendCommand(
