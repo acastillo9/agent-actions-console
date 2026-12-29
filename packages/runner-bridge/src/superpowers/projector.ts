@@ -1,4 +1,5 @@
 import {
+  ARTIFACT_LIMITS,
   WORKFLOW_LIMITS,
   WORKFLOW_PHASES,
   isSafeRepoRelativePath,
@@ -1034,7 +1035,30 @@ export function buildWorkflowProjection(
     updatedAt: lastRelevantTimestamp,
   };
 
-  const artifacts = artifactEntries.map((snapshot) => ({
+  let projectedArtifactEntries = artifactEntries;
+  if (artifactEntries.length > ARTIFACT_LIMITS.maxArtifacts) {
+    const coreKinds = new Set(["spec", "plan", "ledger", "diff"]);
+    const core = artifactEntries.filter((entry) => coreKinds.has(entry.kind));
+    const nonCore = artifactEntries
+      .filter((entry) => !coreKinds.has(entry.kind))
+      .sort(
+        (a, b) =>
+          b.observedAt.localeCompare(a.observedAt) || b.path.localeCompare(a.path),
+      );
+    const remaining = Math.max(0, ARTIFACT_LIMITS.maxArtifacts - core.length);
+    projectedArtifactEntries = [
+      ...core.slice(0, ARTIFACT_LIMITS.maxArtifacts),
+      ...nonCore.slice(0, remaining),
+    ].sort((a, b) => a.path.localeCompare(b.path));
+    const omittedFromProjection = artifactEntries.length - projectedArtifactEntries.length;
+    artifactLimit = {
+      discovered: Math.max(artifactLimit?.discovered ?? 0, artifactEntries.length),
+      omitted: Math.max(artifactLimit?.omitted ?? 0, omittedFromProjection),
+      limit: ARTIFACT_LIMITS.maxArtifacts,
+    };
+  }
+
+  const artifacts = projectedArtifactEntries.map((snapshot) => ({
     path: snapshot.path,
     kind: snapshot.kind,
     revision: snapshot.revision,
