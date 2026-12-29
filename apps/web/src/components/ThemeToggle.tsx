@@ -32,6 +32,10 @@ export function ThemeToggle(props?: ThemeToggleProps): ReactElement {
   const groupClassName = props?.className ? `theme-toggle ${props.className}` : "theme-toggle";
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number): void => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+
     let nextIndex: number | null = null;
     switch (event.key) {
       case "ArrowRight":

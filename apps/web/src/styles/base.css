@@ -237,7 +237,7 @@ textarea {
 
 .evidence-unknown {
   background: var(--code-bg);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   border-color: var(--border);
 }
 

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentType } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { THEME_COLORS, THEME_STORAGE_KEY, initTheme } from "../state/theme";
@@ -254,6 +254,41 @@ describe("ThemeToggle", () => {
     expect(document.activeElement).toBe(darkButton);
     expect(darkButton.getAttribute("aria-pressed")).toBe("true");
     expect(document.documentElement.dataset.theme).toBe("dark");
+  });
+
+  it("ignores modified ArrowRight, ArrowLeft, Home, and End shortcuts", () => {
+    cleanupTheme = initTheme();
+    render(<ThemeToggle />);
+
+    const lightButton = screen.getByTestId("theme-option-light");
+    fireEvent.click(lightButton);
+    lightButton.focus();
+
+    expect(document.activeElement).toBe(lightButton);
+    expect(lightButton.getAttribute("aria-pressed")).toBe("true");
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"] as const;
+    const modifiers = [
+      { altKey: true },
+      { metaKey: true },
+      { ctrlKey: true },
+    ] as const;
+
+    for (const key of keys) {
+      for (const modifier of modifiers) {
+        const event = createEvent.keyDown(lightButton, { key, ...modifier });
+        const preventDefaultSpy = vi.spyOn(event, "preventDefault");
+        fireEvent(lightButton, event);
+
+        expect(preventDefaultSpy).not.toHaveBeenCalled();
+        expect(event.defaultPrevented).toBe(false);
+        expect(document.activeElement).toBe(lightButton);
+        expect(lightButton.getAttribute("aria-pressed")).toBe("true");
+        expect(document.documentElement.dataset.theme).toBe("light");
+        expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+      }
+    }
   });
 
   it("handles unavailable/throwing localStorage cleanly without throwing", () => {
