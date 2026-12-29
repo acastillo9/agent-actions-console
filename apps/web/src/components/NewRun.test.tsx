@@ -128,6 +128,51 @@ describe("NewRun", () => {
     );
   });
 
+  it("lets admins select per-model effort levels and resets unsupported effort on model switch", async () => {
+    mocks.dispatchRun.mockResolvedValue({
+      run: { id: "run-effort" },
+      dispatch: { id: "d4", state: "dispatched", idempotentReplay: false },
+    });
+    render(
+      <NewRun
+        repositories={[{ owner: "acastillo9", name: "lora-marketplace", role: "admin" }]}
+        allowedModels={["opencode-go/kimi-k3.1-pro", "github-copilot/gemini-4-neon"]}
+      />,
+    );
+    const model = screen.getByTestId("new-run-model") as HTMLSelectElement;
+    const effort = screen.getByTestId("new-run-effort") as HTMLSelectElement;
+    expect([...effort.options].map((option) => option.value)).toEqual(["", "low", "high", "max"]);
+
+    fireEvent.change(model, { target: { value: "github-copilot/gemini-4-neon" } });
+    expect([...effort.options].map((option) => option.value)).toEqual([
+      "",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    fireEvent.change(effort, { target: { value: "xhigh" } });
+    fireEvent.change(screen.getByTestId("new-run-objective"), {
+      target: { value: "Run Gemini 4 Neon at xhigh effort" },
+    });
+    fireEvent.click(screen.getByTestId("new-run-submit"));
+    await waitFor(() => expect(mocks.dispatchRun).toHaveBeenCalledTimes(1));
+    expect(mocks.dispatchRun).toHaveBeenCalledWith(
+      {
+        repository: "acastillo9/lora-marketplace",
+        targetRef: "main",
+        objective: "Run Gemini 4 Neon at xhigh effort",
+        model: "github-copilot/gemini-4-neon",
+        thinkingLevel: "xhigh",
+        executionMode: "inline",
+      },
+      expect.stringMatching(/^ui-/),
+    );
+
+    fireEvent.change(model, { target: { value: "opencode-go/kimi-k3.1-pro" } });
+    await waitFor(() => expect(effort.value).toBe(""));
+  });
+
   it("renders nothing without admin repository access and shows dispatch errors", async () => {
     const { container, rerender } = render(
       <NewRun repositories={[{ owner: "acastillo9", name: "demo", role: "operator" }]} />,

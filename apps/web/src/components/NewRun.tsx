@@ -1,5 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  getSupportedThinkingLevels,
+  isThinkingLevel,
+  type ThinkingLevel,
+} from "@agent-actions-console/protocol";
+import {
   ApiError,
   dispatchRun,
   type SessionRepositoryRole,
@@ -31,6 +36,8 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
   const [targetRef, setTargetRef] = useState("main");
   const [objective, setObjective] = useState("");
   const [model, setModel] = useState(() => models[0] ?? "kimi-k3.1-pro");
+  const supportedEfforts = getSupportedThinkingLevels(model);
+  const [thinkingLevel, setThinkingLevel] = useState<"" | ThinkingLevel>("");
   const [executionMode, setExecutionMode] = useState<"inline" | "subagent">("inline");
   const [startMode, setStartMode] = useState<"manual" | "automatic">("manual");
   const [supervisionPolicy, setSupervisionPolicy] = useState<"legacy" | "factory_v1">("legacy");
@@ -52,6 +59,12 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
     }
   }, [model, models]);
 
+  useEffect(() => {
+    if (thinkingLevel !== "" && !supportedEfforts.includes(thinkingLevel)) {
+      setThinkingLevel("");
+    }
+  }, [supportedEfforts, thinkingLevel]);
+
   if (adminRepos.length === 0) return null;
 
   const submit = async (event: FormEvent): Promise<void> => {
@@ -67,6 +80,7 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
           targetRef: targetRef.trim(),
           objective,
           model,
+          ...(thinkingLevel !== "" ? { thinkingLevel } : {}),
           executionMode,
           ...(startMode !== "manual" || supervisionPolicy !== "legacy"
             ? { startMode, supervisionPolicy }
@@ -148,6 +162,24 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
           {models.map((candidate) => (
             <option key={candidate} value={candidate}>
               {candidate}
+            </option>
+          ))}
+        </select>
+        <label htmlFor="new-run-effort">Effort</label>
+        <select
+          id="new-run-effort"
+          data-testid="new-run-effort"
+          value={thinkingLevel}
+          onChange={(event) => {
+            const value = event.target.value;
+            setThinkingLevel(isThinkingLevel(value) ? value : "");
+          }}
+          disabled={busy}
+        >
+          <option value="">default (model default)</option>
+          {supportedEfforts.map((level) => (
+            <option key={level} value={level}>
+              {level}
             </option>
           ))}
         </select>

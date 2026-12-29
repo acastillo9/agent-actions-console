@@ -51,7 +51,7 @@ required security control is missing or unsafe.
 | `GITHUB_WORKFLOW_REPOSITORY` | Required in production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source. Non-production defaults to the first allowlisted target with an ID. |
 | `ALLOWED_REPOSITORIES` | Required in production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards or duplicates. Targets need no workflow/runner files. |
 | `ALLOWED_WORKFLOW_REFS` | Required in production | Exact `refs/heads/<branch>` entries for the central trusted workflow; file is fixed. |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Must be non-empty in production; bounded validated identifiers exposed through `/api/session` for dispatch/resume (for example include `deepseek-v4.1-flash`). |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Must be non-empty in production; bounded validated identifiers exposed through `/api/session` for dispatch/resume (for example `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon`). Use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers. |
 | `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Bound runner sessions and revocation grace. |
 
 ### Artifact store, retention, and dispatch limits
@@ -86,6 +86,7 @@ Production fails closed on incomplete/insecure values. See the
 | `JIRA_ALLOWED_ISSUE_TYPES` | `Task,Story,Bug` | Exact allowed issue type names. |
 | `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | empty | Optional exact actor account-id allowlist; empty relies on Jira workflow group restriction (service account always ignored). |
 | `JIRA_PROJECT_MAPPINGS` / `JIRA_ACCEPTANCE_CRITERIA_FIELD` | mappings required when enabled | Comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; exact allowlisted target repository with immutable numeric id, exact target baseRef (independent of central `ALLOWED_WORKFLOW_REFS`), configured model, `inline`/`subagent`, Jira field id. `JIRA_ACCEPTANCE_CRITERIA_FIELD` can supply the field id as a fallback. Wildcards/duplicates/unknowns rejected. |
+| `JIRA_MODEL_FIELD_ID` / `JIRA_EFFORT_FIELD_ID` | optional | Optional Jira custom field IDs (Select List or plain text) allowing tickets to select an exact allowlisted model from `ALLOWED_MODELS` and/or a Pi reasoning effort (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`). Unset values fall back to the project mapping default; invalid or un-allowlisted values fail closed. |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Raw webhook body cap, Jira API timeout, and bounded Jira response body. |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded plain-text conversion limits; missing/oversized acceptance criteria or oversized objectives reject with typed outcomes. |
 | `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Queue bounds for accepted work items. |

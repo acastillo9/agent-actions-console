@@ -7,6 +7,7 @@ import {
   type JiraReceiptState,
   type JiraTransitionKind,
   type JiraWorkItemState,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 import { withTransaction } from "../db/migrations.js";
 import type { Queryable } from "../runs/repository.js";
@@ -44,6 +45,7 @@ export interface WorkItemMappingSnapshot {
   repository: { owner: string; name: string; id: number };
   baseRef: string;
   model: string;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: "inline" | "subagent";
   startMode: "automatic";
   supervisionPolicy: "factory_v1";

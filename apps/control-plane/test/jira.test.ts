@@ -164,6 +164,8 @@ describe("Jira configuration boundaries", () => {
       JIRA_READY_STATUS: "Ready for Agent",
       JIRA_READY_STATUS_ID: "10001",
       JIRA_PROJECT_MAPPINGS: "PROJ=acme/target|refs/heads/main|kimi-k3.1-pro|inline|customfield_10042",
+      JIRA_MODEL_FIELD_ID: "customfield_10050",
+      JIRA_EFFORT_FIELD_ID: "customfield_10051",
       JIRA_MAX_QUEUE_DEPTH: "12",
       JIRA_MAX_DISPATCHES_PER_HOUR: "7",
       JIRA_RETRY_BASE_DELAY_MS: "50",
@@ -171,6 +173,8 @@ describe("Jira configuration boundaries", () => {
       JIRA_RECONCILE_INTERVAL_MS: "100",
       WORK_ITEM_RETENTION_DAYS: "400",
     });
+    expect(env.jira?.modelFieldId).toBe("customfield_10050");
+    expect(env.jira?.effortFieldId).toBe("customfield_10051");
     expect(env.jira?.maxQueueDepth).toBe(12);
     expect(env.jira?.maxDispatchesPerHour).toBe(7);
     expect(env.jira?.reconcileIntervalMs).toBe(100);

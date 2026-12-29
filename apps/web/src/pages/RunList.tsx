@@ -177,6 +177,7 @@ export function RunList({ onOpen, onLogout, onUnauthorized, session }: RunListPr
                     <span className="run-meta-line muted">
                       Runner: {run.runnerConnected ? "connected" : "not connected"}
                       {run.model ? ` · Model: ${run.model}` : ""}
+                      {run.thinkingLevel ? ` (${run.thinkingLevel})` : ""}
                       {run.startMode ? ` · Start: ${run.startMode}` : ""}
                       {run.supervisionPolicy ? ` · Policy: ${run.supervisionPolicy}` : ""}
                       {run.factoryState ? ` · Factory: ${run.factoryState}` : ""}

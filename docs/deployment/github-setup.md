@@ -168,10 +168,14 @@ The fixed workflow accepts only validated inputs:
   target checkout identity, verified before Pi starts.
 - `target_ref` — target branch, tag, or commit.
 - `objective` — non-empty, bounded objective.
-- `model` — `kimi-k3.1-pro` or `deepseek-v4.1-flash` in the reviewed central workflow. Enabling a
-  model requires updating the central workflow choice/runtime allowlist and control-plane
-  `ALLOWED_MODELS`; target repositories need no change. Confirm your Pi provider credentials accept
-  the exact model identifier.
+- `model` — `kimi-k3.1-pro`, `deepseek-v4.1-flash`, `opencode-go/kimi-k3.1-pro`,
+  `opencode-go/deepseek-v4.1-flash`, or `github-copilot/gemini-4-neon` in the reviewed central
+  workflow (use explicit `provider/model` identifiers when `PI_AUTH_JSON` contains multiple
+  providers so Pi resolves providers unambiguously). Enabling another model requires updating the
+  central workflow choice/runtime allowlist and control-plane `ALLOWED_MODELS`; target repositories
+  need no change. Confirm your Pi provider credentials accept the exact model identifier.
+- `thinking_level` — optional reasoning effort (`default`, `off`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`; `default` lets Pi inherit the model's default effort).
 - `execution_mode` — `inline` or `subagent`.
 - `start_mode` — `manual` (default) or `automatic`; automatic runs are bootstrapped once by the
   control plane after runner registration.

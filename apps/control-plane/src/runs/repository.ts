@@ -15,6 +15,7 @@ import {
   type JiraSyncRunSnapshot,
   type JiraSyncOperationKind,
   type JiraOutboxState,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
 export type Queryable = Pool | PoolClient;
@@ -42,6 +43,7 @@ export interface RunRecord {
   target: string | null;
   objective: string | null;
   model: string | null;
+  thinkingLevel: ThinkingLevel | null;
   executionMode: string | null;
   status: ControlRunStatus;
   statusBeforeDisconnect: ControlRunStatus | null;
@@ -89,6 +91,7 @@ export interface RunSummary {
   sha: string;
   status: ControlRunStatus;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: string | null;
   runnerConnected: boolean;
   createdAt: string;
@@ -143,6 +146,7 @@ export interface CreateRunInput {
   target?: string;
   objective?: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode?: string;
   status?: ControlRunStatus;
   dispatchRequestId?: string;
@@ -173,6 +177,7 @@ interface RunRow {
   target: string | null;
   objective: string | null;
   model: string | null;
+  thinking_level?: ThinkingLevel | null;
   execution_mode: string | null;
   status: ControlRunStatus;
   status_before_disconnect: ControlRunStatus | null;
@@ -372,6 +377,7 @@ function mapRunRow(row: RunRow): RunRecord {
     target: row.target,
     objective: row.objective,
     model: row.model,
+    thinkingLevel: row.thinking_level ?? null,
     executionMode: row.execution_mode,
     status: row.status,
     statusBeforeDisconnect: row.status_before_disconnect,
@@ -466,6 +472,7 @@ export function toRunSummary(run: RunRecord): RunSummary {
     sha: run.sha,
     status: run.status,
     model: run.model,
+    ...(run.thinkingLevel !== null ? { thinkingLevel: run.thinkingLevel } : {}),
     executionMode: run.executionMode,
     runnerConnected,
     createdAt: run.createdAt,
@@ -658,11 +665,11 @@ export class RunsRepository {
          id, repository_owner, repository_name, repository_id,
          workflow_repository_owner, workflow_repository_name, workflow_repository_id,
          github_run_id, github_run_attempt, ref, sha, target, objective,
-         model, execution_mode, status, dispatch_request_id, dispatch_state,
+         model, thinking_level, execution_mode, status, dispatch_request_id, dispatch_state,
          dispatched_at, created_by, workflow_ref, workflow_sha,
          checkout_binding_hash,
          resume_from_run_id, resume_from_checkpoint_id, resume_answer, work_item_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
        RETURNING *`,
       [
         input.id,
@@ -679,6 +686,7 @@ export class RunsRepository {
         input.target ?? null,
         input.objective ?? null,
         input.model ?? null,
+        input.thinkingLevel ?? null,
         input.executionMode ?? null,
         input.status ?? "runner_connecting",
         input.dispatchRequestId ?? null,

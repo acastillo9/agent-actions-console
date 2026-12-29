@@ -15,6 +15,7 @@ import {
   PUBLICATION_LIMITS,
   RunnerPublicationCandidateSubmissionSchema,
   SAFE_CHECKPOINT_ARTIFACT_NAME,
+  THINKING_LEVELS,
 } from "@agent-actions-console/protocol";
 import {
   buildSessionCookie,
@@ -814,6 +815,7 @@ export class ControlPlaneServer {
         })),
         canDispatch: actor.type === "dev-token" || repositories.some((repo) => repo.role === "admin"),
         allowedModels: this.config.allowedModels,
+        thinkingLevels: [...THINKING_LEVELS],
         rollout: this.rolloutInfo(),
         ...(this.config.githubOAuth !== undefined
           ? { loginUrl: "/api/auth/github/start" }

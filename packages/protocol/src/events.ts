@@ -3,6 +3,7 @@ import type { RunFinalizedPayload } from "./finalized.js";
 import type { WorkflowArtifactSnapshot } from "./artifacts.js";
 import type { WorkflowProjectionSnapshot, WorkflowReportPayload } from "./workflow.js";
 import type { CheckpointRestoredPayload, CheckpointSummary } from "./checkpoint.js";
+import type { ThinkingLevel } from "./thinking.js";
 
 export type RunStatus =
   | "not_started"
@@ -24,6 +25,7 @@ export interface RunStatePayload {
   sessionId: string | null;
   sessionFile: string | null;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   cwd: string;
   queue: QueueSnapshot;
   pendingDialogIds: string[];

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import type { JiraReceiptState, JiraSyncTarget } from "@agent-actions-console/protocol";
+import {
+  isThinkingLevel,
+  type JiraReceiptState,
+  type JiraSyncTarget,
+  type ThinkingLevel,
+} from "@agent-actions-console/protocol";
 import type { JiraConfig, ControlPlaneConfig } from "../config.js";
 import type { AuditRepository } from "../audit.js";
 import type { MetricsRegistry } from "../metrics.js";
@@ -16,7 +21,7 @@ import {
   type JiraClient,
   type JiraIssue,
 } from "./client.js";
-import { buildJiraObjective } from "./adf.js";
+import { buildJiraObjective, convertJiraRichText } from "./adf.js";
 import {
   parseJiraWebhook,
   statusMatchesConfiguredReady,
@@ -141,6 +146,46 @@ function issueSelfMatchesSite(issue: JiraIssue, siteUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Extracts a single bounded scalar value from a Jira custom field.
+ * Supports Jira Select List (single choice) objects (`{ value: string }`),
+ * plain strings, and single-value ADF documents. Returns `{ ok: false }` on
+ * malformed shapes (such as multi-select arrays) so intake fails closed.
+ */
+function extractJiraScalarField(
+  raw: unknown,
+  maxChars: number = 128,
+): { ok: true; value: string | null } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return { ok: true, value: null };
+    if (trimmed.length > maxChars || /[\0\r\n]/.test(trimmed)) return { ok: false };
+    return { ok: true, value: trimmed };
+  }
+  if (Array.isArray(raw)) {
+    return { ok: false };
+  }
+  if (typeof raw === "object") {
+    const record = raw as Record<string, unknown>;
+    if (typeof record.value === "string") {
+      const trimmed = record.value.trim();
+      if (trimmed.length === 0) return { ok: true, value: null };
+      if (trimmed.length > maxChars || /[\0\r\n]/.test(trimmed)) return { ok: false };
+      return { ok: true, value: trimmed };
+    }
+    if (record.type === "doc") {
+      const converted = convertJiraRichText(raw, maxChars + 1);
+      if (converted.exceeded) return { ok: false };
+      const trimmed = converted.text.trim();
+      if (trimmed.length === 0) return { ok: true, value: null };
+      if (trimmed.length > maxChars || /[\0\r\n]/.test(trimmed)) return { ok: false };
+      return { ok: true, value: trimmed };
+    }
+  }
+  return { ok: false };
 }
 
 export class JiraService {
@@ -809,6 +854,59 @@ export class JiraService {
       );
       return;
     }
+    const modelFieldId = mapping.modelFieldId ?? this.jira.modelFieldId;
+    let resolvedModel = mapping.model;
+    if (modelFieldId !== undefined) {
+      const extracted = extractJiraScalarField(fields[modelFieldId], 128);
+      if (!extracted.ok) {
+        await this.rejectReceipt(
+          receipt,
+          "rejected",
+          "rejected_model_not_allowed",
+          "Jira ticket model custom field value is malformed",
+        );
+        return;
+      }
+      if (extracted.value !== null && extracted.value.toLowerCase() !== "default") {
+        if (!this.config.allowedModels.includes(extracted.value)) {
+          await this.rejectReceipt(
+            receipt,
+            "rejected",
+            "rejected_model_not_allowed",
+            "Jira ticket model is not allowlisted",
+          );
+          return;
+        }
+        resolvedModel = extracted.value;
+      }
+    }
+    const effortFieldId = mapping.effortFieldId ?? this.jira.effortFieldId;
+    let resolvedThinkingLevel: ThinkingLevel | null = null;
+    if (effortFieldId !== undefined) {
+      const extracted = extractJiraScalarField(fields[effortFieldId], 32);
+      if (!extracted.ok) {
+        await this.rejectReceipt(
+          receipt,
+          "rejected",
+          "rejected_thinking_level_invalid",
+          "Jira ticket effort custom field value is malformed",
+        );
+        return;
+      }
+      if (extracted.value !== null && extracted.value.toLowerCase() !== "default") {
+        const normalized = extracted.value.toLowerCase();
+        if (!isThinkingLevel(normalized)) {
+          await this.rejectReceipt(
+            receipt,
+            "rejected",
+            "rejected_thinking_level_invalid",
+            "Jira ticket effort level is invalid",
+          );
+          return;
+        }
+        resolvedThinkingLevel = normalized;
+      }
+    }
     const workflowRef =
       this.config.githubOidc?.allowedWorkflowRefs[0] ??
       this.config.allowedWorkflowRefs[0] ??
@@ -823,7 +921,8 @@ export class JiraService {
         id: mapping.repository.id,
       },
       baseRef: mapping.baseRef,
-      model: mapping.model,
+      model: resolvedModel,
+      ...(resolvedThinkingLevel !== null ? { thinkingLevel: resolvedThinkingLevel } : {}),
       executionMode: mapping.executionMode,
       startMode: "automatic",
       supervisionPolicy: "factory_v1",
@@ -859,7 +958,8 @@ export class JiraService {
           projectKey,
           repository: `${mapping.repository.owner}/${mapping.repository.name}`,
           baseRef: mapping.baseRef,
-          model: mapping.model,
+          model: resolvedModel,
+          thinkingLevel: resolvedThinkingLevel,
           executionMode: mapping.executionMode,
           objectiveHash: objectiveResult.objectiveHash,
           readyTransitionId: transitionId,
@@ -1050,7 +1150,8 @@ export class JiraService {
         projectKey,
         repository: `${mapping.repository.owner}/${mapping.repository.name}`,
         baseRef: mapping.baseRef,
-        model: mapping.model,
+        model: resolvedModel,
+        thinkingLevel: resolvedThinkingLevel,
         executionMode: mapping.executionMode,
         objectiveHash: objectiveResult.objectiveHash,
         readyTransitionId: transitionId,
@@ -1359,6 +1460,7 @@ export class JiraService {
         repository,
         baseRef: snapshot.baseRef,
         model: snapshot.model,
+        thinkingLevel: snapshot.thinkingLevel ?? null,
         executionMode: snapshot.executionMode,
       },
     });
@@ -1372,6 +1474,7 @@ export class JiraService {
         targetRef: snapshot.baseRef,
         objective,
         model: snapshot.model,
+        ...(snapshot.thinkingLevel != null ? { thinkingLevel: snapshot.thinkingLevel } : {}),
         executionMode: snapshot.executionMode,
       });
       const current = await this.repo.findWorkItemById(workItem.id);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PROTOCOL_VERSION } from "./commands.js";
+import { ThinkingLevelSchema, type ThinkingLevel } from "./thinking.js";
 
 const CHECKPOINT_EXECUTION_MODES = ["inline", "subagent"] as const;
 
@@ -86,6 +87,7 @@ export const CheckpointSummarySchema = z
       .regex(/^[A-Za-z0-9._-]+$/, "sessionFileName must be a safe flat filename")
       .nullable(),
     model: z.string().max(128).nullable(),
+    thinkingLevel: ThinkingLevelSchema.nullable().optional(),
     executionMode: z.enum(CHECKPOINT_EXECUTION_MODES),
     protocolVersion: z.literal(PROTOCOL_VERSION),
     versions: CheckpointVersionsSchema,
@@ -112,6 +114,7 @@ export interface CheckpointSummary {
   sessionLeafId: string | null;
   sessionFileName: string | null;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: (typeof CHECKPOINT_EXECUTION_MODES)[number];
   protocolVersion: typeof PROTOCOL_VERSION;
   versions: CheckpointVersions;

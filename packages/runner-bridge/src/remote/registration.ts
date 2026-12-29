@@ -4,10 +4,13 @@ import {
   RELAY_LIMITS,
   START_MODES,
   SUPERVISION_POLICIES,
+  THINKING_LEVELS,
+  isThinkingLevel,
   type ExecutionMode,
   type RunnerRegistration,
   type StartMode,
   type SupervisionPolicy,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
 export class RemoteConfigError extends Error {
@@ -34,6 +37,7 @@ export interface RemoteConfigInput {
   target?: string;
   objective?: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel;
   executionMode?: ExecutionMode;
   startMode?: StartMode;
   supervisionPolicy?: SupervisionPolicy;
@@ -328,6 +332,22 @@ export function createRemoteConfig(
   if (model !== undefined && !/^[A-Za-z0-9._:/@+-]{1,128}$/.test(model)) {
     throw new RemoteConfigError("RUN_MODEL contains unsupported characters");
   }
+  const rawThinkingLevel =
+    input.thinkingLevel ??
+    (env.RUN_THINKING_LEVEL !== undefined &&
+    env.RUN_THINKING_LEVEL !== "" &&
+    env.RUN_THINKING_LEVEL !== "default"
+      ? env.RUN_THINKING_LEVEL
+      : undefined);
+  let thinkingLevel: ThinkingLevel | undefined;
+  if (rawThinkingLevel !== undefined && rawThinkingLevel !== "" && rawThinkingLevel !== "default") {
+    if (!isThinkingLevel(rawThinkingLevel)) {
+      throw new RemoteConfigError(
+        `RUN_THINKING_LEVEL must be one of: ${THINKING_LEVELS.join(", ")}`,
+      );
+    }
+    thinkingLevel = rawThinkingLevel;
+  }
   const rawExecutionMode =
     input.executionMode ??
     (env.RUN_EXECUTION_MODE !== undefined && env.RUN_EXECUTION_MODE !== ""
@@ -411,6 +431,7 @@ export function createRemoteConfig(
     ...(target !== undefined ? { target } : {}),
     ...(objective !== undefined ? { objective } : {}),
     ...(model !== undefined ? { model } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
     ...(executionMode !== undefined ? { executionMode } : {}),
     ...(startMode !== undefined ? { startMode } : {}),
     ...(supervisionPolicy !== undefined ? { supervisionPolicy } : {}),
@@ -548,6 +569,7 @@ const REMOTE_FLAGS = new Map<string, keyof RemoteConfigInput>([
   ["--target", "target"],
   ["--objective", "objective"],
   ["--model", "model"],
+  ["--thinking", "thinkingLevel"],
   ["--execution-mode", "executionMode"],
   ["--start-mode", "startMode"],
   ["--supervision-policy", "supervisionPolicy"],

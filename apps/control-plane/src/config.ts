@@ -71,6 +71,8 @@ export interface JiraProjectMapping {
   model: string;
   executionMode: "inline" | "subagent";
   acceptanceCriteriaFieldId: string;
+  modelFieldId?: string;
+  effortFieldId?: string;
   syncTargets?: JiraSyncTargetMap;
 }
 
@@ -82,6 +84,8 @@ export interface JiraConfig {
   allowedIssueTypes: string[];
   allowedReadyActorAccountIds: string[];
   projectMappings: JiraProjectMapping[];
+  modelFieldId?: string;
+  effortFieldId?: string;
   /** Validation-only intake mode; performs no GitHub dispatch or Jira writes. */
   dryRun: boolean;
   syncMode: JiraSyncMode;
@@ -120,6 +124,8 @@ export interface JiraProjectMappingInput {
   model: string;
   executionMode: "inline" | "subagent";
   acceptanceCriteriaFieldId?: string;
+  modelFieldId?: string;
+  effortFieldId?: string;
   syncTargets?: JiraSyncTargetMap;
 }
 
@@ -135,6 +141,8 @@ export interface JiraConfigInput {
   readyStatusId?: string;
   readyStatus?: { name?: string; id?: string };
   acceptanceCriteriaFieldId?: string;
+  modelFieldId?: string;
+  effortFieldId?: string;
   allowedIssueTypes?: string[];
   allowedReadyActorAccountIds?: string[];
   projectMappings?: Array<string | JiraProjectMappingInput>;
@@ -998,6 +1006,30 @@ function normalizeJiraConfig(
         "JIRA_PROJECT_MAPPINGS acceptanceCriteriaFieldId must be a Jira field id",
       );
     }
+    const rawMappingModelFieldId =
+      typeof mapping.modelFieldId === "string" && mapping.modelFieldId.trim().length > 0
+        ? mapping.modelFieldId.trim()
+        : undefined;
+    if (
+      rawMappingModelFieldId !== undefined &&
+      !/^(?:customfield_\d{1,10}|[A-Za-z][A-Za-z0-9_]{1,99})$/.test(rawMappingModelFieldId)
+    ) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS modelFieldId must be a Jira field id",
+      );
+    }
+    const rawMappingEffortFieldId =
+      typeof mapping.effortFieldId === "string" && mapping.effortFieldId.trim().length > 0
+        ? mapping.effortFieldId.trim()
+        : undefined;
+    if (
+      rawMappingEffortFieldId !== undefined &&
+      !/^(?:customfield_\d{1,10}|[A-Za-z][A-Za-z0-9_]{1,99})$/.test(rawMappingEffortFieldId)
+    ) {
+      throw new ControlPlaneConfigError(
+        "JIRA_PROJECT_MAPPINGS effortFieldId must be a Jira field id",
+      );
+    }
     const mappingSyncTargets =
       mapping.syncTargets !== undefined
         ? normalizeJiraSyncTargetMap("JIRA_PROJECT_MAPPINGS syncTargets", mapping.syncTargets)
@@ -1009,6 +1041,8 @@ function normalizeJiraConfig(
       model,
       executionMode,
       acceptanceCriteriaFieldId,
+      ...(rawMappingModelFieldId !== undefined ? { modelFieldId: rawMappingModelFieldId } : {}),
+      ...(rawMappingEffortFieldId !== undefined ? { effortFieldId: rawMappingEffortFieldId } : {}),
       ...(mappingSyncTargets !== undefined ? { syncTargets: mappingSyncTargets } : {}),
     });
   }
@@ -1196,6 +1230,27 @@ function normalizeJiraConfig(
     );
   }
 
+  const modelFieldId =
+    typeof inputJira.modelFieldId === "string" && inputJira.modelFieldId.trim().length > 0
+      ? inputJira.modelFieldId.trim()
+      : undefined;
+  if (
+    modelFieldId !== undefined &&
+    !/^(?:customfield_\d{1,10}|[A-Za-z][A-Za-z0-9_]{1,99})$/.test(modelFieldId)
+  ) {
+    throw new ControlPlaneConfigError("JIRA_MODEL_FIELD_ID must be a Jira field id");
+  }
+  const effortFieldId =
+    typeof inputJira.effortFieldId === "string" && inputJira.effortFieldId.trim().length > 0
+      ? inputJira.effortFieldId.trim()
+      : undefined;
+  if (
+    effortFieldId !== undefined &&
+    !/^(?:customfield_\d{1,10}|[A-Za-z][A-Za-z0-9_]{1,99})$/.test(effortFieldId)
+  ) {
+    throw new ControlPlaneConfigError("JIRA_EFFORT_FIELD_ID must be a Jira field id");
+  }
+
   return {
     site: { key: siteKey, baseUrl: siteUrl },
     webhookSecret,
@@ -1208,6 +1263,8 @@ function normalizeJiraConfig(
     allowedIssueTypes,
     allowedReadyActorAccountIds,
     projectMappings,
+    ...(modelFieldId !== undefined ? { modelFieldId } : {}),
+    ...(effortFieldId !== undefined ? { effortFieldId } : {}),
     maxWebhookBytes,
     requestTimeoutMs,
     maxResponseBytes,
@@ -2003,6 +2060,12 @@ export function loadControlPlaneConfigFromEnv(
           : {}),
         ...(env.JIRA_ACCEPTANCE_CRITERIA_FIELD !== undefined
           ? { acceptanceCriteriaFieldId: env.JIRA_ACCEPTANCE_CRITERIA_FIELD }
+          : {}),
+        ...(env.JIRA_MODEL_FIELD_ID !== undefined && env.JIRA_MODEL_FIELD_ID !== ""
+          ? { modelFieldId: env.JIRA_MODEL_FIELD_ID }
+          : {}),
+        ...(env.JIRA_EFFORT_FIELD_ID !== undefined && env.JIRA_EFFORT_FIELD_ID !== ""
+          ? { effortFieldId: env.JIRA_EFFORT_FIELD_ID }
           : {}),
         ...(env.JIRA_READY_STATUS !== undefined ? { readyStatusName: env.JIRA_READY_STATUS } : {}),
         ...(env.JIRA_READY_STATUS_ID !== undefined

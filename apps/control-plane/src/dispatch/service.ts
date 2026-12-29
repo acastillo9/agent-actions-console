@@ -5,9 +5,11 @@ import {
   CHECKPOINT_LIMITS,
   START_MODES,
   SUPERVISION_POLICIES,
+  ThinkingLevelSchema,
   type ControlRunStatus,
   type StartMode,
   type SupervisionPolicy,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import type { AuditActor, AuditRepository } from "../audit.js";
@@ -53,6 +55,7 @@ const DispatchInputSchema = z
     targetRef: z.string().max(200).optional(),
     objective: z.string().max(16_000).optional(),
     model: z.string().max(128).optional(),
+    thinkingLevel: ThinkingLevelSchema.optional(),
     executionMode: z.enum(["inline", "subagent"]).optional(),
     startMode: z.enum(START_MODES).optional(),
     supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),
@@ -119,6 +122,7 @@ export interface SystemDispatchInput {
   targetRef: string;
   objective: string;
   model: string;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: "inline" | "subagent";
 }
 
@@ -258,6 +262,7 @@ export class DispatchService {
     let targetRef: string;
     let objective: string;
     let model: string;
+    let thinkingLevel: ThinkingLevel | null = null;
     let executionMode: "inline" | "subagent";
     const startMode: StartMode = input.startMode ?? "manual";
     const supervisionPolicy: SupervisionPolicy = input.supervisionPolicy ?? "legacy";
@@ -313,7 +318,9 @@ export class DispatchService {
       objective = validateObjective(
         input.objective ?? sourceRun.objective ?? "Resume checkpointed run",
       );
-      model = input.model ?? sourceRun.model ?? checkpoint.summary.model ?? "";
+      model = input.model ?? checkpoint.summary.model ?? sourceRun.model ?? "";
+      thinkingLevel =
+        input.thinkingLevel ?? checkpoint.summary.thinkingLevel ?? sourceRun.thinkingLevel ?? null;
       executionMode =
         input.executionMode ??
         (checkpoint.summary.executionMode === "subagent" ? "subagent" : "inline");
@@ -329,6 +336,7 @@ export class DispatchService {
       }
       objective = validateObjective(input.objective);
       model = input.model ?? (this.deps.config.allowedModels[0] ?? "");
+      thinkingLevel = input.thinkingLevel ?? null;
       executionMode = input.executionMode ?? "inline";
       if (input.pendingAnswer !== undefined) {
         throw new DispatchError(400, "INVALID_REQUEST", "pendingAnswer requires resumeFromRunId");
@@ -348,6 +356,7 @@ export class DispatchService {
       targetRef,
       objective,
       model,
+      thinkingLevel,
       executionMode,
       inactivityTimeoutMs: input.inactivityTimeoutMs ?? null,
       startMode,
@@ -487,6 +496,7 @@ export class DispatchService {
           target: undefined,
           objective,
           model,
+          ...(thinkingLevel !== null ? { thinkingLevel } : {}),
           executionMode,
           status: "queued",
           dispatchRequestId: dispatchId,
@@ -551,6 +561,7 @@ export class DispatchService {
       target_ref: targetRef,
       objective,
       model,
+      thinking_level: thinkingLevel ?? "default",
       execution_mode: executionMode,
       start_mode: startMode,
       supervision_policy: supervisionPolicy,
@@ -617,6 +628,7 @@ export class DispatchService {
         workflowRepository: `${workflowRepository.owner}/${workflowRepository.name}`,
         workflowRef,
         model,
+        thinkingLevel,
         executionMode,
         startMode,
         supervisionPolicy,
@@ -653,6 +665,7 @@ export class DispatchService {
         targetRef: input.targetRef,
         objective: input.objective,
         model: input.model,
+        ...(input.thinkingLevel != null ? { thinkingLevel: input.thinkingLevel } : {}),
         executionMode: input.executionMode,
         startMode: "automatic",
         supervisionPolicy: "factory_v1",
@@ -712,6 +725,7 @@ export class DispatchService {
         retryable: false,
       });
     }
+    const thinkingLevel: ThinkingLevel | null = parsedInput.thinkingLevel ?? null;
     const executionMode = parsedInput.executionMode ?? "inline";
     const startMode: StartMode = "automatic";
     const supervisionPolicy: SupervisionPolicy = "factory_v1";
@@ -722,6 +736,7 @@ export class DispatchService {
       targetRef,
       objective,
       model,
+      thinkingLevel,
       executionMode,
       inactivityTimeoutMs: null,
       startMode,
@@ -907,6 +922,7 @@ export class DispatchService {
             target: undefined,
             objective,
             model,
+            ...(thinkingLevel !== null ? { thinkingLevel } : {}),
             executionMode,
             status: "queued",
             dispatchRequestId: newDispatchId,
@@ -1017,6 +1033,7 @@ export class DispatchService {
       target_ref: targetRef,
       objective,
       model,
+      thinking_level: thinkingLevel ?? "default",
       execution_mode: executionMode,
       start_mode: startMode,
       supervision_policy: supervisionPolicy,

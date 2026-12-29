@@ -1,6 +1,14 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { EVENT_LIMITS, EXECUTION_MODES, LIMITS, type ExecutionMode } from "@agent-actions-console/protocol";
+import {
+  EVENT_LIMITS,
+  EXECUTION_MODES,
+  LIMITS,
+  THINKING_LEVELS,
+  isThinkingLevel,
+  type ExecutionMode,
+  type ThinkingLevel,
+} from "@agent-actions-console/protocol";
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -21,6 +29,7 @@ export interface BridgeConfig {
   skills: string[];
   provider?: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel;
   sessionName?: string;
   webDir?: string;
   shutdownGraceMs: number;
@@ -46,6 +55,7 @@ export interface BridgeConfigInput {
   skills?: string[];
   provider?: string;
   model?: string;
+  thinkingLevel?: string;
   sessionName?: string;
   webDir?: string;
   shutdownGraceMs?: number;
@@ -251,6 +261,12 @@ export function createBridgeConfig(
   if (provider !== undefined) config.provider = provider;
   const model = optionalToken("model", input.model);
   if (model !== undefined) config.model = model;
+  if (input.thinkingLevel !== undefined && input.thinkingLevel !== "" && input.thinkingLevel !== "default") {
+    if (!isThinkingLevel(input.thinkingLevel)) {
+      throw new ConfigError(`thinkingLevel must be one of: ${THINKING_LEVELS.join(", ")}`);
+    }
+    config.thinkingLevel = input.thinkingLevel;
+  }
   const sessionName = optionalSessionName(input.sessionName);
   if (sessionName !== undefined) config.sessionName = sessionName;
   if (webDir !== undefined) config.webDir = webDir;
@@ -280,6 +296,7 @@ export function buildPiArgs(
   if (config.sessionName !== undefined) args.push("--name", config.sessionName);
   if (config.provider !== undefined) args.push("--provider", config.provider);
   if (config.model !== undefined) args.push("--model", config.model);
+  if (config.thinkingLevel !== undefined) args.push("--thinking", config.thinkingLevel);
   for (const extension of config.extensions) args.push("--extension", extension);
   for (const skill of config.skills) args.push("--skill", skill);
   return args;
@@ -295,6 +312,7 @@ const VALUE_FLAGS = new Map<string, keyof BridgeConfigInput>([
   ["--extension", "extensions"],
   ["--provider", "provider"],
   ["--model", "model"],
+  ["--thinking", "thinkingLevel"],
   ["--session-name", "sessionName"],
   ["--web-dir", "webDir"],
   ["--shutdown-grace-ms", "shutdownGraceMs"],
@@ -335,6 +353,7 @@ Options:
   --skill <path>                Repeatable. Local skill file or directory
   --provider <name>             Passed to pi --provider
   --model <pattern>             Passed to pi --model
+  --thinking <level>            Passed to pi --thinking (${THINKING_LEVELS.join("|")})
   --session-name <name>         Passed to pi --name
   --web-dir <dir>               Serve built web assets from this directory
   --shutdown-grace-ms <ms>      Graceful stdin-close wait (default: ${DEFAULTS.shutdownGraceMs})

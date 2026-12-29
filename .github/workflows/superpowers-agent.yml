@@ -32,6 +32,23 @@ on:
         options:
           - kimi-k3.1-pro
           - deepseek-v4.1-flash
+          - opencode-go/kimi-k3.1-pro
+          - opencode-go/deepseek-v4.1-flash
+          - github-copilot/gemini-4-neon
+      thinking_level:
+        description: Optional Pi reasoning effort / thinking level
+        required: false
+        default: default
+        type: choice
+        options:
+          - default
+          - off
+          - minimal
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
       execution_mode:
         description: Optional execution mode metadata
         required: false
@@ -104,6 +121,7 @@ jobs:
           TARGET_REF: ${{ inputs.target_ref }}
           OBJECTIVE: ${{ inputs.objective }}
           MODEL: ${{ inputs.model }}
+          THINKING_LEVEL: ${{ inputs.thinking_level }}
           EXECUTION_MODE: ${{ inputs.execution_mode }}
           START_MODE: ${{ inputs.start_mode }}
           SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
@@ -119,6 +137,7 @@ jobs:
           const ref = process.env.TARGET_REF ?? "";
           const objective = process.env.OBJECTIVE ?? "";
           const model = process.env.MODEL ?? "";
+          const thinkingLevel = process.env.THINKING_LEVEL ?? "";
           const mode = process.env.EXECUTION_MODE ?? "";
           const startMode = process.env.START_MODE ?? "";
           const supervisionPolicy = process.env.SUPERVISION_POLICY ?? "";
@@ -126,7 +145,24 @@ jobs:
           const checkoutNonce = process.env.CHECKOUT_NONCE ?? "";
           const resumeFromRunId = process.env.RESUME_FROM_RUN_ID ?? "";
           const inputInactivity = process.env.INPUT_INACTIVITY_TIMEOUT_MS ?? "";
-          const allowedModels = new Set(["kimi-k3.1-pro", "deepseek-v4.1-flash"]);
+          const allowedModels = new Set([
+            "kimi-k3.1-pro",
+            "deepseek-v4.1-flash",
+            "opencode-go/kimi-k3.1-pro",
+            "opencode-go/deepseek-v4.1-flash",
+            "github-copilot/gemini-4-neon",
+          ]);
+          const allowedThinkingLevels = new Set([
+            "",
+            "default",
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+          ]);
           const allowedModes = new Set(["inline", "subagent"]);
           const allowedStartModes = new Set(["manual", "automatic"]);
           const allowedPolicies = new Set(["legacy", "factory_v1"]);
@@ -153,6 +189,10 @@ jobs:
           }
           if (!allowedModels.has(model)) {
             console.error("Model is not allowlisted");
+            process.exit(1);
+          }
+          if (!allowedThinkingLevels.has(thinkingLevel)) {
+            console.error("Invalid thinking_level");
             process.exit(1);
           }
           if (!allowedModes.has(mode)) {
@@ -389,6 +429,7 @@ jobs:
           RUN_REF: ${{ inputs.target_ref }}
           RUN_OBJECTIVE: ${{ inputs.objective }}
           RUN_MODEL: ${{ inputs.model }}
+          RUN_THINKING_LEVEL: ${{ inputs.thinking_level }}
           RUN_EXECUTION_MODE: ${{ inputs.execution_mode }}
           RUN_START_MODE: ${{ inputs.start_mode }}
           RUN_SUPERVISION_POLICY: ${{ inputs.supervision_policy }}
@@ -418,6 +459,10 @@ jobs:
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
           COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"
           TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          EXTRA_ARGS=()
+          if [ -n "${RUN_THINKING_LEVEL:-}" ] && [ "${RUN_THINKING_LEVEL}" != "default" ]; then
+            EXTRA_ARGS+=(--thinking "${RUN_THINKING_LEVEL}")
+          fi
           node "${GITHUB_WORKSPACE}/.agent-runner/packages/runner-bridge/dist/cli.js" --remote \
             --cwd "${TARGET_DIR}" \
             --pi-bin "${PI_BIN_PATH}" \
@@ -425,6 +470,7 @@ jobs:
             --extension "${SUPERPOWERS_DIR}" \
             --extension "${COMPANION_EXTENSION}" \
             --model "$RUN_MODEL" \
+            "${EXTRA_ARGS[@]}" \
             --inactivity-timeout-ms "${INACTIVITY}" \
             --artifact-dir "$RUN_ARTIFACT_DIR" \
             --run-ref "$RUN_REF" \

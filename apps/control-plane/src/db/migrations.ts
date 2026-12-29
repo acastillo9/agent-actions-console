@@ -1065,6 +1065,13 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX runner_checkout_grants_expires_idx ON runner_checkout_grants (expires_at);
     `,
   },
+  {
+    id: 8,
+    name: "run_thinking_level",
+    sql: `
+      ALTER TABLE runs ADD COLUMN IF NOT EXISTS thinking_level text;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

@@ -60,7 +60,8 @@ export async function applyRunEventInTransaction(
            status = $2,
            pi_session_id = $3,
            pi_session_file = $4,
-           model = COALESCE($5, model),
+           model = COALESCE(model, $5),
+           thinking_level = COALESCE(thinking_level, $8),
            error_summary = $6,
            started_at = CASE
              WHEN $7 = true AND started_at IS NULL THEN now()
@@ -76,6 +77,7 @@ export async function applyRunEventInTransaction(
           event.payload.model,
           event.payload.lastError,
           event.payload.status !== "not_started" && startedAt === null,
+          event.payload.thinkingLevel ?? null,
         ],
       );
       return;

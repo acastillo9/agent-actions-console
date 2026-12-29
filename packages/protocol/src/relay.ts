@@ -21,6 +21,7 @@ import {
   type RunnerPublicationUpdate,
 } from "./publication.js";
 import { BridgeEventSchema, BrowserCommandSchema } from "./schemas.js";
+import { ThinkingLevelSchema, type ThinkingLevel } from "./thinking.js";
 
 export { RELAY_LIMITS, RUN_FINAL_STATUSES, RunFinalizedPayloadSchema } from "./finalized.js";
 export type {
@@ -82,6 +83,7 @@ export interface RunnerRegistration {
   target?: string;
   objective?: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel;
   executionMode?: ExecutionMode;
   startMode?: StartMode;
   supervisionPolicy?: SupervisionPolicy;
@@ -205,6 +207,7 @@ const runnerRegistrationSchema = z
     target: z.string().max(512).optional(),
     objective: z.string().max(RELAY_LIMITS.maxObjectiveChars).optional(),
     model: z.string().max(128).optional(),
+    thinkingLevel: ThinkingLevelSchema.optional(),
     executionMode: z.enum(EXECUTION_MODES).optional(),
     startMode: z.enum(START_MODES).optional(),
     supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),

@@ -28,7 +28,7 @@ The bridge listens only on loopback. `--host` rejects anything except `127.0.0.1
 | `--skill` | None | Repeatable local skill file or directory. |
 | `--execution-mode` | `inline` | `inline` or `subagent` metadata. |
 | `--allow-finish-publish` | Off | Explicitly enables finish Push/PR choices locally. |
-| `--provider`, `--model` | None | Passed through to Pi. |
+| `--provider`, `--model`, `--thinking` | None | Passed through to Pi (`--thinking` accepts `off\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `--session-name` | None | Passed to Pi `--name`. |
 | `--web-dir` | None | Serves the built dashboard from `/`. |
 | `--shutdown-grace-ms` | `3000` | Wait after closing stdin before SIGTERM. |

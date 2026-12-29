@@ -1,4 +1,5 @@
 import {
+  isThinkingLevel,
   validateBridgeEvent,
   type BootstrapState,
   type BridgeEvent,
@@ -14,6 +15,7 @@ import {
   type StartMode,
   type SupervisionPolicy,
   type JiraSyncRunSnapshot,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
 export class ApiError extends Error {
@@ -38,6 +40,7 @@ export interface RunSummary {
   sha: string;
   status: ControlRunStatus;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: string | null;
   runnerConnected: boolean;
   createdAt: string;
@@ -101,6 +104,7 @@ export interface OperatorSessionInfo {
   repositories?: SessionRepositoryRole[];
   canDispatch?: boolean;
   allowedModels?: string[];
+  thinkingLevels?: ThinkingLevel[];
   rollout?: RolloutInfo;
 }
 
@@ -203,6 +207,12 @@ function parseSessionInfo(body: Record<string, unknown>): OperatorSessionInfo {
     );
     if (models.length > 0) result.allowedModels = [...new Set(models)].slice(0, 64);
   }
+  if (Array.isArray(body.thinkingLevels)) {
+    const levels = body.thinkingLevels.filter((level): level is ThinkingLevel =>
+      isThinkingLevel(level),
+    );
+    if (levels.length > 0) result.thinkingLevels = [...new Set(levels)];
+  }
   if (typeof body.rollout === "object" && body.rollout !== null) {
     const rollout = body.rollout as Record<string, unknown>;
     const syncMode = rollout.jiraSyncMode;
@@ -277,6 +287,7 @@ export interface DispatchRunInput {
   targetRef?: string;
   objective?: string;
   model?: string;
+  thinkingLevel?: ThinkingLevel;
   executionMode?: "inline" | "subagent";
   startMode?: StartMode;
   supervisionPolicy?: SupervisionPolicy;

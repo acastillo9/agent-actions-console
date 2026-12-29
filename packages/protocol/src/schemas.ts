@@ -10,6 +10,7 @@ import { RunFinalizedPayloadSchema } from "./finalized.js";
 import { WorkflowArtifactSnapshotSchema } from "./artifacts.js";
 import { WorkflowProjectionSnapshotSchema, WorkflowReportPayloadSchema } from "./workflow.js";
 import { CheckpointRestoredPayloadSchema, CheckpointSummarySchema } from "./checkpoint.js";
+import { ThinkingLevelSchema } from "./thinking.js";
 
 export const LIMITS = {
   maxCommandBytes: 256 * 1024,
@@ -389,6 +390,7 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
         sessionId: nullableString(EVENT_LIMITS.maxIdChars),
         sessionFile: nullableString(EVENT_LIMITS.maxCwdChars),
         model: nullableString(EVENT_LIMITS.maxIdChars),
+        thinkingLevel: ThinkingLevelSchema.nullable().optional(),
         cwd: z.string().max(EVENT_LIMITS.maxCwdChars),
         queue: queueSchema,
         pendingDialogIds: z.array(z.string().max(LIMITS.maxRequestIdLength)).max(LIMITS.maxPendingDialogs),

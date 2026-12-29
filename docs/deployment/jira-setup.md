@@ -66,6 +66,9 @@ JIRA_ALLOWED_ISSUE_TYPES=Task,Story,Bug
 
 # PROJECT=owner/name|baseRef|model|executionMode|acceptanceCriteriaFieldId
 JIRA_PROJECT_MAPPINGS=PROJ=acme/target|refs/heads/main|kimi-k3.1-pro|inline|customfield_10042
+# Optional Jira custom fields for per-ticket model and reasoning effort overrides (Select List or text; validated against ALLOWED_MODELS and Pi thinking levels):
+# JIRA_MODEL_FIELD_ID=customfield_10050
+# JIRA_EFFORT_FIELD_ID=customfield_10051
 ```
 
 Lifecycle synchronization controls (staged rollout; see below):

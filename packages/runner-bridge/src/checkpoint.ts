@@ -20,6 +20,7 @@ import {
   type CheckpointSummary,
   type CheckpointVersions,
   type ExecutionMode,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
 export const BRIDGE_VERSION = "0.1.0";
@@ -86,6 +87,7 @@ export interface CheckpointCaptureInput {
   repository: CheckpointRepositoryIdentity | null;
   baseSha: string;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: ExecutionMode;
   sessionId: string | null;
   sessionFile: string | null;
@@ -473,6 +475,7 @@ export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<
       sessionLeafId: input.sessionLeafId,
       sessionFileName,
       model: input.model,
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
       executionMode: input.executionMode,
       protocolVersion: PROTOCOL_VERSION,
       versions: {
@@ -506,6 +509,7 @@ export interface CheckpointRestoreInput {
   repository: CheckpointRepositoryIdentity;
   baseSha: string;
   model: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   executionMode: ExecutionMode;
   versions: Partial<CheckpointVersions>;
   expected: CheckpointSummary;
@@ -559,6 +563,18 @@ function verifyRestoreCompatibility(input: CheckpointRestoreInput): void {
   }
   if (expected.model !== null && expected.model !== input.model) {
     throw new CheckpointError("Checkpoint model does not match the resume run", "CHECKPOINT_INCOMPATIBLE");
+  }
+  if (
+    expected.thinkingLevel !== undefined &&
+    expected.thinkingLevel !== null &&
+    input.thinkingLevel !== undefined &&
+    input.thinkingLevel !== null &&
+    expected.thinkingLevel !== input.thinkingLevel
+  ) {
+    throw new CheckpointError(
+      "Checkpoint thinking level does not match the resume run",
+      "CHECKPOINT_INCOMPATIBLE",
+    );
   }
   if (expected.executionMode !== input.executionMode) {
     throw new CheckpointError(

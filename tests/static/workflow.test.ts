@@ -43,13 +43,16 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/target_ref:/);
     expect(workflow).toMatch(/objective:/);
     expect(workflow).toMatch(/model:/);
+    expect(workflow).toMatch(/thinking_level:/);
     expect(workflow).toMatch(/execution_mode:/);
     expect(workflow).toMatch(/start_mode:/);
     expect(workflow).toMatch(/supervision_policy:/);
     expect(workflow).toMatch(/RUN_START_MODE/);
     expect(workflow).toMatch(/RUN_SUPERVISION_POLICY/);
+    expect(workflow).toMatch(/RUN_THINKING_LEVEL/);
     expect(workflow).toMatch(/allowedStartModes/);
     expect(workflow).toMatch(/allowedPolicies/);
+    expect(workflow).toMatch(/allowedThinkingLevels/);
     expect(workflow).toMatch(/control_plane_run_id:/);
     expect(workflow).toMatch(/resume_from_run_id:/);
     expect(workflow).toMatch(/inactivity_timeout_ms:/);
@@ -136,6 +139,10 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toContain("--cwd \"${TARGET_DIR}\"");
     expect(workflow).toContain("--run-sha \"$RESOLVED_TARGET_SHA\"");
     expect(workflow).toContain("deepseek-v4.1-flash");
+    expect(workflow).toContain("opencode-go/kimi-k3.1-pro");
+    expect(workflow).toContain("opencode-go/deepseek-v4.1-flash");
+    expect(workflow).toContain("github-copilot/gemini-4-neon");
+    expect(workflow).toContain("--thinking");
     expect(workflow).toContain("target_repository_id:");
     expect(workflow).toContain("Request one-time target checkout grant");
     // The workflow holds no checkout App key; the control plane brokers the

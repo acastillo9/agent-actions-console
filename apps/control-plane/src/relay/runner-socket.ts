@@ -746,6 +746,9 @@ export class RunnerSocketManager {
             ...(registration.target !== undefined ? { target: registration.target } : {}),
             ...(registration.objective !== undefined ? { objective: registration.objective } : {}),
             ...(registration.model !== undefined ? { model: registration.model } : {}),
+            ...(registration.thinkingLevel !== undefined
+              ? { thinkingLevel: registration.thinkingLevel }
+              : {}),
             ...(registration.executionMode !== undefined
               ? { executionMode: registration.executionMode }
               : {}),

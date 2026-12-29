@@ -55,4 +55,26 @@ describe("remote runner model propagation", () => {
     expect(overridden.model).toBe("deepseek-v4.1-flash");
     expect(base.model).toBe("kimi-k3.1-pro");
   });
+
+  it("propagates provider/model and thinkingLevel to Pi argv", () => {
+    const base = createBridgeConfig(
+      {
+        cwd: tempDir(),
+        piBin: "pi",
+        sessionDir: join(tempDir(), "sessions"),
+        port: 0,
+      },
+      process.cwd(),
+    );
+    const effective = bridgeConfigWithRegistrationModel(
+      base,
+      "github-copilot/gemini-4-neon",
+      "xhigh",
+    );
+    expect(effective.model).toBe("github-copilot/gemini-4-neon");
+    expect(effective.thinkingLevel).toBe("xhigh");
+    const args = buildPiArgs(effective);
+    expect(args[args.indexOf("--model") + 1]).toBe("github-copilot/gemini-4-neon");
+    expect(args[args.indexOf("--thinking") + 1]).toBe("xhigh");
+  });
 });

@@ -553,6 +553,7 @@ describe("Jira intake, scheduling, and reconciliation", () => {
         "target_repository_id",
         "target_repository_name",
         "target_repository_owner",
+        "thinking_level",
       ]);
       expect(dispatch.inputs.objective).toBe(run.objective);
       expect(dispatch.inputs.objective).not.toContain("attacker.example");
@@ -920,6 +921,98 @@ describe("Jira intake, scheduling, and reconciliation", () => {
     expect(await countRows(harness, "work_items", "true", [])).toBe(0);
     expect(harness.github.dispatchRequests).toHaveLength(0);
   }, 20_000);
+
+  it("supports Jira custom-field model and effort overrides with strict allowlist validation", async () => {
+    const MODEL_FIELD = "customfield_10050";
+    const EFFORT_FIELD = "customfield_10051";
+    const harness = await createJiraHarness({
+      configOverrides: {
+        allowedModels: [
+          "opencode-go/kimi-k3.1-pro",
+          "opencode-go/deepseek-v4.1-flash",
+          "github-copilot/gemini-4-neon",
+        ],
+      },
+      jiraOverrides: {
+        modelFieldId: MODEL_FIELD,
+        effortFieldId: EFFORT_FIELD,
+        projectMappings: [
+          {
+            projectKey: "PROJ",
+            repository: "acme/target",
+            baseRef: "refs/heads/main",
+            model: "opencode-go/deepseek-v4.1-flash",
+            executionMode: "inline",
+            acceptanceCriteriaFieldId: ACCEPTANCE_FIELD,
+          },
+        ],
+      },
+    });
+
+    // 1. Select-list custom fields override model and effort.
+    const geminiIssue = addReadyIssue(harness, {
+      key: "PROJ-250",
+      extraFields: {
+        [MODEL_FIELD]: { id: "101", value: "github-copilot/gemini-4-neon" },
+        [EFFORT_FIELD]: { id: "201", value: "xhigh" },
+      },
+    });
+    await sendWebhookForIssue(harness, geminiIssue.issueId, { deliveryId: "override-gemini" });
+    const geminiItem = await waitForWorkItem(
+      harness,
+      geminiIssue.issueId,
+      (row) => row.state === "dispatched",
+      10_000,
+    );
+    expect(geminiItem.run_id).toBeTruthy();
+    const geminiDispatch = harness.github.dispatchRequests.find(
+      (req) => req.inputs.control_plane_run_id === geminiItem.run_id,
+    );
+    expect(geminiDispatch?.inputs.model).toBe("github-copilot/gemini-4-neon");
+    expect(geminiDispatch?.inputs.thinking_level).toBe("xhigh");
+
+    // 2. Unset custom fields fall back to project default model and default effort.
+    const defaultIssue = addReadyIssue(harness, { key: "PROJ-251" });
+    await sendWebhookForIssue(harness, defaultIssue.issueId, { deliveryId: "override-default" });
+    const defaultItem = await waitForWorkItem(
+      harness,
+      defaultIssue.issueId,
+      (row) => row.state === "dispatched",
+      10_000,
+    );
+    const defaultDispatch = harness.github.dispatchRequests.find(
+      (req) => req.inputs.control_plane_run_id === defaultItem.run_id,
+    );
+    expect(defaultDispatch?.inputs.model).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(defaultDispatch?.inputs.thinking_level).toBe("default");
+
+    // 3. Un-allowlisted model and invalid effort fail closed without creating work items.
+    const badModel = addReadyIssue(harness, {
+      key: "PROJ-252",
+      extraFields: {
+        [MODEL_FIELD]: { value: "openai/not-allowed-model" },
+      },
+    });
+    await sendWebhookForIssue(harness, badModel.issueId, { deliveryId: "override-bad-model" });
+    expect((await waitForReceipt(harness, "override-bad-model")).outcome_code).toBe(
+      "rejected_model_not_allowed",
+    );
+
+    const badEffort = addReadyIssue(harness, {
+      key: "PROJ-253",
+      extraFields: {
+        [EFFORT_FIELD]: "ultra-turbo",
+      },
+    });
+    await sendWebhookForIssue(harness, badEffort.issueId, { deliveryId: "override-bad-effort" });
+    expect((await waitForReceipt(harness, "override-bad-effort")).outcome_code).toBe(
+      "rejected_thinking_level_invalid",
+    );
+    expect(await countRows(harness, "work_items", "issue_id IN ($1, $2)", [
+      badModel.issueId,
+      badEffort.issueId,
+    ])).toBe(0);
+  }, 30_000);
 
   it("retries transient Jira/GitHub/capacity failures without loss and stops permanent failures", async () => {
     // Transient Jira fetch failure retries the receipt without losing intake.

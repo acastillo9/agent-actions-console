@@ -246,7 +246,12 @@ export function RunDetail({
             {runRecord.ref} @ {shortSha(runRecord.sha)}
             {runRecord.dispatchState ? ` · dispatch: ${runRecord.dispatchState}` : ""}
           </span>
-          {runRecord.model ? <span className="muted">Model: {runRecord.model}</span> : null}
+          {runRecord.model ? (
+            <span className="muted">
+              Model: {runRecord.model}
+              {runRecord.thinkingLevel ? ` (${runRecord.thinkingLevel})` : ""}
+            </span>
+          ) : null}
           {runRecord.resumeFromRunId ? (
             <span className="muted" data-testid="resumed-from">
               resumed from {runRecord.resumeFromRunId}

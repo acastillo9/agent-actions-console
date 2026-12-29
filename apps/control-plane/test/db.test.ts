@@ -88,7 +88,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
   it("migrates an empty database and is idempotent", async () => {
     const db = await setup({ migrate: false });
     const applied = await runMigrations(db.pool);
-    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(await runMigrations(db.pool)).toEqual([]);
     const tables = await db.pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -421,5 +421,32 @@ describe("control plane PostgreSQL schema and repositories", () => {
     const completed = await commands.find(run.id, "cmd-dedupe");
     expect(completed?.state).toBe("completed");
     expect(completed?.result).toEqual({ ok: true });
+  });
+
+  it("preserves dispatched provider/model and thinkingLevel across bare run_state updates", async () => {
+    const db = await setup();
+    const runs = new RunsRepository(db.pool);
+    const events = new EventsRepository(db.pool);
+    const run = await runs.create(
+      runInput({
+        status: "queued",
+        model: "github-copilot/gemini-4-neon",
+        thinkingLevel: "xhigh",
+      }),
+    );
+    const stateEvent = event(
+      run.id,
+      1,
+      "run_state",
+      readyState({ model: "gemini-4-neon", thinkingLevel: "xhigh" }),
+    );
+    await withTransaction(db.pool, async (client) => {
+      await events.appendInTransaction(client, run.id, stateEvent, 1_000_000);
+      await applyRunEventInTransaction(client, run.id, stateEvent);
+    });
+    const updated = await runs.findById(run.id);
+    expect(updated?.model).toBe("github-copilot/gemini-4-neon");
+    expect(updated?.thinkingLevel).toBe("xhigh");
+    expect(toRunSummary(updated!).thinkingLevel).toBe("xhigh");
   });
 });

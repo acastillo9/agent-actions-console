@@ -14,6 +14,7 @@ import {
   type PublicationPolicy,
   type RunnerPublicationUpdate,
   type SupervisionPolicy,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
 import { createRunnerOidcAuthProvider } from "../auth/oidc.js";
@@ -40,9 +41,16 @@ import type { RemoteRunnerConfig } from "./registration.js";
 export function bridgeConfigWithRegistrationModel(
   config: BridgeConfig,
   model: string | undefined,
+  thinkingLevel?: ThinkingLevel,
 ): BridgeConfig {
-  if (model === undefined || model.length === 0) return config;
-  return { ...config, model };
+  const nextModel = model !== undefined && model.length > 0 ? model : config.model;
+  const nextThinking = thinkingLevel ?? config.thinkingLevel;
+  if (nextModel === config.model && nextThinking === config.thinkingLevel) return config;
+  return {
+    ...config,
+    ...(nextModel !== undefined ? { model: nextModel } : {}),
+    ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}),
+  };
 }
 
 export interface RemoteRunnerOptions {
@@ -242,6 +250,7 @@ export class RemoteRunner {
           : [],
       versions: this.checkpointVersions(),
       model: registration.model ?? this.bridgeConfig.model ?? null,
+      thinkingLevel: registration.thinkingLevel ?? this.bridgeConfig.thinkingLevel ?? null,
     };
   }
 
@@ -267,6 +276,7 @@ export class RemoteRunner {
     const effectiveBridgeConfig = bridgeConfigWithRegistrationModel(
       this.bridgeConfig,
       this.remoteConfig.registration.model,
+      this.remoteConfig.registration.thinkingLevel,
     );
     const run = new LocalRun({
       config: effectiveBridgeConfig,

@@ -6,6 +6,7 @@ import {
   EVENT_LIMITS,
   LIMITS,
   PROTOCOL_VERSION,
+  isThinkingLevel,
   parseCommandBytes,
   type BridgeEvent,
   type BridgeEventFor,
@@ -25,6 +26,7 @@ import {
   type RunPullRequestRef,
   type RunStatePayload,
   type StreamingMode,
+  type ThinkingLevel,
   type WorkflowArtifactSnapshot,
   type WorkflowCapabilities,
   type WorkflowProjectionSnapshot,
@@ -96,6 +98,7 @@ export interface CheckpointContext {
   lineage: string[];
   versions: Partial<CheckpointVersions>;
   model?: string | null;
+  thinkingLevel?: ThinkingLevel | null;
   now?: () => number;
 }
 
@@ -549,6 +552,8 @@ export class LocalRun implements CommandHost {
           repository: context.repository,
           baseSha: context.baseSha,
           model: context.model ?? this.state.model ?? this.config.model ?? null,
+          thinkingLevel:
+            context.thinkingLevel ?? this.state.thinkingLevel ?? this.config.thinkingLevel ?? null,
           executionMode: this.workflowCapabilities.executionMode,
           versions: {
             bridge: context.versions.bridge ?? BRIDGE_VERSION,
@@ -563,6 +568,9 @@ export class LocalRun implements CommandHost {
       }
       const piState = await this.session.start();
       const model = extractModel(piState.model);
+      const thinkingLevel = isThinkingLevel(piState.thinkingLevel)
+        ? piState.thinkingLevel
+        : (this.config.thinkingLevel ?? null);
       const sessionId = typeof piState.sessionId === "string" ? piState.sessionId : null;
       const sessionFile = typeof piState.sessionFile === "string" ? piState.sessionFile : null;
       this.updateState({
@@ -571,6 +579,7 @@ export class LocalRun implements CommandHost {
         sessionId,
         sessionFile,
         model,
+        ...(thinkingLevel !== null ? { thinkingLevel } : {}),
         queue: this.session.getQueue(),
         lastError: null,
       });
@@ -1055,6 +1064,12 @@ export class LocalRun implements CommandHost {
             snapshot.state.model ??
             this.state.model ??
             this.config.model ??
+            null,
+          thinkingLevel:
+            context.thinkingLevel ??
+            snapshot.state.thinkingLevel ??
+            this.state.thinkingLevel ??
+            this.config.thinkingLevel ??
             null,
           executionMode: this.workflowCapabilities.executionMode,
           sessionId: snapshot.state.sessionId ?? this.state.sessionId,
