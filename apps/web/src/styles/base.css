@@ -102,6 +102,7 @@ button:disabled {
 }
 
 .btn-danger:hover:not(:disabled) {
+  background: var(--danger-bg);
   border-color: var(--danger-text);
 }
 

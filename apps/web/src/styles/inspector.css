@@ -64,6 +64,11 @@
   background: var(--brand-soft);
 }
 
+.artifact-item-active:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
 .artifact-meta {
   flex-basis: 100%;
   font-size: 0.7rem;
