@@ -38,7 +38,14 @@ function git(cwd: string, args: string[]): void {
   });
 }
 
-function createRuntime(options: { finishPublishEnabled?: boolean; detachedCi?: boolean } = {}) {
+function createRuntime(
+  options: {
+    finishPublishEnabled?: boolean;
+    detachedCi?: boolean;
+    replayBufferEvents?: number;
+    replayBufferBytes?: number;
+  } = {},
+) {
   const tempDir = mkdtempSync(join(tmpdir(), "aac-workflow-runtime-"));
   const targetDir = join(tempDir, "target");
   execFileSync("mkdir", ["-p", targetDir]);
@@ -58,6 +65,12 @@ function createRuntime(options: { finishPublishEnabled?: boolean; detachedCi?: b
       shutdownKillMs: 200,
       requestTimeoutMs: 10_000,
       startupTimeoutMs: 10_000,
+      ...(options.replayBufferEvents !== undefined
+        ? { replayBufferEvents: options.replayBufferEvents }
+        : {}),
+      ...(options.replayBufferBytes !== undefined
+        ? { replayBufferBytes: options.replayBufferBytes }
+        : {}),
     },
     ROOT,
   );
@@ -287,4 +300,93 @@ describe("LocalRun workflow runtime (fake Pi end-to-end)", () => {
     expect(projection.approvals).toEqual([]);
     await run.shutdownDirect();
   }, 60_000);
+
+  it("preserves early workflow phases, approvals, artifacts, and plan tasks after EventLog replay eviction", async () => {
+    const { run } = createRuntime({
+      finishPublishEnabled: true,
+      replayBufferEvents: 15,
+      replayBufferBytes: 8_192,
+    });
+    const observedAll: BridgeEvent[] = [...run.eventsSnapshot()];
+    const unsubAll = run.subscribe((event) => {
+      observedAll.push(event);
+    });
+    cleanups.push(unsubAll);
+
+    await run.start();
+    await driveScenario(run, "Push branch and create pull request");
+    await new Promise((resolveWait) => setTimeout(resolveWait, 60));
+
+    // Confirm EventLog genuinely evicted early phase/approval/artifact events.
+    const brainstormingEvent = observedAll.find(
+      (event) =>
+        event.type === "workflow_report" &&
+        event.payload.reportType === "phase" &&
+        event.payload.phase === "brainstorming",
+    );
+    const designApprovalEvent = observedAll.find(
+      (event) =>
+        event.type === "workflow_report" &&
+        event.payload.reportType === "approval" &&
+        event.payload.approvalKind === "design",
+    );
+    expect(brainstormingEvent).toBeDefined();
+    expect(designApprovalEvent).toBeDefined();
+    expect(run.oldestSequence).not.toBeNull();
+    expect(run.oldestSequence!).toBeGreaterThan(designApprovalEvent!.sequence);
+
+    const projected = run.getWorkflowProjection();
+    expect(WorkflowProjectionSnapshotSchema.safeParse(projected).success).toBe(true);
+    const lastEmitted = lastProjectionEvent(observedAll);
+    expect(lastEmitted?.type).toBe("workflow_projection");
+    if (lastEmitted?.type === "workflow_projection") {
+      expect(lastEmitted.payload).toEqual(projected);
+    }
+
+    // Rebuilding from the full unbounded event stream matches the runner's projection.
+    const rebuildFromFull = buildWorkflowProjection(observedAll, {
+      detachedCi: false,
+      finishPublishEnabled: true,
+      executionMode: "inline",
+      companionConfigured: true,
+      subagentAvailable: false,
+      taskToolAvailable: false,
+    });
+    expect(projected).toEqual(rebuildFromFull);
+
+    // None of the early reported phases reverted to unknown after eviction.
+    expect(projected.phases.find((phase) => phase.phase === "brainstorming")).toMatchObject({
+      status: "active",
+      source: "reported",
+    });
+    expect(projected.phases.find((phase) => phase.phase === "design_review")).toMatchObject({
+      status: "completed",
+      source: "reported",
+    });
+    expect(projected.phases.find((phase) => phase.phase === "plan_review")).toMatchObject({
+      status: "completed",
+      source: "reported",
+    });
+    expect(projected.phases.find((phase) => phase.phase === "review")).toMatchObject({
+      status: "active",
+      source: "reported",
+    });
+    expect(projected.currentPhase).toBe("complete");
+    expect(projected.approvals.map((approval) => [approval.kind, approval.status])).toEqual([
+      ["design", "approved"],
+      ["plan", "approved"],
+      ["finish", "approved"],
+    ]);
+    expect(projected.artifacts.map((artifact) => `${artifact.kind}:${artifact.path}`)).toEqual(
+      expect.arrayContaining([
+        "spec:docs/superpowers/specs/2026-12-20-demo-design.md",
+        "plan:docs/superpowers/plans/2026-12-20-demo-plan.md",
+        "ledger:.superpowers/sdd/demo-plan/progress.md",
+        "diff:.agent-actions-console/git-diff.patch",
+      ]),
+    );
+    expect(projected.tasks.map((task) => task.status)).toContain("completed");
+
+    await run.shutdownDirect();
+  }, 90_000);
 });

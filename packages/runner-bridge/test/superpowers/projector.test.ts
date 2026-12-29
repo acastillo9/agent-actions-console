@@ -9,6 +9,10 @@ import {
   type WorkflowReportPayload,
 } from "@agent-actions-console/protocol";
 import {
+  parseCompanionToolEnd,
+  parseCompanionToolStart,
+} from "../../src/superpowers/companion.js";
+import {
   buildWorkflowProjection,
   defaultWorkflowCapabilities,
   inferFinishOptionId,
@@ -467,6 +471,111 @@ describe("workflow projector", () => {
       taskToolAvailable: true,
     });
     expect(observed.capabilities.subagentAvailable).toBe(true);
+    expect(observed.capabilities.taskToolAvailable).toBe(true);
+  });
+
+  it("projects in-memory todo_write task reports cleanly without plan files and updates on newer calls", () => {
+    const events: BridgeEvent[] = [
+      report({
+        reportType: "tasks",
+        source: "reported",
+        toolCallId: "todo-1",
+        tasks: [
+          { id: "t1", title: "Create tokens.css", status: "in_progress" },
+          { id: "t2", title: "Add ThemeToggle", status: "pending" },
+        ],
+      }),
+      report({
+        reportType: "tasks",
+        source: "reported",
+        toolCallId: "todo-2",
+        tasks: [
+          {
+            id: "t1",
+            title: "Create tokens.css",
+            status: "completed",
+            evidence: "light + dark tokens added",
+            artifactPath: "apps/web/src/styles/tokens.css",
+          },
+          { id: "t2", title: "Add ThemeToggle", status: "in_progress" },
+        ],
+      }),
+    ];
+    const projection = buildWorkflowProjection(events, caps({ companionConfigured: true }));
+    expect(projection.execution.taskToolAvailable).toBe(true);
+    expect(projection.capabilities.taskToolAvailable).toBe(true);
+    expect(projection.execution.notes.some((note) => note.includes("No task/todo tool"))).toBe(false);
+    expect(projection.tasks).toEqual([
+      {
+        id: "todo:t1",
+        taskNumber: 1,
+        title: "Create tokens.css",
+        status: "completed",
+        source: "reported",
+        checked: true,
+        artifactPath: "apps/web/src/styles/tokens.css",
+        evidence: "light + dark tokens added",
+      },
+      {
+        id: "todo:t2",
+        taskNumber: 2,
+        title: "Add ThemeToggle",
+        status: "in_progress",
+        source: "reported",
+        checked: false,
+      },
+    ]);
+    // Reported tasks never synthesize approvals or verifications.
+    expect(projection.approvals).toEqual([]);
+    expect(projection.verifications).toEqual([]);
+  });
+
+  it("parses companion todo_write start/end results and ignores failed calls", () => {
+    const pending = parseCompanionToolStart("todo_write", "call-todo-1", {
+      tasks: [{ id: "1", title: "Wire todo_write", status: "in_progress" }],
+    });
+    expect(pending).not.toBeNull();
+    expect(parseCompanionToolEnd(pending!, { details: {} }, true)).toBeNull();
+    const fromDetails = parseCompanionToolEnd(
+      pending!,
+      {
+        details: {
+          kind: "tasks_report",
+          acknowledged: true,
+          report: {
+            tasks: [
+              {
+                id: "1",
+                title: "Wire todo_write",
+                status: "completed",
+                evidence: "all tests green",
+              },
+            ],
+          },
+        },
+      },
+      false,
+    );
+    expect(fromDetails).toEqual({
+      reportType: "tasks",
+      source: "reported",
+      toolCallId: "call-todo-1",
+      tasks: [
+        {
+          id: "1",
+          title: "Wire todo_write",
+          status: "completed",
+          evidence: "all tests green",
+        },
+      ],
+    });
+    const fallback = parseCompanionToolEnd(pending!, { content: [] }, false);
+    expect(fallback).toEqual({
+      reportType: "tasks",
+      source: "reported",
+      toolCallId: "call-todo-1",
+      tasks: [{ id: "1", title: "Wire todo_write", status: "in_progress" }],
+    });
   });
 
   it("matches finish options to local vs detached CI environments", () => {

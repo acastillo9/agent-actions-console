@@ -78,6 +78,27 @@ describe("TaskBoard", () => {
     expect(screen.getByTestId("task-evidence").textContent).toBe("- [x] Document greeting");
   });
 
+  it("renders in_progress and agent-reported todo_write tasks distinctly", () => {
+    const projection = makeProjection({
+      tasks: [
+        {
+          id: "todo:1",
+          taskNumber: 1,
+          title: "Build theme toggle",
+          status: "in_progress",
+          source: "reported",
+          checked: false,
+        },
+      ],
+    });
+    render(<TaskBoard projection={projection} />);
+    const item = screen.getByTestId("task-item");
+    expect(item.getAttribute("data-status")).toBe("in_progress");
+    expect(item.getAttribute("data-source")).toBe("reported");
+    expect(item.textContent).toContain("[~]");
+    expect(screen.getByTestId("task-title").textContent).toBe("Task 1: Build theme toggle");
+  });
+
   it("renders malicious task titles as text only", () => {
     const projection = makeProjection({
       tasks: [

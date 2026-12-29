@@ -1,4 +1,5 @@
 import {
+  ARTIFACT_LIMITS,
   WORKFLOW_LIMITS,
   WORKFLOW_PHASES,
   isSafeRepoRelativePath,
@@ -9,6 +10,7 @@ import {
   type EvidenceSource,
   type FinishOption,
   type FinishOptionId,
+  type TodoTaskItem,
   type WorkflowApprovalProjection,
   type WorkflowArtifactSnapshot,
   type WorkflowCapabilities,
@@ -266,6 +268,7 @@ export function buildWorkflowProjection(
   let latestArtifactSequence = 0;
   let artifactLimit: WorkflowProjectionSnapshot["artifactLimit"] = null;
   const verificationInternals = new Map<string, VerificationInternal>();
+  let latestReportedTasks: { tasks: TodoTaskItem[]; sequence: number } | null = null;
   let latestBranchReport: { branch: string | null; sequence: number; source: EvidenceSource } | null = null;
   let latestCommitReport: { commit: string | null; sequence: number; source: EvidenceSource } | null = null;
   let latestPullRequestReport: { url: string | null; sequence: number } | null = null;
@@ -441,7 +444,13 @@ export function buildWorkflowProjection(
           }
         } else if (report.reportType === "approval") {
           processApprovalReport(report, event);
-        } else {
+        } else if (report.reportType === "tasks") {
+          latestReportedTasks = {
+            tasks: report.tasks.slice(0, WORKFLOW_LIMITS.maxTasks),
+            sequence: event.sequence,
+          };
+          taskToolAvailable = true;
+        } else if (report.reportType === "verification") {
           const id = verificationKeyId(report.source, report.command, report.suite);
           const existing = verificationInternals.get(id);
           const record: WorkflowVerification = {
@@ -751,6 +760,41 @@ export function buildWorkflowProjection(
     }
   }
 
+  if (latestReportedTasks !== null && latestReportedTasks.tasks.length > 0) {
+    const existingNormalizedTitles = new Set(
+      tasks.map((task) => task.title.trim().toLowerCase()),
+    );
+    const hasArtifactTasks = tasks.length > 0;
+    for (const [index, item] of latestReportedTasks.tasks.entries()) {
+      if (tasks.length >= WORKFLOW_LIMITS.maxTasks) break;
+      const normalizedTitle = item.title.trim().toLowerCase();
+      if (hasArtifactTasks && existingNormalizedTitles.has(normalizedTitle)) {
+        const match = tasks.find((task) => task.title.trim().toLowerCase() === normalizedTitle);
+        if (match && match.source !== "observed" && match.status === "pending" && item.status !== "pending") {
+          match.status = item.status;
+          match.checked = item.status === "completed";
+          if (item.evidence !== undefined && item.evidence !== null && !match.evidence) {
+            match.evidence = bounded(item.evidence, WORKFLOW_LIMITS.maxEvidenceChars);
+          }
+        }
+        continue;
+      }
+      existingNormalizedTitles.add(normalizedTitle);
+      tasks.push({
+        id: bounded(`todo:${item.id}`, 512),
+        ...(!hasArtifactTasks ? { taskNumber: index + 1 } : {}),
+        title: bounded(item.title, WORKFLOW_LIMITS.maxSummaryChars),
+        status: item.status,
+        source: "reported",
+        checked: item.status === "completed",
+        ...(item.artifactPath !== undefined ? { artifactPath: item.artifactPath } : {}),
+        ...(item.evidence !== undefined && item.evidence !== null
+          ? { evidence: bounded(item.evidence, WORKFLOW_LIMITS.maxEvidenceChars) }
+          : {}),
+      });
+    }
+  }
+
   // Conflicting verification outcomes for the same command/suite are retained
   // honestly instead of letting an unrelated or later claim hide a failure.
   const verificationList = [...verificationInternals.values()].sort(
@@ -991,7 +1035,30 @@ export function buildWorkflowProjection(
     updatedAt: lastRelevantTimestamp,
   };
 
-  const artifacts = artifactEntries.map((snapshot) => ({
+  let projectedArtifactEntries = artifactEntries;
+  if (artifactEntries.length > ARTIFACT_LIMITS.maxArtifacts) {
+    const coreKinds = new Set(["spec", "plan", "ledger", "diff"]);
+    const core = artifactEntries.filter((entry) => coreKinds.has(entry.kind));
+    const nonCore = artifactEntries
+      .filter((entry) => !coreKinds.has(entry.kind))
+      .sort(
+        (a, b) =>
+          b.observedAt.localeCompare(a.observedAt) || b.path.localeCompare(a.path),
+      );
+    const remaining = Math.max(0, ARTIFACT_LIMITS.maxArtifacts - core.length);
+    projectedArtifactEntries = [
+      ...core.slice(0, ARTIFACT_LIMITS.maxArtifacts),
+      ...nonCore.slice(0, remaining),
+    ].sort((a, b) => a.path.localeCompare(b.path));
+    const omittedFromProjection = artifactEntries.length - projectedArtifactEntries.length;
+    artifactLimit = {
+      discovered: Math.max(artifactLimit?.discovered ?? 0, artifactEntries.length),
+      omitted: Math.max(artifactLimit?.omitted ?? 0, omittedFromProjection),
+      limit: ARTIFACT_LIMITS.maxArtifacts,
+    };
+  }
+
+  const artifacts = projectedArtifactEntries.map((snapshot) => ({
     path: snapshot.path,
     kind: snapshot.kind,
     revision: snapshot.revision,

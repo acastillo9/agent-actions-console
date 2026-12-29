@@ -99,7 +99,10 @@ The **ExecutionModeCard** shows the selected mode (`inline` or `subagent`) and w
 task/todo tools were observed as available. Inline executing-plans is the baseline; selecting
 `execution_mode=subagent` in the central workflow loads the pinned `pi-subagents` extension
 (`0.91.0`), and the card flips `subagentAvailable` once a `subagent` / `subagent_*` tool call is
-observed. A mode is metadata and a declared capability, not proof that a subagent tool actually ran.
+observed. The companion Pi extension also exposes an in-memory `todo_write` tool so the agent can
+update the **Tasks** tab live (labeled `agent-reported`) without writing extra plan or `TODO.md`
+files into the target repository. A mode is metadata and a declared capability, not proof that a
+subagent tool actually ran.
 
 ### Finish decisions
 

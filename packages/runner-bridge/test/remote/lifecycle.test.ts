@@ -40,6 +40,8 @@ function createHarness(options: {
   settleTimeoutMs?: number;
   startMode?: "manual" | "automatic";
   supervisionPolicy?: "legacy" | "factory_v1";
+  replayBufferEvents?: number;
+  replayBufferBytes?: number;
 } = {}): LifecycleHarness {
   const tempDir = mkdtempSync(join(tmpdir(), "aac-lifecycle-"));
   const targetDir = join(tempDir, "target");
@@ -56,6 +58,12 @@ function createHarness(options: {
       shutdownKillMs: 200,
       requestTimeoutMs: 2_000,
       startupTimeoutMs: 2_000,
+      ...(options.replayBufferEvents !== undefined
+        ? { replayBufferEvents: options.replayBufferEvents }
+        : {}),
+      ...(options.replayBufferBytes !== undefined
+        ? { replayBufferBytes: options.replayBufferBytes }
+        : {}),
     },
     process.cwd(),
   );
@@ -303,6 +311,81 @@ describe("runner lifecycle finalization", () => {
     expect(event?.payload.error).toContain("Factory policy v1 incomplete");
     expect(event?.payload.error).toContain("design_approval");
   });
+
+  it("satisfies factory_v1 completion even after EventLog evicts bootstrap acks and early approvals", async () => {
+    const harness = createHarness({
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+      replayBufferEvents: 10,
+      replayBufferBytes: 4_096,
+    });
+    const observedAll: BridgeEvent[] = [...harness.run.eventsSnapshot()];
+    const handledDialogs = new Set<string>();
+    const unsubscribe = harness.run.subscribe((event) => {
+      observedAll.push(event);
+      if (event.type !== "extension_ui_request" || event.payload.method !== "select") return;
+      const requestId = event.payload.requestId;
+      if (handledDialogs.has(requestId)) return;
+      const title = event.payload.title ?? "";
+      if (title.startsWith("Design approval")) {
+        handledDialogs.add(requestId);
+        void harness.run.dialogResponse(requestId, { value: "Approve design" }).catch(() => undefined);
+      } else if (title.startsWith("Plan approval")) {
+        handledDialogs.add(requestId);
+        void harness.run.dialogResponse(requestId, { value: "Approve plan" }).catch(() => undefined);
+      } else if (title.startsWith("Finish approval")) {
+        handledDialogs.add(requestId);
+        void harness.run
+          .dialogResponse(requestId, { value: "Keep branch (no push)" })
+          .catch(() => undefined);
+      }
+    });
+    cleanups.push(unsubscribe);
+
+    // Send start and prompt through handleClientMessage so command_ack events are emitted
+    // just like automatic bootstrap in production.
+    await harness.run.handleClientMessage(
+      JSON.stringify({ protocolVersion: 1, commandId: "bootstrap-start", type: "start" }),
+    );
+    const settled = waitForRunEvent(
+      harness.run,
+      (event) => event.type === "agent_settled",
+      () =>
+        harness.run.handleClientMessage(
+          JSON.stringify({
+            protocolVersion: 1,
+            commandId: "bootstrap-prompt",
+            type: "prompt",
+            message: "factory workflow",
+          }),
+        ),
+      15_000,
+    );
+    await settled;
+
+    const startAck = observedAll.find(
+      (event) => event.type === "command_ack" && event.payload.commandType === "start",
+    );
+    const designApproval = observedAll.find(
+      (event) =>
+        event.type === "workflow_report" &&
+        event.payload.reportType === "approval" &&
+        event.payload.approvalKind === "design",
+    );
+    expect(startAck).toBeDefined();
+    expect(designApproval).toBeDefined();
+    expect(harness.run.oldestSequence).not.toBeNull();
+    expect(harness.run.oldestSequence!).toBeGreaterThan(designApproval!.sequence);
+
+    await harness.run.shutdown();
+    const event = await harness.lifecycle.finalizeAfterShutdown();
+    expect(event?.payload).toMatchObject({
+      status: "completed",
+      reason: "normal_completion",
+      finishOption: "keep_branch",
+      error: null,
+    });
+  }, 30_000);
 
   it("keeps factory_v1 cancellation, provider errors, and timeouts distinct", async () => {
     const providerHarness = createHarness({ supervisionPolicy: "factory_v1" });

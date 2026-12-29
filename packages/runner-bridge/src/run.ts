@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  CHECKPOINT_LIMITS,
   COMMAND_TYPES,
   CONNECTION_SCOPED_EVENTS,
   EVENT_LIMITS,
@@ -81,6 +82,7 @@ import {
   defaultWorkflowCapabilities,
   workflowProjectionSignature,
 } from "./superpowers/projector.js";
+import { WorkflowEvidenceLog } from "./superpowers/evidence-log.js";
 
 const ARTIFACT_REFRESH_TOOLS = new Set([
   "write",
@@ -182,6 +184,8 @@ export class LocalRun implements CommandHost {
   private readonly env: NodeJS.ProcessEnv;
   private readonly redactEnv: NodeJS.ProcessEnv;
   private readonly eventLog: EventLog;
+  private readonly workflowEvidence = new WorkflowEvidenceLog();
+  private lastAssistantMessageText: string | null = null;
   private readonly session: PiSession;
   private readonly onShutdownRequested?: () => void;
   private readonly beforeShutdown?: (run: LocalRun) => Promise<void>;
@@ -344,11 +348,22 @@ export class LocalRun implements CommandHost {
   }
 
   /**
-   * Rebuilds the workflow projection from durable events without mutating
-   * history. Used by tests and final metadata collection.
+   * Returns workflow-projection and factory-policy source events retained
+   * independently of EventLog replay-buffer eviction.
+   */
+  workflowEvidenceSnapshot(): BridgeEvent[] {
+    return this.workflowEvidence.allEvents();
+  }
+
+  /**
+   * Rebuilds the workflow projection from retained workflow evidence without
+   * mutating history. Used by tests and final metadata collection.
    */
   getWorkflowProjection(): WorkflowProjectionSnapshot {
-    const snapshot = buildWorkflowProjection(this.eventsSnapshot(), this.workflowCapabilities);
+    const snapshot = buildWorkflowProjection(
+      this.workflowEvidenceSnapshot(),
+      this.workflowCapabilities,
+    );
     this.lastWorkflowProjection = snapshot;
     return snapshot;
   }
@@ -1051,6 +1066,16 @@ export class LocalRun implements CommandHost {
           break;
         }
       }
+      if (pendingQuestion === null) {
+        if (this.lastAssistantMessageText !== null) {
+          pendingQuestion = this.lastAssistantMessageText;
+        } else if (
+          snapshot.lastAssistant !== null &&
+          snapshot.lastAssistant.text.trim().length > 0
+        ) {
+          pendingQuestion = snapshot.lastAssistant.text;
+        }
+      }
       const context = this.checkpointContext;
       let captured: Awaited<ReturnType<typeof captureCheckpoint>>;
       try {
@@ -1361,6 +1386,7 @@ export class LocalRun implements CommandHost {
       payload,
     } as BridgeEventFor<T>;
     this.eventLog.append(event);
+    this.workflowEvidence.record(event);
     for (const subscriber of [...this.subscribers]) {
       try {
         subscriber(event);
@@ -1434,7 +1460,10 @@ export class LocalRun implements CommandHost {
   // -------------------------------------------------------------------------
 
   private syncWorkflowProjection(): void {
-    const snapshot = buildWorkflowProjection(this.eventsSnapshot(), this.workflowCapabilities);
+    const snapshot = buildWorkflowProjection(
+      this.workflowEvidenceSnapshot(),
+      this.workflowCapabilities,
+    );
     const signature = workflowProjectionSignature(snapshot);
     if (signature === this.lastWorkflowSignature) return;
     this.lastWorkflowSignature = signature;
@@ -1900,6 +1929,13 @@ export class LocalRun implements CommandHost {
       (stopReason === "toolUse" || stopReason === undefined)
     ) {
       return;
+    }
+
+    if (role === "assistant" && boundedText.text.trim().length > 0) {
+      this.lastAssistantMessageText = boundedText.text.slice(
+        0,
+        CHECKPOINT_LIMITS.maxPendingQuestionChars,
+      );
     }
 
     this.appendEvent("message_completed", {

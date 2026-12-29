@@ -175,6 +175,7 @@ describe("pinned Pi companion extension contract", () => {
         "report_superpowers_phase",
         "request_superpowers_approval",
         "report_verification",
+        "todo_write",
       ]);
       expect(status.mode).toBe("rpc");
       expect(status.hasUI).toBe(true);

@@ -19,6 +19,7 @@ export * from "./remote/outbox.js";
 export * from "./remote/registration.js";
 export * from "./remote/runner.js";
 export * from "./superpowers/projector.js";
+export * from "./superpowers/evidence-log.js";
 export * from "./superpowers/plan-parser.js";
 export * from "./superpowers/ledger-parser.js";
 export * from "./superpowers/artifact-collector.js";

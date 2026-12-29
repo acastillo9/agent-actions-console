@@ -54,12 +54,14 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   Playwright e2e in `e2e/`.
 - `.github/workflows/superpowers-agent.yml`, `scripts/ci/install-agent-resources.sh` — trusted
   `workflow_dispatch` job (`contents: read`, `id-token: write`, no static runner token) and pinned
-  Pi/Superpowers installer.
+  Pi/Superpowers installer. `.github/workflows/{verify,ci,deploy}.yml` — read-only SHA-pinned full
+  CI gate (`verify.yml` / `ci.yml` on PRs) and `production`-environment automatic VPS deploy/rollback
+  (`deploy.yml` on `main` pushes + `workflow_dispatch`) over pinned OpenSSH to a forced-command key.
 - `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`,
   `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`,
   `deploy/cloudflare-tunnel.example.yml`, `deploy/env.production.example`,
   `deploy/ops.env.example`, `deploy/systemd/user/agent-actions-console-*.{service,timer}`,
-  `scripts/ops/{backup,verify-backup,offhost-copy,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units}.sh`
+  `scripts/ops/{backup,verify-backup,offhost-copy,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units,deploy,deploy-trigger}.sh`
   — reference containerized single-node deployment, direct-TLS and loopback console-ingress
   templates, env/ops templates, single backup/retention/monitor user timers, content-free alerts,
   guarded restore, and disposable restore/key-rotation drill scripts. On the shared-proxy

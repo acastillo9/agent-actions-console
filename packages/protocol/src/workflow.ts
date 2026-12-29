@@ -524,15 +524,49 @@ export interface VerificationReportRecord {
   independentlyVerified: boolean;
 }
 
+export const TodoTaskItemSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    title: z.string().min(1).max(WORKFLOW_LIMITS.maxSummaryChars),
+    status: WorkflowTaskStatusSchema,
+    evidence: boundedText(WORKFLOW_LIMITS.maxEvidenceChars).nullable().optional(),
+    artifactPath: SafeRepoRelativePathSchema.optional(),
+  })
+  .strict();
+export interface TodoTaskItem {
+  id: string;
+  title: string;
+  status: WorkflowTaskStatus;
+  evidence?: string | null;
+  artifactPath?: string;
+}
+
+export const TasksReportRecordSchema = z
+  .object({
+    reportType: z.literal("tasks"),
+    source: z.literal("reported"),
+    toolCallId: z.string().min(1).max(WORKFLOW_LIMITS.maxToolCallIdChars),
+    tasks: z.array(TodoTaskItemSchema).max(WORKFLOW_LIMITS.maxTasks),
+  })
+  .strict();
+export interface TasksReportRecord {
+  reportType: "tasks";
+  source: "reported";
+  toolCallId: string;
+  tasks: TodoTaskItem[];
+}
+
 export const WorkflowReportPayloadSchema = z.discriminatedUnion("reportType", [
   PhaseReportRecordSchema,
   ApprovalReportRecordSchema,
   VerificationReportRecordSchema,
+  TasksReportRecordSchema,
 ]);
 export type WorkflowReportPayload =
   | PhaseReportRecord
   | ApprovalReportRecord
-  | VerificationReportRecord;
+  | VerificationReportRecord
+  | TasksReportRecord;
 
 // ---------------------------------------------------------------------------
 // Companion tool argument / result contracts (bridge validates before emitting)
@@ -590,6 +624,13 @@ export const CompanionVerificationToolArgsSchema = z
   .strict();
 export type CompanionVerificationToolArgs = z.infer<typeof CompanionVerificationToolArgsSchema>;
 
+export const CompanionTodoWriteToolArgsSchema = z
+  .object({
+    tasks: z.array(TodoTaskItemSchema).max(WORKFLOW_LIMITS.maxTasks),
+  })
+  .strict();
+export type CompanionTodoWriteToolArgs = z.infer<typeof CompanionTodoWriteToolArgsSchema>;
+
 export const CompanionApprovalResultDetailsSchema = z
   .object({
     kind: z.literal("approval"),
@@ -639,6 +680,18 @@ export const CompanionVerificationResultDetailsSchema = z
         outcome: VerificationOutcomeSchema,
         evidence: z.string().max(WORKFLOW_LIMITS.maxEvidenceChars),
         artifactPath: SafeRepoRelativePathSchema.optional(),
+      })
+      .strict(),
+  })
+  .strict();
+
+export const CompanionTodoWriteResultDetailsSchema = z
+  .object({
+    kind: z.literal("tasks_report"),
+    acknowledged: z.literal(true),
+    report: z
+      .object({
+        tasks: z.array(TodoTaskItemSchema).max(WORKFLOW_LIMITS.maxTasks),
       })
       .strict(),
   })

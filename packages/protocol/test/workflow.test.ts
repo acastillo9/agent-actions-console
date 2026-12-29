@@ -198,6 +198,42 @@ describe("Phase 3 workflow/artifact protocol contracts", () => {
         independentlyVerified: false,
       }).success,
     ).toBe(true);
+    expect(
+      WorkflowReportPayloadSchema.safeParse({
+        reportType: "tasks",
+        source: "reported",
+        toolCallId: "t3",
+        tasks: [
+          {
+            id: "task-1",
+            title: "Create design tokens",
+            status: "in_progress",
+            evidence: "writing tokens.css",
+            artifactPath: "apps/web/src/styles/tokens.css",
+          },
+          {
+            id: "task-2",
+            title: "Add unit tests",
+            status: "pending",
+          },
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkflowReportPayloadSchema.safeParse({
+        reportType: "tasks",
+        source: "reported",
+        toolCallId: "t3",
+        tasks: [
+          {
+            id: "task-1",
+            title: "Bad path",
+            status: "pending",
+            artifactPath: "../escape.css",
+          },
+        ],
+      }).success,
+    ).toBe(false);
   });
 
   it("preserves unknown/inferred evidence through serialization and keeps run_state cost optional", () => {

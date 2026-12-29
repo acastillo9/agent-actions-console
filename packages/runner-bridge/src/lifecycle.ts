@@ -247,7 +247,7 @@ export class LifecycleController {
     | { kind: "verified"; receipt: VerifiedPublicationReceipt }
     | { kind: "failed"; error: string }
   > {
-    const pre = evaluateFactoryCompletion(this.run.eventsSnapshot(), derivationOptions, {
+    const pre = evaluateFactoryCompletion(this.run.workflowEvidenceSnapshot(), derivationOptions, {
       requirePublicationForPushPr: false,
     });
     if (pre.finishOption !== "push_pr" || this.supervisionPolicy !== "factory_v1") {
@@ -406,7 +406,7 @@ export class LifecycleController {
         };
         const includePublication = await this.awaitFactoryPublication(derivationOptions);
         if (includePublication.kind === "failed") {
-          const pre = evaluateFactoryCompletion(this.run.eventsSnapshot(), derivationOptions, {
+          const pre = evaluateFactoryCompletion(this.run.workflowEvidenceSnapshot(), derivationOptions, {
             requirePublicationForPushPr: false,
           });
           outcome = {
@@ -428,7 +428,7 @@ export class LifecycleController {
           const publicationGate: FactoryPublicationState =
             includePublication.kind === "verified" ? "verified" : "not_required";
           const evaluation = evaluateFactoryCompletion(
-            this.run.eventsSnapshot(),
+            this.run.workflowEvidenceSnapshot(),
             { ...derivationOptions, publication: publicationGate },
             { requirePublicationForPushPr: true },
           );

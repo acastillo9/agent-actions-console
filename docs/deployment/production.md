@@ -214,6 +214,40 @@ Before admitting operators:
 
 ## Updating the deployment
 
+### Automated deployment via GitHub Actions (default)
+
+Pull requests targeting `main` run `.github/workflows/ci.yml` → `.github/workflows/verify.yml`
+(full read-only gate: lint, typecheck, unit/static security tests, build, PostgreSQL 18.7
+integration tests, VitePress docs tests, and Playwright E2E, with zero paid model calls and zero
+production secrets). Direct pushes to `main` are blocked by branch protection; every merge to
+`main` triggers `.github/workflows/deploy.yml`:
+
+1. Re-runs the full `.github/workflows/verify.yml` gate (skips the VPS swap on `docs/`-only edits).
+2. Connects from the `main`-only GitHub **`production`** environment over OpenSSH with pinned host
+   keys (`StrictHostKeyChecking=yes`) and a dedicated Ed25519 deploy key restricted by OpenSSH
+   `command="/home/acastillo/.local/bin/aac-deploy-trigger",restrict` (`scripts/ops/deploy-trigger.sh`).
+3. The host wrapper verifies the 40-char commit SHA is an ancestor of `origin/main` and executes
+   `scripts/ops/deploy.sh deploy <sha>`, which:
+   - Acquires an exclusive `deploy` lock and triggers a verified pre-change paired backup
+     (`agent-actions-console-backup.service`).
+   - Tags the current `:local` image as `rollback-<UTC>-<shortsha>`, fast-forwards `/opt/agent-actions-console`
+     to `<sha>`, and builds only `control-plane` while the live container keeps serving.
+   - Drains any active publication leases (bounded), recreates only `control-plane` with
+     `--env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml up -d --no-deps --force-recreate control-plane`,
+     and verifies loopback `127.0.0.1:4320`/`4330` and public `https://console.acastillo.dev`
+     `/healthz` + `/readyz` plus unauthenticated `401` on `/api/runs`.
+   - Automatically rolls back to `rollback-<UTC>-<shortsha>` and resets the checkout if verification
+     fails (without touching PostgreSQL data or migrations), emits a content-free alert, and fails
+     the workflow.
+   - Refreshes the approved Phase-5 baseline (`scripts/ops/install-user-units.sh`), runs
+     `scripts/ops/monitor.sh`, and prunes older auto-created `rollback-*` tags (keeping the latest 5).
+
+To roll back manually, trigger `.github/workflows/deploy.yml` via `workflow_dispatch` with
+`action: rollback` and an existing `rollback_tag` (or run `scripts/ops/deploy.sh rollback <tag>` on
+the host).
+
+### Manual update procedure (fallback)
+
 1. Take and verify a pre-change backup: `systemctl --user start agent-actions-console-backup.service`
    (or `scripts/ops/backup.sh <dir>` then `scripts/ops/verify-backup.sh <dir>`).
 2. Review new configuration requirements and migrations; keep rollback image tag/reference.

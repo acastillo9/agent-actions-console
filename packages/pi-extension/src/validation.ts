@@ -49,6 +49,16 @@ export type ApprovalDialogMethod = (typeof APPROVAL_DIALOG_METHODS)[number];
 export const VERIFICATION_OUTCOMES = ["passed", "failed", "unknown"] as const;
 export type VerificationOutcome = (typeof VERIFICATION_OUTCOMES)[number];
 
+export const TASK_STATUSES = [
+  "pending",
+  "in_progress",
+  "completed",
+  "parked",
+  "deferred",
+  "unknown",
+] as const;
+export type WorkflowTaskStatus = (typeof TASK_STATUSES)[number];
+
 export const LIMITS = {
   maxSummaryChars: 1_200,
   maxEvidenceChars: 1_200,
@@ -58,6 +68,8 @@ export const LIMITS = {
   maxChoices: 8,
   maxPathChars: 512,
   maxReasonChars: 500,
+  maxTasks: 100,
+  maxTaskIdChars: 128,
 } as const;
 
 export class ArgumentError extends Error {
