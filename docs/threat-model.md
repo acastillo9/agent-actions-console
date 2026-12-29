@@ -382,6 +382,20 @@ flowchart LR
   public URL, missing GitHub OAuth/OIDC/App/session/encryption config, empty allowlist/ref policy,
   or wildcard repository entries. `/healthz`/`/readyz` are liveness/readiness only (no secrets, no
   anonymous run access); all run/artifact/WS/metrics/audit routes require authentication.
+- **Automated CI/CD deployment boundary:** Because this repository is public and allowlisted as a
+  supervised target, no self-hosted Actions runner is installed on the production VPS. Pull requests
+  run read-only `.github/workflows/ci.yml` → `.github/workflows/verify.yml` with zero production
+  secrets, and `main` branch protection forbids direct pushes and requires verified PRs. Production
+  deployment secrets (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`) live
+  strictly inside the `main`-only GitHub `production` environment used exclusively by
+  `.github/workflows/deploy.yml` (unavailable to PR workflows and `superpowers-agent.yml`). SSH
+  uses pinned `known_hosts` (`StrictHostKeyChecking=yes`) and a dedicated Ed25519 key bound in
+  `authorized_keys` to `command="/home/acastillo/.local/bin/aac-deploy-trigger",restrict`
+  (`scripts/ops/deploy-trigger.sh`), which rejects arbitrary shells/commands and allows only
+  `deploy <40-hex-sha>` (verified to be on `origin/main`) or `rollback <rollback-tag>` via
+  `scripts/ops/deploy.sh`. All CI/CD workflows pin every external Action to an immutable 40-char
+  commit SHA, keep `permissions: contents: read`, avoid `pull_request_target`, and never
+  interpolate inputs or secrets into shell scripts.
 
 ## Threat cases and controls
 
