@@ -229,21 +229,24 @@ function rawDataToString(data: WebSocket.RawData): string {
   return Buffer.from(data as ArrayBuffer).toString("utf8");
 }
 
-function openSocket(
+function openSocket<T = unknown>(
   url: string,
   headers: Record<string, string>,
   options: { autoPong?: boolean } = {},
-): Promise<{ ws: WebSocket; responseStatus: number | null }> {
+): Promise<{ ws: WebSocket; socket: CollectingSocket<T>; responseStatus: number | null }> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, {
       headers,
       ...(options.autoPong !== undefined ? { autoPong: options.autoPong } : {}),
     });
+    // Attach message/close listeners before "open" resolves so immediate
+    // server-pushed frames (such as operator connection_state) are never missed.
+    const socket = new CollectingSocket<T>(ws);
     let settled = false;
     ws.once("open", () => {
       if (settled) return;
       settled = true;
-      resolve({ ws, responseStatus: 101 });
+      resolve({ ws, socket, responseStatus: 101 });
     });
     ws.once("unexpected-response", (_request, response) => {
       if (settled) return;
@@ -251,7 +254,7 @@ function openSocket(
       const status = response.statusCode ?? 0;
       response.resume();
       ws.terminate();
-      resolve({ ws, responseStatus: status });
+      resolve({ ws, socket, responseStatus: status });
     });
     ws.once("error", (error) => {
       if (settled) return;
@@ -270,11 +273,11 @@ async function connectRunner(
   ctx: ServerContext,
   reg: RunnerRegistration = registration(),
 ): Promise<RunnerClient> {
-  const opened = await openSocket(ctx.runnerWsUrl, {
+  const opened = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
     Authorization: `Bearer ${RUNNER_TOKEN}`,
   });
   expect(opened.responseStatus).toBe(101);
-  const client = new CollectingSocket<ControlToRunnerFrame>(opened.ws) as RunnerClient;
+  const client = opened.socket as RunnerClient;
   client.runId = "";
   client.nextSequence = 1;
   client.sendJson({
@@ -307,11 +310,11 @@ async function connectOperator(
   runId: string,
   options: { resume?: boolean; token?: string } = {},
 ): Promise<OperatorClient> {
-  const opened = await openSocket(`${ctx.wsUrl}?runId=${encodeURIComponent(runId)}`, {
+  const opened = await openSocket<BridgeEvent>(`${ctx.wsUrl}?runId=${encodeURIComponent(runId)}`, {
     Authorization: `Bearer ${options.token ?? OPERATOR_TOKEN}`,
   });
   expect(opened.responseStatus).toBe(101);
-  const client = new CollectingSocket<BridgeEvent>(opened.ws) as OperatorClient;
+  const client = opened.socket as OperatorClient;
   client.sendCommand = (command, commandId = nextCommandId()) => {
     client.sendJson({
       ...command,
@@ -829,10 +832,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     );
     expect(terminalError.sequence).toBe(0);
 
-    const lateRunnerOpen = await openSocket(ctx.runnerWsUrl, {
+    const lateRunnerOpen = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const lateRunner = new CollectingSocket<ControlToRunnerFrame>(lateRunnerOpen.ws);
+    const lateRunner = lateRunnerOpen.socket;
     lateRunner.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_register",
@@ -848,10 +851,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     const runId = runner.runId;
 
     // No hijack while the first runner is active.
-    const second = await openSocket(ctx.runnerWsUrl, {
+    const second = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const hijack = new CollectingSocket<ControlToRunnerFrame>(second.ws);
+    const hijack = second.socket;
     hijack.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_register",
@@ -862,10 +865,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     await hijack.waitClose();
 
     // Mismatched identity or unknown run id is rejected.
-    const wrongOpen = await openSocket(ctx.runnerWsUrl, {
+    const wrongOpen = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const wrong = new CollectingSocket<ControlToRunnerFrame>(wrongOpen.ws);
+    const wrong = wrongOpen.socket;
     wrong.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_register",
@@ -879,10 +882,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     });
 
     // Events before registration are rejected.
-    const unregisteredOpen = await openSocket(ctx.runnerWsUrl, {
+    const unregisteredOpen = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const unregistered = new CollectingSocket<ControlToRunnerFrame>(unregisteredOpen.ws);
+    const unregistered = unregisteredOpen.socket;
     unregistered.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_event",
@@ -891,10 +894,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     expect(await unregistered.waitFor((frame) => frame.type === "runner_error")).toMatchObject({
       code: "INVALID_REGISTRATION",
     });
-    const invalidFrameOpen = await openSocket(ctx.runnerWsUrl, {
+    const invalidFrameOpen = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const invalidFrame = new CollectingSocket<ControlToRunnerFrame>(invalidFrameOpen.ws);
+    const invalidFrame = invalidFrameOpen.socket;
     invalidFrame.sendJson({ protocolVersion: PROTOCOL_VERSION, type: "runner_register" });
     expect(await invalidFrame.waitFor((frame) => frame.type === "runner_error")).toMatchObject({
       code: "INVALID_FRAME",
@@ -952,10 +955,10 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     });
 
     // A finalized run refuses new runner registration.
-    const reopened = await openSocket(ctx.runnerWsUrl, {
+    const reopened = await openSocket<ControlToRunnerFrame>(ctx.runnerWsUrl, {
       Authorization: `Bearer ${RUNNER_TOKEN}`,
     });
-    const reopenedClient = new CollectingSocket<ControlToRunnerFrame>(reopened.ws);
+    const reopenedClient = reopened.socket;
     reopenedClient.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_register",
@@ -972,11 +975,11 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
       runnerOfflineTimeoutMs: 10_000,
     });
     const runner = await connectRunner(ctx);
-    const slowOpened = await openSocket(
+    const slowOpened = await openSocket<BridgeEvent>(
       `${ctx.wsUrl}?runId=${encodeURIComponent(runner.runId)}`,
       { Authorization: `Bearer ${OPERATOR_TOKEN}` },
     );
-    const slow = new CollectingSocket<BridgeEvent>(slowOpened.ws);
+    const slow = slowOpened.socket;
     // Do not send resume: live events must be buffered and bounded.
 
     for (let i = 1; i <= 5; i += 1) {
@@ -1000,11 +1003,11 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
   it("accepts an operator resume sent immediately on socket open without losing events", async () => {
     const ctx = await startServer();
     const runner = await connectRunner(ctx);
-    const opened = await openSocket(
+    const opened = await openSocket<BridgeEvent>(
       `${ctx.wsUrl}?runId=${encodeURIComponent(runner.runId)}`,
       { Authorization: `Bearer ${OPERATOR_TOKEN}` },
     );
-    const operator = new CollectingSocket<BridgeEvent>(opened.ws);
+    const operator = opened.socket;
     // Send resume immediately, before the server's initial bounds query finishes.
     operator.sendJson({
       protocolVersion: PROTOCOL_VERSION,
@@ -1064,11 +1067,11 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
       runnerOfflineTimeoutMs: 10_000,
     });
     const runner = await connectRunner(ctx);
-    const opened = await openSocket(
+    const opened = await openSocket<BridgeEvent>(
       `${ctx.wsUrl}?runId=${encodeURIComponent(runner.runId)}`,
       { Authorization: `Bearer ${OPERATOR_TOKEN}` },
     );
-    const slow = new CollectingSocket<BridgeEvent>(opened.ws);
+    const slow = opened.socket;
     slow.sendJson({
       protocolVersion: PROTOCOL_VERSION,
       commandId: "slow-resume",
@@ -1108,12 +1111,12 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
 
   it("detects silent half-open runner connections and rejects conflicting sequences", async () => {
     const ctx = await startServer({ heartbeatIntervalMs: 60, runnerOfflineTimeoutMs: 5_000 });
-    const opened = await openSocket(
+    const opened = await openSocket<ControlToRunnerFrame>(
       ctx.runnerWsUrl,
       { Authorization: `Bearer ${RUNNER_TOKEN}` },
       { autoPong: false },
     );
-    const runner = new CollectingSocket<ControlToRunnerFrame>(opened.ws) as RunnerClient;
+    const runner = opened.socket as RunnerClient;
     runner.runId = "";
     runner.nextSequence = 1;
     runner.sendJson({

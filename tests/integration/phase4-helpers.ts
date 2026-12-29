@@ -172,21 +172,24 @@ export class CollectingSocket<T> {
   }
 }
 
-export function openSocket(
+export function openSocket<T = unknown>(
   url: string,
   headers: Record<string, string>,
   options: { autoPong?: boolean } = {},
-): Promise<{ ws: WebSocket; responseStatus: number | null }> {
+): Promise<{ ws: WebSocket; socket: CollectingSocket<T>; responseStatus: number | null }> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, {
       headers,
       ...(options.autoPong !== undefined ? { autoPong: options.autoPong } : {}),
     });
+    // Attach message/close listeners before "open" resolves so immediate
+    // server-pushed frames (such as operator connection_state) are never missed.
+    const socket = new CollectingSocket<T>(ws);
     let settled = false;
     ws.once("open", () => {
       if (settled) return;
       settled = true;
-      resolve({ ws, responseStatus: 101 });
+      resolve({ ws, socket, responseStatus: 101 });
     });
     ws.once("unexpected-response", (_request, response) => {
       if (settled) return;
@@ -194,7 +197,7 @@ export function openSocket(
       const status = response.statusCode ?? 0;
       response.resume();
       ws.terminate();
-      resolve({ ws, responseStatus: status });
+      resolve({ ws, socket, responseStatus: status });
     });
     ws.once("error", (error) => {
       if (settled) return;
@@ -563,14 +566,14 @@ export async function createProductionHarness(
       return openRunnerSocket(server.runnerWsUrl, token, headers);
     },
     async connectOperatorSocket(sessionCookie, runId) {
-      const opened = await openSocket(
+      const opened = await openSocket<BridgeEvent>(
         `${server.wsUrl}?runId=${encodeURIComponent(runId)}`,
         { Cookie: sessionCookie },
       );
       if (opened.responseStatus !== 101) {
         throw new Error(`Operator handshake rejected with HTTP ${opened.responseStatus}`);
       }
-      return new CollectingSocket<BridgeEvent>(opened.ws);
+      return opened.socket;
     },
     fetchWithCookie(path, sessionCookie, init = {}) {
       const url = path.startsWith("http") ? path : `${server.url}${path}`;
@@ -654,14 +657,14 @@ export async function createDevHarness(options: DevHarnessOptions = {}): Promise
       return openRunnerSocket(server.runnerWsUrl, token);
     },
     async connectOperator(runId, token = DEV_OPERATOR_TOKEN) {
-      const opened = await openSocket(
+      const opened = await openSocket<BridgeEvent>(
         `${server.wsUrl}?runId=${encodeURIComponent(runId)}`,
         { Authorization: `Bearer ${token}` },
       );
       if (opened.responseStatus !== 101) {
         throw new Error(`Operator handshake rejected with HTTP ${opened.responseStatus}`);
       }
-      return new CollectingSocket<BridgeEvent>(opened.ws);
+      return opened.socket;
     },
   };
 }
