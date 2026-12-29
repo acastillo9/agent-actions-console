@@ -109,6 +109,43 @@ Mapping rules:
   status is treated as success before any retry. Existing Jira status names are never created and
   unavailable/invalid transitions are never forced.
 
+### Per-ticket model and reasoning effort custom fields (optional)
+
+By default, every Jira ticket in a mapped project uses that project's configured `model` from
+`JIRA_PROJECT_MAPPINGS` and Pi's default reasoning effort. To allow per-ticket overrides without
+trusting free-form issue text:
+
+1. Create two Jira **Select List (single choice)** custom fields (for example via `acli`):
+   ```bash
+   acli jira field create \
+     --name "Agent Model" \
+     --type "com.atlassian.jira.plugin.system.customfieldtypes:select" \
+     --searcher-key "com.atlassian.jira.plugin.system.customfieldtypes:multiselectsearcher" \
+     --json
+   acli jira field create \
+     --name "Agent Effort" \
+     --type "com.atlassian.jira.plugin.system.customfieldtypes:select" \
+     --searcher-key "com.atlassian.jira.plugin.system.customfieldtypes:multiselectsearcher" \
+     --json
+   ```
+2. In Jira Cloud (**Settings → Issues → Custom fields**), add dropdown options matching your exact
+   `ALLOWED_MODELS` entries (for example `opencode-go/kimi-k3.1-pro`,
+   `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`) and Pi effort levels (`low`,
+   `medium`, `high`, `xhigh`, `max`), leaving both default values as **None**, and associate both
+   fields to the mapped project's screens/issue layout.
+3. Configure `JIRA_MODEL_FIELD_ID=customfield_<id>` and `JIRA_EFFORT_FIELD_ID=customfield_<id>` on
+   the control plane.
+
+Validation is strictly fail-closed:
+
+- Unset fields or `"default"` fall back to the project mapping's default model and model-default
+  effort.
+- Any ticket model not present verbatim in `ALLOWED_MODELS` rejects intake with
+  `rejected_model_not_allowed` (audited, no work item or dispatch created).
+- Any ticket effort not in `off|minimal|low|medium|high|xhigh|max` rejects intake with
+  `rejected_thinking_level_invalid`.
+- Free-form summary, description, and comment text are never parsed for model or effort.
+
 ## Jira admin webhook
 
 Configure a signed Jira admin webhook (Jira Cloud Admin → System → WebHooks or Atlassian Admin

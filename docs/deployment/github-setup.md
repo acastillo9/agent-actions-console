@@ -150,6 +150,17 @@ do not need these files.
 |---|---|
 | `PI_AUTH_JSON` | Pi provider authentication JSON. The workflow writes it to an ephemeral agent directory with mode `0600` for the job only and never prints it. |
 
+#### Model providers, GitHub Copilot, and multi-provider disambiguation
+
+The control plane and web UI never call LLM APIs or store AI subscription credentials; `runner-bridge` spawns pinned Pi `1.10.0` (`pi --mode rpc`) and delegates all model authentication to Pi.
+
+- **GitHub Copilot subscriptions:** Pi `1.10.0` includes native `github-copilot` OAuth support (`pi auth login github-copilot`, GitHub device-code flow). In `auth.json`, the `refresh` field stores the reusable GitHub OAuth token, which Pi exchanges at `https://api.github.com/copilot_internal/v2/token` for short-lived Copilot API tokens without rotating `refresh`. Ephemeral GitHub Actions runners can therefore refresh Copilot API tokens automatically across multi-hour runs without writing secrets back to GitHub. Re-run `pi auth login github-copilot` and update `PI_AUTH_JSON` only if the underlying GitHub OAuth token is revoked or expires under org/enterprise policy.
+- **Multi-provider `PI_AUTH_JSON`:** When `PI_AUTH_JSON` authenticates multiple providers (for example `opencode-go` and `github-copilot`), bare model names such as `kimi-k3.1-pro` can fail Pi startup with `Model "..." is ambiguous across providers`. Always configure explicit `provider/model` entries in `ALLOWED_MODELS` and `JIRA_PROJECT_MAPPINGS` (for example `opencode-go/kimi-k3.1-pro`, `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`).
+- **Reasoning effort (`thinking_level`):** Pi accepts `--thinking <level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Supported levels by allowlisted model in Pi `1.10.0`:
+  - `github-copilot/gemini-4-neon`: `low`, `medium`, `high`, `xhigh`
+  - `opencode-go/kimi-k3.1-pro` and `opencode-go/deepseek-v4.1-flash`: `low`, `high`, `max`
+  - Leave `thinking_level` as `default` (or unset) to inherit Pi's model default.
+
 ### Repository variables
 
 | Variable | Required | Purpose |

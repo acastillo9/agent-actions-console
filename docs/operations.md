@@ -207,6 +207,7 @@ tokens, keys, and database URLs.
 | `JIRA_ALLOWED_ISSUE_TYPES` / `JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS` | `Task,Story,Bug` / empty | Allowed issue types and optional exact actor account-id allowlist (service account always ignored) |
 | `JIRA_ACCEPTANCE_CRITERIA_FIELD` | optional fallback | Global acceptance-criteria Jira field id used when a mapping omits its per-project field id |
 | `JIRA_PROJECT_MAPPINGS` | required when enabled | Exact comma-separated `PROJECT=owner/name\|baseRef\|model\|executionMode\|acceptanceFieldId`; allowlisted immutable target repository id + exact target baseRef (independent of central workflow refs) + configured model + `automatic + factory_v1` |
+| `JIRA_MODEL_FIELD_ID` / `JIRA_EFFORT_FIELD_ID` | optional | Optional Jira custom field IDs (Select List or text) for per-ticket model/effort overrides, strictly validated fail-closed against `ALLOWED_MODELS` and Pi thinking levels; unset falls back to project mapping default |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Bounded raw webhook body, Jira API timeout, and response size |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded content conversion; missing/oversized acceptance criteria or oversized objective reject with typed outcomes |
 | `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Bounded work-item queue limits |
@@ -223,7 +224,7 @@ tokens, keys, and database URLs.
 | `GITHUB_WORKFLOW_REPOSITORY` | required production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source; non-production falls back to the first allowlisted repository with an id |
 | `ALLOWED_REPOSITORIES` | required production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty; targets need no workflow/runner source |
 | `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries for the central workflow; only its `.github/workflows/superpowers-agent.yml` may dispatch |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume and supplied to the UI (for example `kimi-k3.1-pro,deepseek-v4.1-flash`) |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume and supplied to the UI (for example `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon`; use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers) |
 | `APPROVER_GITHUB_LOGINS` / `ADMIN_GITHUB_LOGINS` | empty | Optional comma-separated logins elevated to approver/admin only while repository access remains current |
 | `ARTIFACT_STORE_DIR` | required production | Private encrypted local artifact directory (Compose `/var/lib/aac/artifacts`) |
 | `ARTIFACT_ENCRYPTION_KEY` | required production | 32-byte base64 or 64-hex AES-256-GCM active key |
@@ -822,7 +823,9 @@ The reviewed workflow performs two separate checkouts:
 Repository configuration (central workflow repository):
 
 - Secret `PI_AUTH_JSON`: Pi provider auth JSON written mode `0600` into an ephemeral agent dir
-  (`PI_CODING_AGENT_DIR`) without printing values.
+  (`PI_CODING_AGENT_DIR`) without printing values. Supports multi-provider `auth.json` (for example
+  `opencode-go` + `github-copilot` OAuth); when multiple providers are present, use explicit
+  `provider/model` entries in `ALLOWED_MODELS` to avoid Pi provider ambiguity.
 - Variable `CONTROL_PLANE_URL`: private TLS control-plane base URL (`https://...`).
 - Variable `CONTROL_PLANE_OIDC_AUDIENCE`: must match control-plane `GITHUB_OIDC_AUDIENCE`; the
   workflow requests GitHub OIDC with `id-token: write`; there is no `CONTROL_PLANE_RUNNER_TOKEN`

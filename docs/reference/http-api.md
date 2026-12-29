@@ -103,7 +103,12 @@ Returns the detected auth mode and, when authenticated, the operator and accessi
     { "owner": "your-org", "name": "your-repo", "role": "operator" }
   ],
   "canDispatch": false,
-  "allowedModels": ["kimi-k3.1-pro", "deepseek-v4.1-flash"],
+  "allowedModels": [
+    "opencode-go/kimi-k3.1-pro",
+    "opencode-go/deepseek-v4.1-flash",
+    "github-copilot/gemini-4-neon"
+  ],
+  "thinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
   "rollout": {
     "jiraEnabled": true,
     "jiraDryRun": false,
@@ -223,7 +228,8 @@ New dispatch body:
   "repository": "your-org/your-repo",
   "targetRef": "main",
   "objective": "Implement the requested change and report verification evidence.",
-  "model": "kimi-k3.1-pro",
+  "model": "github-copilot/gemini-4-neon",
+  "thinkingLevel": "xhigh",
   "executionMode": "inline",
   "startMode": "manual",
   "supervisionPolicy": "legacy"
@@ -240,7 +246,8 @@ Resume body:
 }
 ```
 
-Optional fields include `inactivityTimeoutMs` (60,000–21,600,000), `targetRef` (defaults to the
+Optional fields include `thinkingLevel` (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`),
+`inactivityTimeoutMs` (60,000–21,600,000), `targetRef` (defaults to the
 checkpoint base SHA on resume and must equal it), `startMode` (`manual` default or `automatic`),
 and `supervisionPolicy` (`legacy` default or `factory_v1`). Both policy fields are strict enums,
 included in the idempotency request hash and fixed workflow inputs; future Jira/source identity is
