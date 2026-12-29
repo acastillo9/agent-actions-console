@@ -6,6 +6,7 @@ set -euo pipefail
 # unpinned branches/tags.
 
 PI_VERSION="1.10.0"
+PI_SUBAGENTS_VERSION="0.91.0"
 SUPERPOWERS_VERSION="7.1.0"
 SUPERPOWERS_COMMIT="522986dabe61efd8bee711a6ffe30df679cf6195"
 RESOURCE_DIR="${AGENT_RESOURCES_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/agent-resources}"
@@ -21,7 +22,11 @@ node -e '
 mkdir -p "${RESOURCE_DIR}"
 
 PI_DIR="${RESOURCE_DIR}/pi"
-if [ ! -x "${PI_DIR}/node_modules/.bin/pi" ] || ! grep -q "\"@earendil-works/pi-coding-agent\": \"${PI_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null; then
+PI_SUBAGENTS_DIR="${PI_DIR}/node_modules/pi-subagents"
+if [ ! -x "${PI_DIR}/node_modules/.bin/pi" ] \
+  || [ ! -f "${PI_SUBAGENTS_DIR}/bundle/index.js" ] \
+  || ! grep -q "\"@earendil-works/pi-coding-agent\": \"${PI_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null \
+  || ! grep -q "\"pi-subagents\": \"${PI_SUBAGENTS_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null; then
   rm -rf "${PI_DIR}"
   mkdir -p "${PI_DIR}"
   cat > "${PI_DIR}/package.json" <<EOF
@@ -29,7 +34,8 @@ if [ ! -x "${PI_DIR}/node_modules/.bin/pi" ] || ! grep -q "\"@earendil-works/pi-
   "name": "agent-actions-console-pinned-pi",
   "private": true,
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "${PI_VERSION}"
+    "@earendil-works/pi-coding-agent": "${PI_VERSION}",
+    "pi-subagents": "${PI_SUBAGENTS_VERSION}"
   },
   "overrides": {
     "protobufjs": "7.6.6"
@@ -47,6 +53,16 @@ fi
 ACTUAL_PI_VERSION="$("${PI_BIN}" --version | tr -d '\r')"
 if [ "${ACTUAL_PI_VERSION}" != "${PI_VERSION}" ]; then
   echo "Pi version mismatch: expected ${PI_VERSION}, got ${ACTUAL_PI_VERSION}" >&2
+  exit 1
+fi
+
+if [ ! -f "${PI_SUBAGENTS_DIR}/bundle/index.js" ]; then
+  echo "Pinned pi-subagents extension bundle is missing after install" >&2
+  exit 1
+fi
+ACTUAL_PI_SUBAGENTS_VERSION="$(node -e 'console.log(require(process.argv[1]).version)' "${PI_SUBAGENTS_DIR}/package.json")"
+if [ "${ACTUAL_PI_SUBAGENTS_VERSION}" != "${PI_SUBAGENTS_VERSION}" ]; then
+  echo "pi-subagents version mismatch: expected ${PI_SUBAGENTS_VERSION}, got ${ACTUAL_PI_SUBAGENTS_VERSION}" >&2
   exit 1
 fi
 
@@ -77,4 +93,5 @@ fi
 
 chmod +x "${PI_BIN}" 2>/dev/null || true
 printf 'Installed pinned Pi %s at %s\n' "${PI_VERSION}" "${PI_BIN}"
+printf 'Installed pinned pi-subagents %s at %s\n' "${PI_SUBAGENTS_VERSION}" "${PI_SUBAGENTS_DIR}"
 printf 'Installed pinned Superpowers %s (%s) at %s\n' "${SUPERPOWERS_VERSION}" "${SUPERPOWERS_COMMIT}" "${SUPERPOWERS_DIR}"

@@ -455,13 +455,23 @@ jobs:
             echo "GitHub OIDC request environment is unavailable; id-token: write is required" >&2
             exit 1
           fi
-          PI_BIN_PATH="${AGENT_RESOURCES_DIR}/pi/node_modules/.bin/pi"
+          PI_BIN_DIR="${AGENT_RESOURCES_DIR}/pi/node_modules/.bin"
+          PI_BIN_PATH="${PI_BIN_DIR}/pi"
+          SUBAGENTS_DIR="${AGENT_RESOURCES_DIR}/pi/node_modules/pi-subagents"
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
           COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"
           TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          export PATH="${PI_BIN_DIR}:${PATH}"
           EXTRA_ARGS=()
           if [ -n "${RUN_THINKING_LEVEL:-}" ] && [ "${RUN_THINKING_LEVEL}" != "default" ]; then
             EXTRA_ARGS+=(--thinking "${RUN_THINKING_LEVEL}")
+          fi
+          if [ "${RUN_EXECUTION_MODE:-inline}" = "subagent" ]; then
+            if [ ! -f "${SUBAGENTS_DIR}/bundle/index.js" ]; then
+              echo "Pinned pi-subagents extension is missing" >&2
+              exit 1
+            fi
+            EXTRA_ARGS+=(--extension "${SUBAGENTS_DIR}" --execution-mode subagent)
           fi
           node "${GITHUB_WORKSPACE}/.agent-runner/packages/runner-bridge/dist/cli.js" --remote \
             --cwd "${TARGET_DIR}" \

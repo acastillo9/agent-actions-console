@@ -582,7 +582,7 @@ or URLs).
 | `RUN_SHA` / `--run-sha` | required | Resolved lowercase hex commit |
 | `RUN_OBJECTIVE` / `--objective` | none | Bounded 16,000-char initial objective metadata |
 | `RUN_MODEL` / `--model` | none | Allowlisted model passed to Pi |
-| `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` or `subagent` metadata |
+| `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` (default baseline) or `subagent`; in the central workflow, `subagent` loads the pinned `pi-subagents` extension (`0.91.0`) alongside Superpowers and the companion extension |
 | `RUN_START_MODE` / `--start-mode` | `manual` | `manual` or `automatic` host bootstrap mode metadata |
 | `RUN_SUPERVISION_POLICY` / `--supervision-policy` | `legacy` | `legacy` or `factory_v1` host completion policy metadata |
 | `RUN_FINISH_PUBLISH_ENABLED` / `--allow-finish-publish` | off | Local Phase 1 and legacy/manual opt-in finish Push/PR behavior; strict `true/false/1/0`; `factory_v1` hosted runs override capability/policy from the control plane; detached CI never enables local merge |

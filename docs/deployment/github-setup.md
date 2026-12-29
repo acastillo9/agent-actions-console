@@ -187,7 +187,8 @@ The fixed workflow accepts only validated inputs:
   need no change. Confirm your Pi provider credentials accept the exact model identifier.
 - `thinking_level` — optional reasoning effort (`default`, `off`, `minimal`, `low`, `medium`,
   `high`, `xhigh`, `max`; `default` lets Pi inherit the model's default effort).
-- `execution_mode` — `inline` or `subagent`.
+- `execution_mode` — `inline` (default baseline) or `subagent` (loads the pinned `pi-subagents`
+  extension `0.91.0` in the central workflow so Pi exposes the `subagent` toolset).
 - `start_mode` — `manual` (default) or `automatic`; automatic runs are bootstrapped once by the
   control plane after runner registration.
 - `supervision_policy` — `legacy` (default) or `factory_v1` host completion gates.

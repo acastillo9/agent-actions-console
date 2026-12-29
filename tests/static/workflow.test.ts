@@ -103,6 +103,11 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(statSync(installScriptPath).mode & 0o111).not.toBe(0);
     expect(installScript.startsWith("#!/usr/bin/env bash\nset -euo pipefail")).toBe(true);
     expect(installScript).toContain('PI_VERSION="1.10.0"');
+    expect(installScript).toContain('PI_SUBAGENTS_VERSION="0.91.0"');
+    expect(installScript).toContain('"pi-subagents": "${PI_SUBAGENTS_VERSION}"');
+    expect(installScript).toContain(
+      'if [ "${ACTUAL_PI_SUBAGENTS_VERSION}" != "${PI_SUBAGENTS_VERSION}" ]; then',
+    );
     expect(installScript).toContain('SUPERPOWERS_VERSION="7.1.0"');
     expect(installScript).toContain(
       'SUPERPOWERS_COMMIT="522986dabe61efd8bee711a6ffe30df679cf6195"',
@@ -131,6 +136,12 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toContain(
       'COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"',
     );
+    expect(workflow).toContain(
+      'SUBAGENTS_DIR="${AGENT_RESOURCES_DIR}/pi/node_modules/pi-subagents"',
+    );
+    expect(workflow).toContain('export PATH="${PI_BIN_DIR}:${PATH}"');
+    expect(workflow).toContain('if [ "${RUN_EXECUTION_MODE:-inline}" = "subagent" ]; then');
+    expect(workflow).toContain('--extension "${SUBAGENTS_DIR}" --execution-mode subagent');
     expect(workflow).toContain("path: .agent-runner");
     expect(workflow).toContain("path: target");
     expect(workflow).toContain("--checkout-grant");

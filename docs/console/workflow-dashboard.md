@@ -96,8 +96,10 @@ the view.
 ### Execution mode
 
 The **ExecutionModeCard** shows the selected mode (`inline` or `subagent`) and whether subagent and
-task/todo tools were observed as available. Inline executing-plans is the baseline. A mode is
-metadata and a declared capability, not proof that a subagent tool actually ran.
+task/todo tools were observed as available. Inline executing-plans is the baseline; selecting
+`execution_mode=subagent` in the central workflow loads the pinned `pi-subagents` extension
+(`0.91.0`), and the card flips `subagentAvailable` once a `subagent` / `subagent_*` tool call is
+observed. A mode is metadata and a declared capability, not proof that a subagent tool actually ran.
 
 ### Finish decisions
 
