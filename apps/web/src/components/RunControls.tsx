@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import type { RunStatePayload, RunStatus } from "@agent-actions-console/protocol";
 import type { ConnectionStatus } from "../state/run";
+import { Play, Square } from "./Icons";
 
 export interface RunControlsProps {
   connectionStatus: ConnectionStatus;
@@ -33,6 +34,23 @@ function agentStatusLabel(run: RunStatePayload, lastSettled: { aborted: boolean 
   }
 }
 
+function agentStatusTone(run: RunStatePayload, lastSettled: { aborted: boolean } | null): string {
+  switch (run.status) {
+    case "streaming":
+    case "starting":
+      return "badge-info";
+    case "ready":
+      return lastSettled?.aborted ? "badge-warning" : "badge-success";
+    case "stopping":
+      return "badge-warning";
+    case "failed":
+      return "badge-danger";
+    case "not_started":
+    case "stopped":
+      return "";
+  }
+}
+
 const CONNECTION_LABEL: Record<ConnectionStatus, string> = {
   connecting: "Connecting",
   connected: "Connected",
@@ -53,102 +71,139 @@ export function RunControls({
   onStart,
   onAbort,
   onShutdown,
-}: RunControlsProps) {
+}: RunControlsProps): ReactElement {
   const [clearQueue, setClearQueue] = useState(false);
   const connected = connectionStatus === "connected";
   const status: RunStatus = run.status;
   const queuedTotal = run.queue.steering.length + run.queue.followUp.length;
   const canStop = connected && status === "streaming";
+  const isStreaming = status === "streaming" || status === "starting";
+  const agentTone = agentStatusTone(run, lastSettled);
+  const hasInlineDetails = shouldShowQueue(run) || Boolean(run.lastError);
+
+  const connectionDotClass =
+    connectionStatus === "connected"
+      ? "status-dot status-dot-live"
+      : connectionStatus === "connecting"
+        ? "status-dot status-dot-warning"
+        : "status-dot status-dot-offline";
+
+  const agentDotClass = isStreaming
+    ? "status-dot status-dot-pulsing"
+    : status === "ready" && !lastSettled?.aborted
+      ? "status-dot status-dot-live"
+      : status === "failed"
+        ? "status-dot status-dot-offline"
+        : status === "stopping" || (status === "ready" && lastSettled?.aborted)
+          ? "status-dot status-dot-warning"
+          : "status-dot";
 
   return (
-    <section className="panel run-controls" aria-label="Run controls" data-testid="run-controls">
-      <div className="status-row">
-        <span className="badge" data-testid="connection-status">
-          {connectionLabel}: {CONNECTION_LABEL[connectionStatus]}
-          {clients !== null ? ` (${clients} client${clients === 1 ? "" : "s"})` : ""}
-        </span>
-        <span className="badge" data-testid="agent-status">
-          {agentStatusLabel(run, lastSettled)}
-        </span>
+    <section className="run-controls" aria-label="Run controls" data-testid="run-controls">
+      <div className="run-controls-primary">
+        <div className="status-row">
+          <span
+            className={`badge run-control-pill run-control-connection-${connectionStatus}`}
+            data-testid="connection-status"
+            data-connection={connectionStatus}
+          >
+            <span className={connectionDotClass} aria-hidden="true" />
+            <span>
+              {connectionLabel}: {CONNECTION_LABEL[connectionStatus]}
+              {clients !== null ? ` (${clients} client${clients === 1 ? "" : "s"})` : ""}
+            </span>
+          </span>
+          <span
+            className={`badge run-control-pill${agentTone ? ` ${agentTone}` : ""}`}
+            data-testid="agent-status"
+            data-agent-status={status}
+            data-streaming={isStreaming ? "true" : "false"}
+          >
+            <span className={agentDotClass} aria-hidden="true" />
+            <span>{agentStatusLabel(run, lastSettled)}</span>
+          </span>
+        </div>
+
+        <div className="control-buttons">
+          <button
+            type="button"
+            className="btn-primary workspace-control-btn"
+            data-testid="start-button"
+            disabled={!connected || status !== "not_started"}
+            onClick={onStart}
+          >
+            <Play size={13} />
+            <span>Start run</span>
+          </button>
+          <button
+            type="button"
+            className="btn-danger-outline workspace-control-btn"
+            data-testid="stop-button"
+            disabled={!canStop}
+            title={canStop ? "Abort the active run" : "No active run to stop"}
+            onClick={() => onAbort(clearQueue)}
+          >
+            <Square size={12} />
+            <span>Stop agent</span>
+          </button>
+          <label
+            className={`checkbox-label checkbox-pill${canStop ? "" : " checkbox-label-disabled"}`}
+            title={
+              canStop
+                ? "When checked, Stop agent sends clear_queue before aborting the active run"
+                : "Available while the agent is streaming"
+            }
+          >
+            <input
+              type="checkbox"
+              data-testid="clear-queue-checkbox"
+              checked={clearQueue}
+              disabled={!canStop}
+              onChange={(event) => setClearQueue(event.target.checked)}
+            />
+            <span>Clear queue</span>
+            {queuedTotal > 0 ? (
+              <span className="queue-count-badge" data-testid="clear-queue-count">
+                {queuedTotal}
+              </span>
+            ) : null}
+          </label>
+          <button
+            type="button"
+            className="btn-secondary workspace-control-btn"
+            data-testid="shutdown-button"
+            disabled={!connected || status === "stopping" || status === "stopped"}
+            onClick={onShutdown}
+          >
+            {shutdownLabel}
+          </button>
+        </div>
       </div>
 
-      <div className="run-meta">
-        <span>Status: {status}</span>
-        {run.model ? <span>Model: {run.model}</span> : null}
-        {run.sessionId ? <span>Session: {run.sessionId}</span> : null}
-        {run.cwd ? <span>cwd: {run.cwd}</span> : null}
-      </div>
-
-      {shouldShowQueue(run) ? (
-        <div className="queue" data-testid="queue-status">
-          {run.queue.steering.length > 0 ? (
-            <p>
-              Queued steer: <strong>{run.queue.steering.length}</strong>
-            </p>
+      {hasInlineDetails ? (
+        <div className="run-controls-inline-meta">
+          {shouldShowQueue(run) ? (
+            <div className="queue run-controls-queue" data-testid="queue-status">
+              {run.queue.steering.length > 0 ? (
+                <span className="run-queue-chip">
+                  Queued steer: <strong>{run.queue.steering.length}</strong>
+                </span>
+              ) : null}
+              {run.queue.followUp.length > 0 ? (
+                <span className="run-queue-chip">
+                  Queued follow-ups: <strong>{run.queue.followUp.length}</strong>
+                </span>
+              ) : null}
+            </div>
           ) : null}
-          {run.queue.followUp.length > 0 ? (
-            <p>
-              Queued follow-ups: <strong>{run.queue.followUp.length}</strong>
+
+          {run.lastError ? (
+            <p className="error run-controls-error" role="alert" data-testid="run-error">
+              {run.lastError}
             </p>
           ) : null}
         </div>
       ) : null}
-
-      {run.lastError ? (
-        <p className="error" data-testid="run-error">
-          {run.lastError}
-        </p>
-      ) : null}
-
-      <div className="control-buttons">
-        <button
-          type="button"
-          data-testid="start-button"
-          disabled={!connected || status !== "not_started"}
-          onClick={onStart}
-        >
-          Start run
-        </button>
-        <button
-          type="button"
-          data-testid="stop-button"
-          disabled={!canStop}
-          title={canStop ? "Abort the active run" : "No active run to stop"}
-          onClick={() => onAbort(clearQueue)}
-        >
-          Stop agent
-        </button>
-        <label
-          className={`checkbox-label${canStop ? "" : " checkbox-label-disabled"}`}
-          title={
-            canStop
-              ? "When checked, Stop agent sends clear_queue before aborting the active run"
-              : "Available while the agent is streaming"
-          }
-        >
-          <input
-            type="checkbox"
-            data-testid="clear-queue-checkbox"
-            checked={clearQueue}
-            disabled={!canStop}
-            onChange={(event) => setClearQueue(event.target.checked)}
-          />
-          <span>Clear queued messages before stop</span>
-          {queuedTotal > 0 ? (
-            <span className="queue-count-badge" data-testid="clear-queue-count">
-              {queuedTotal}
-            </span>
-          ) : null}
-        </label>
-        <button
-          type="button"
-          data-testid="shutdown-button"
-          disabled={!connected || status === "stopping" || status === "stopped"}
-          onClick={onShutdown}
-        >
-          {shutdownLabel}
-        </button>
-      </div>
     </section>
   );
 }

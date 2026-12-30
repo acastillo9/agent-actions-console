@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { ConsoleSocket, type BrowserCommandInput } from "../api/socket";
+import { BrandMark } from "../components/Icons";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { RunStore } from "../state/run";
 
 /** Phase 1 loopback bridge console, preserved when /api/session is absent. */
-export function LocalConsole() {
+export function LocalConsole(): ReactElement {
   const storeRef = useRef<RunStore | null>(null);
   if (storeRef.current === null) storeRef.current = new RunStore();
   const store = storeRef.current;
@@ -39,6 +40,13 @@ export function LocalConsole() {
       state={state}
       sendCommand={sendCommand}
       socketReady={socketReady}
+      commandBarLeft={
+        <div className="workspace-brand-inline">
+          <BrandMark size={24} className="workspace-brand-mark" />
+          <span className="workspace-brand-title">Agent Actions Console</span>
+          <span className="badge badge-info workspace-local-pill">Local bridge</span>
+        </div>
+      }
       headerInfo={{
         runId: state.runId,
         model: state.run.model,
