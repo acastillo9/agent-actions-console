@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { VerificationPanel } from "./VerificationPanel";
 import { makeProjection } from "./workflowTestFixtures";
 
@@ -10,6 +10,7 @@ describe("VerificationPanel", () => {
   it("shows empty state without evidence", () => {
     render(<VerificationPanel projection={null} />);
     expect(screen.getByTestId("verification-empty")).toBeTruthy();
+    expect(screen.queryByTestId("verification-summary")).toBeNull();
   });
 
   it("separates agent-reported summaries from observed results and keeps failures failed", () => {
@@ -74,5 +75,61 @@ describe("VerificationPanel", () => {
     expect(items[1]?.getAttribute("data-outcome")).toBe("failed");
     expect(items[3]?.textContent).toContain("inferred (agent summary)");
     expect(items[3]?.getAttribute("data-outcome")).toBe("failed");
+
+    // Summary strip separates Observed vs Reported (and Inferred) and Passed vs Failed counts
+    expect(screen.getByTestId("verification-summary")).toBeTruthy();
+    expect(screen.getByTestId("verification-count-observed").textContent).toContain("2");
+    expect(screen.getByTestId("verification-count-reported").textContent).toContain("1");
+    expect(screen.getByTestId("verification-count-inferred").textContent).toContain("1");
+    expect(screen.getByTestId("verification-count-passed").textContent).toContain("2");
+    expect(screen.getByTestId("verification-count-failed").textContent).toContain("2");
+
+    // Visual distinction classes for host-observed vs unverified agent-reported summaries
+    expect(items[0]?.classList.contains("verification-unverified")).toBe(true);
+    expect(items[1]?.classList.contains("verification-verified")).toBe(true);
+    expect(items[2]?.classList.contains("verification-verified")).toBe(true);
+    expect(items[3]?.classList.contains("verification-unverified")).toBe(true);
+
+    // Emerald passed / crimson failed outcome badge classes
+    const outcomeBadges = screen.getAllByTestId("verification-outcome");
+    expect(outcomeBadges[0]?.classList.contains("badge-success")).toBe(true);
+    expect(outcomeBadges[1]?.classList.contains("badge-danger")).toBe(true);
+  });
+
+  it("renders sibling command CopyButtons and keeps malicious command/evidence text-only", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const projection = makeProjection({
+      verifications: [
+        {
+          id: "v-copy",
+          command: 'pnpm test -- -t "<img src=x onerror=alert(1)>"',
+          suite: null,
+          outcome: "passed",
+          evidence: "<script>window.__xss=1</script> 10 passed",
+          source: "observed",
+          independentlyVerified: true,
+          timestamp: "2026-12-20T00:05:00.000Z",
+        },
+      ],
+    });
+
+    const { container } = render(<VerificationPanel projection={projection} />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+
+    const cmdEl = screen.getByTestId("verification-command");
+    const copyBtn = screen.getByTestId("verification-command-copy");
+    expect(cmdEl.textContent).toBe('pnpm test -- -t "<img src=x onerror=alert(1)>"');
+    expect(cmdEl.contains(copyBtn)).toBe(false);
+
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('pnpm test -- -t "<img src=x onerror=alert(1)>"');
+    });
   });
 });

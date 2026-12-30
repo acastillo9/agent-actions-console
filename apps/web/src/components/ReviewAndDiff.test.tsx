@@ -72,6 +72,74 @@ describe("ReviewTimeline", () => {
     expect(screen.getByTestId("review-parked").textContent).toContain("Minor naming nit");
     expect(screen.getByTestId("review-deferred").textContent).toContain("Add more examples");
   });
+
+  it("applies status, severity, artifact kind, and summary box classes while rendering text safely", () => {
+    const reviewArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/review.diff",
+      kind: "review",
+      content: "review",
+    });
+    const testArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/tests.log",
+      kind: "test",
+      content: "log",
+    });
+    const projection = makeProjection({
+      findings: [
+        {
+          id: "f-crit",
+          summary: "<script>alert(1)</script> Critical API break",
+          status: "ruled",
+          severity: "critical",
+          source: "inferred",
+        },
+        {
+          id: "f-imp",
+          summary: "<img src=x onerror=alert(1)> Important concern",
+          status: "parked",
+          severity: "important",
+          source: "reported",
+        },
+        {
+          id: "f-min",
+          summary: "Minor style follow-up",
+          status: "deferred",
+          severity: "minor",
+          source: "inferred",
+        },
+      ],
+      finish: {
+        ...makeProjection().finish,
+        parked: ["<img src=x onerror=alert(1)> Important concern"],
+        deferred: ["Minor style follow-up"],
+      },
+    });
+
+    const { container } = render(
+      <ReviewTimeline
+        projection={projection}
+        artifacts={{ [reviewArtifact.path]: reviewArtifact, [testArtifact.path]: testArtifact }}
+      />,
+    );
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+
+    const statusBadges = screen.getAllByTestId("review-finding-status");
+    expect(statusBadges[0]?.classList.contains("finding-status-ruled")).toBe(true);
+    expect(statusBadges[1]?.classList.contains("finding-status-parked")).toBe(true);
+    expect(statusBadges[2]?.classList.contains("finding-status-deferred")).toBe(true);
+
+    const severityBadges = screen.getAllByTestId("review-finding-severity");
+    expect(severityBadges[0]?.classList.contains("finding-severity-critical")).toBe(true);
+    expect(severityBadges[1]?.classList.contains("finding-severity-important")).toBe(true);
+    expect(severityBadges[2]?.classList.contains("finding-severity-minor")).toBe(true);
+
+    expect(container.querySelector(".artifact-kind-review")).not.toBeNull();
+    expect(container.querySelector(".artifact-kind-test")).not.toBeNull();
+    expect(screen.getByTestId("review-parked").classList.contains("review-summary-parked")).toBe(true);
+    expect(screen.getByTestId("review-deferred").classList.contains("review-summary-deferred")).toBe(true);
+  });
 });
 
 describe("DiffPanel", () => {
