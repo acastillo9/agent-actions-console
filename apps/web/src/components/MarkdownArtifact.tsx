@@ -224,17 +224,18 @@ export function MarkdownArtifact({
         </p>
       ) : (
         <div className="markdown-artifact-text" data-testid="markdown-content">
-          {classifiedLines.map((entry, index) => (
-            <div key={`${index}-${entry.text.slice(0, 24)}`} className={entry.className}>
-              {entry.inFence ? entry.text : renderSafeInline(entry.text, `l${index}`)}
-              {"\n"}
-            </div>
-          ))}
           {lines.length === 0 || (lines.length === 1 && lines[0] === "") ? (
             <p className="empty" data-testid="markdown-empty-content">
               Artifact is empty.
             </p>
-          ) : null}
+          ) : (
+            classifiedLines.map((entry, index) => (
+              <div key={`${index}-${entry.text.slice(0, 24)}`} className={entry.className}>
+                {entry.inFence ? entry.text : renderSafeInline(entry.text, `l${index}`)}
+                {"\n"}
+              </div>
+            ))
+          )}
         </div>
       )}
 

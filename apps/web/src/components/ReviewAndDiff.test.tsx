@@ -107,6 +107,18 @@ describe("ReviewTimeline", () => {
           severity: "minor",
           source: "inferred",
         },
+        {
+          id: "f-open",
+          summary: "Open regression",
+          status: "open",
+          source: "observed",
+        },
+        {
+          id: "f-resolved",
+          summary: "Resolved edge case",
+          status: "resolved",
+          source: "observed",
+        },
       ],
       finish: {
         ...makeProjection().finish,
@@ -129,6 +141,8 @@ describe("ReviewTimeline", () => {
     expect(statusBadges[0]?.classList.contains("finding-status-ruled")).toBe(true);
     expect(statusBadges[1]?.classList.contains("finding-status-parked")).toBe(true);
     expect(statusBadges[2]?.classList.contains("finding-status-deferred")).toBe(true);
+    expect(statusBadges[3]?.classList.contains("finding-status-open")).toBe(true);
+    expect(statusBadges[4]?.classList.contains("finding-status-resolved")).toBe(true);
 
     const severityBadges = screen.getAllByTestId("review-finding-severity");
     expect(severityBadges[0]?.classList.contains("finding-severity-critical")).toBe(true);

@@ -454,7 +454,9 @@ describe("RunWorkspace dashboard layout", () => {
 
     // 5 unique artifacts: spec (deduped), plan, review, test, diff
     expect(screen.getByTestId("workflow-tab-count-artifacts").textContent).toBe("5");
+    expect(screen.getByTestId("workflow-tab-artifacts").textContent).toBe("Artifacts 5");
     expect(screen.getByTestId("workflow-tab-count-tasks").textContent).toBe("2/3");
+    expect(screen.getByTestId("workflow-tab-tasks").textContent).toBe("Tasks 2/3");
     // 2 findings + 2 review/test artifacts
     expect(screen.getByTestId("workflow-tab-count-reviews").textContent).toBe("4");
     expect(screen.getByTestId("workflow-tab-count-verification").textContent).toBe("2");

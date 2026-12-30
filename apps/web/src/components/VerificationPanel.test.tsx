@@ -132,4 +132,37 @@ describe("VerificationPanel", () => {
       expect(writeText).toHaveBeenCalledWith('pnpm test -- -t "<img src=x onerror=alert(1)>"');
     });
   });
+
+  it("keeps zero-count summary pills neutral instead of styling zero observed/passed counts as green", () => {
+    const projection = makeProjection({
+      verifications: [
+        {
+          id: "v-fail-only",
+          command: "pnpm test",
+          suite: null,
+          outcome: "failed",
+          evidence: "2 failures",
+          source: "reported",
+          independentlyVerified: false,
+          timestamp: "2026-12-20T00:06:00.000Z",
+        },
+      ],
+    });
+    render(<VerificationPanel projection={projection} />);
+
+    expect(screen.getByTestId("verification-count-observed").textContent).toBe("Observed: 0");
+    expect(
+      screen.getByTestId("verification-count-observed").classList.contains("evidence-observed"),
+    ).toBe(false);
+    expect(screen.getByTestId("verification-count-passed").textContent).toBe("Passed: 0");
+    expect(
+      screen.getByTestId("verification-count-passed").classList.contains("badge-success"),
+    ).toBe(false);
+    expect(
+      screen.getByTestId("verification-count-reported").classList.contains("evidence-reported"),
+    ).toBe(true);
+    expect(
+      screen.getByTestId("verification-count-failed").classList.contains("badge-danger"),
+    ).toBe(true);
+  });
 });

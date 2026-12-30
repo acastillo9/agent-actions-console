@@ -388,12 +388,15 @@ export function RunWorkspace({
                     >
                       <span className="tab-label">{tab.label}</span>
                       {countText !== null ? (
-                        <span
-                          className="tab-count tabular-nums"
-                          data-testid={`workflow-tab-count-${tab.id}`}
-                        >
-                          {countText}
-                        </span>
+                        <>
+                          {" "}
+                          <span
+                            className="tab-count tabular-nums"
+                            data-testid={`workflow-tab-count-${tab.id}`}
+                          >
+                            {countText}
+                          </span>
+                        </>
                       ) : null}
                       {hasFailure ? (
                         <>

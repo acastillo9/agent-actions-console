@@ -49,13 +49,13 @@ export function VerificationPanel({ projection }: VerificationPanelProps) {
             <div className="verification-summary-group" aria-label="Evidence source counts">
               <span className="verification-summary-label">Evidence</span>
               <span
-                className="evidence-badge evidence-observed tabular-nums"
+                className={`evidence-badge tabular-nums${observedCount > 0 ? " evidence-observed" : ""}`}
                 data-testid="verification-count-observed"
               >
                 Observed: {observedCount}
               </span>
               <span
-                className="evidence-badge evidence-reported tabular-nums"
+                className={`evidence-badge tabular-nums${reportedCount > 0 ? " evidence-reported" : ""}`}
                 data-testid="verification-count-reported"
               >
                 Reported: {reportedCount}
@@ -77,7 +77,7 @@ export function VerificationPanel({ projection }: VerificationPanelProps) {
             <div className="verification-summary-group" aria-label="Outcome counts">
               <span className="verification-summary-label">Outcomes</span>
               <span
-                className="badge badge-success verification-summary-pill tabular-nums"
+                className={`badge verification-summary-pill tabular-nums${passedCount > 0 ? " badge-success" : ""}`}
                 data-testid="verification-count-passed"
               >
                 Passed: {passedCount}

@@ -153,6 +153,10 @@
   box-shadow: var(--shadow-xs);
 }
 
+.artifact-item-active .artifact-meta {
+  color: var(--text-secondary);
+}
+
 .artifact-item-main {
   display: flex;
   align-items: center;
@@ -312,6 +316,11 @@
   color: var(--text-primary);
 }
 
+.markdown-artifact-text .empty {
+  margin: 0;
+  padding: 0 0.7rem;
+}
+
 .md-line {
   padding: 0 0.7rem;
   white-space: pre-wrap;
@@ -386,7 +395,7 @@
 }
 
 .md-code-fence-delim {
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 0.72rem;
 }
 
@@ -486,6 +495,10 @@
   background: color-mix(in srgb, var(--brand-soft) 38%, var(--surface-subtle));
 }
 
+.task-in_progress .muted {
+  color: var(--text-secondary);
+}
+
 .task-parked {
   border-left-color: var(--warning-text);
 }
@@ -568,6 +581,11 @@
   border-left-color: var(--danger-text);
   background: var(--surface-subtle);
   background: color-mix(in srgb, var(--danger-bg) 35%, var(--surface-subtle));
+}
+
+.finding-parked .muted,
+.finding-open .muted {
+  color: var(--text-secondary);
 }
 
 .finding-resolved {
@@ -911,10 +929,15 @@
   color: var(--text-primary);
 }
 
+.diff-lines {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
 .diff-line {
   display: block;
   padding: 0 0.6rem;
-  min-width: max-content;
   min-height: 1.5em;
   white-space: pre;
 }

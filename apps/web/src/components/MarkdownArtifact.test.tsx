@@ -89,8 +89,11 @@ describe("MarkdownArtifact safe rendering", () => {
     const { container } = render(<MarkdownArtifact artifact={null} />);
     expect(screen.getByTestId("markdown-artifact-empty")).toBeTruthy();
     cleanup();
-    render(<MarkdownArtifact artifact={makeArtifact({ content: "" })} />);
+    const { container: emptyContainer } = render(
+      <MarkdownArtifact artifact={makeArtifact({ content: "" })} />,
+    );
     expect(screen.getByTestId("markdown-empty-content")).toBeTruthy();
+    expect(emptyContainer.querySelectorAll(".md-line")).toHaveLength(0);
     cleanup();
     render(
       <MarkdownArtifact

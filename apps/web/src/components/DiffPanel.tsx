@@ -74,18 +74,20 @@ export function DiffPanel({ projection, artifacts = {}, maxChars = 14_000 }: Dif
         </p>
       ) : shown.length > 0 ? (
         <pre className="diff-content" data-testid="diff-content">
-          {shown.split(/\r?\n/).map((line, index) => {
-            const kind = classifyDiffLine(line);
-            return (
-              <span
-                key={index}
-                className={`diff-line diff-line-${kind}`}
-                data-diff-line={kind}
-              >
-                {line}
-              </span>
-            );
-          })}
+          <span className="diff-lines">
+            {shown.split(/\r?\n/).map((line, index) => {
+              const kind = classifyDiffLine(line);
+              return (
+                <span
+                  key={index}
+                  className={`diff-line diff-line-${kind}`}
+                  data-diff-line={kind}
+                >
+                  {line}
+                </span>
+              );
+            })}
+          </span>
         </pre>
       ) : (
         <p className="empty" data-testid="diff-empty-content">
