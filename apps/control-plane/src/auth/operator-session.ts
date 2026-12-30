@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import type { ControlPlaneConfig } from "../config.js";
-import type { GitHubClient } from "./github-api.js";
+import { GitHubApiError, type GitHubClient } from "./github-api.js";
 import { decryptSecret, encryptSecret, hashSecret, randomToken, sha256Hex } from "./crypto.js";
 import { findAllowedRepository, roleFromGitHubPermission, type Role } from "./policy.js";
 
@@ -184,22 +184,42 @@ interface CacheEntry {
   expiresAtMs: number;
 }
 
+function isTransientGitHubPermissionError(error: unknown): boolean {
+  if (error instanceof GitHubApiError) {
+    return error.status === 0 || error.status === 429 || error.status >= 500;
+  }
+  return true;
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
 export class PermissionService {
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly inFlight = new Map<string, Promise<Role | null>>();
+  private readonly retryDelayMs: number;
 
   constructor(
     private readonly config: ControlPlaneConfig,
     private readonly github: GitHubClient,
     private readonly sessions: OperatorSessionStore,
     private readonly now: () => number = Date.now,
-  ) {}
+    options: { retryDelayMs?: number } = {},
+  ) {
+    this.retryDelayMs = options.retryDelayMs ?? 250;
+  }
 
   clearCache(): void {
     this.cache.clear();
   }
 
   private cacheKey(actor: OperatorActor, owner: string, name: string): string {
-    return `${actor.userId}:${owner.toLowerCase()}/${name.toLowerCase()}`;
+    return `${actor.sessionId}:${actor.userId}:${owner.toLowerCase()}/${name.toLowerCase()}`;
   }
 
   private pruneCache(nowMs: number): void {
@@ -235,31 +255,71 @@ export class PermissionService {
     const cached = this.cache.get(key);
     if (cached !== undefined && cached.expiresAtMs > nowMs) return cached.role;
 
+    const existing = this.inFlight.get(key);
+    if (existing !== undefined) return existing;
+
+    const refresh = this.refreshRole(actor, allowed, repository.id, key).finally(() => {
+      if (this.inFlight.get(key) === refresh) this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, refresh);
+    return refresh;
+  }
+
+  private async refreshRole(
+    actor: OperatorActor,
+    allowed: { owner: string; name: string; id?: number },
+    requestedRepositoryId: number | undefined,
+    key: string,
+  ): Promise<Role | null> {
+    const nowMs = this.now();
     let role: Role | null = null;
+    let transientError = false;
     try {
       const session = await this.sessions.findValidById(actor.sessionId, nowMs);
       if (session !== null && session.githubLogin.toLowerCase() === actor.login.toLowerCase()) {
-        const access = await this.github.getRepositoryAccess(
-          session.oauthAccessToken,
-          allowed.owner,
-          allowed.name,
-          session.githubLogin,
-        );
+        let access;
+        try {
+          access = await this.github.getRepositoryAccess(
+            session.oauthAccessToken,
+            allowed.owner,
+            allowed.name,
+            session.githubLogin,
+          );
+        } catch (firstError) {
+          if (!isTransientGitHubPermissionError(firstError)) throw firstError;
+          await sleep(this.retryDelayMs);
+          access = await this.github.getRepositoryAccess(
+            session.oauthAccessToken,
+            allowed.owner,
+            allowed.name,
+            session.githubLogin,
+          );
+        }
         if (
           access.permission !== "none" &&
           (allowed.id === undefined ||
             access.repositoryId === null ||
             access.repositoryId === allowed.id) &&
-          (repository.id === undefined || access.repositoryId === null || access.repositoryId === repository.id)
+          (requestedRepositoryId === undefined ||
+            access.repositoryId === null ||
+            access.repositoryId === requestedRepositoryId)
         ) {
           role = roleFromGitHubPermission(access.permission, session.githubLogin, this.config);
         }
       }
-    } catch {
+    } catch (error) {
       role = null;
+      transientError = isTransientGitHubPermissionError(error);
     }
-    const expires = nowMs + (role === null ? Math.min(this.config.permissionCacheTtlMs, 10_000) : this.config.permissionCacheTtlMs);
-    this.cache.set(key, { role, expiresAtMs: expires });
+    if (!transientError) {
+      const resolvedAt = this.now();
+      const expires =
+        resolvedAt +
+        (role === null
+          ? Math.min(this.config.permissionCacheTtlMs, 10_000)
+          : this.config.permissionCacheTtlMs);
+      this.cache.set(key, { role, expiresAtMs: expires });
+    }
     return role;
   }
 
