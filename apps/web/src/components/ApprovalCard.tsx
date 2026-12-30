@@ -1,6 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type KeyboardEvent } from "react";
 import type { DialogResponse, WorkflowProjectionSnapshot } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
+import { CopyButton } from "./CopyButton";
+import { AlertTriangle, ShieldCheck } from "./Icons";
 
 export interface ApprovalCardProps {
   projection: WorkflowProjectionSnapshot | null;
@@ -54,6 +56,8 @@ function ApprovalItem({
   const pendingDialog = dialog && dialog.status === "pending" ? dialog : null;
   const sent = pendingDialog !== null && sentRequestId === pendingDialog.requestId;
   const disabled = !connected || sent;
+  const tone =
+    approval.kind === "finish" || approval.kind === "security_sensitive" ? "amber" : "teal";
 
   const respond = (requestId: string, response: DialogResponse): void => {
     if (!connected || sentRequestId === requestId) return;
@@ -61,46 +65,78 @@ function ApprovalItem({
     onRespondDialog(requestId, response);
   };
 
+  const handleFeedbackKeyDown = (
+    requestId: string,
+    event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ): void => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      respond(requestId, { value: feedback });
+    }
+  };
+
   return (
     <article
-      className="panel approval-card"
+      className={`panel approval-card approval-card-${tone}`}
       data-testid="approval-card"
       data-approval-kind={approval.kind}
+      data-approval-tone={tone}
       data-approval-id={approval.id}
       aria-label={`Pending ${approval.kind} approval`}
     >
       <header className="approval-header">
-        <span className="badge approval-kind" data-testid="approval-card-kind">
-          {approval.kind} approval
-        </span>
-        <span className="evidence-badge evidence-reported" data-testid="approval-card-source">
-          Pi requested
-        </span>
+        <div className="approval-header-left">
+          <span
+            className={`badge approval-kind approval-kind-${tone}`}
+            data-testid="approval-card-kind"
+          >
+            {tone === "amber" ? <AlertTriangle size={13} /> : <ShieldCheck size={13} />}
+            {approval.kind} approval
+          </span>
+          <span className="evidence-badge evidence-reported" data-testid="approval-card-source">
+            Pi requested
+          </span>
+        </div>
+        {pendingDialog ? (
+          <span className="badge dialog-method-pill">{pendingDialog.method}</span>
+        ) : null}
       </header>
       <p className="approval-summary" data-testid="approval-card-summary">
         {approval.summary}
       </p>
       {approval.artifactPath ? (
-        <p className="muted">
-          Artifact: <code>{approval.artifactPath}</code>
-        </p>
+        <div className="approval-artifact" data-testid="approval-artifact">
+          <span className="approval-artifact-label">Artifact</span>
+          <code className="approval-artifact-path" data-testid="approval-artifact-path">
+            {approval.artifactPath}
+          </code>
+          <CopyButton
+            value={approval.artifactPath}
+            label="Copy artifact path"
+            testId="copy-approval-artifact"
+          />
+        </div>
       ) : null}
 
       {pendingDialog === null ? (
-        <p className="muted" data-testid="approval-waiting">
+        <p className="muted approval-waiting" data-testid="approval-waiting">
           Waiting for Pi to present a dialog for this request. No response can be sent yet.
         </p>
       ) : (
         <div className="approval-dialog" data-testid="approval-dialog">
-          {pendingDialog.title ? (
-            <p className="approval-dialog-title" data-testid="approval-card-dialog-title">
-              {pendingDialog.title}
-            </p>
-          ) : null}
-          {pendingDialog.message ? (
-            <p className="approval-dialog-message" data-testid="approval-card-dialog-message">
-              {pendingDialog.message}
-            </p>
+          {pendingDialog.title || pendingDialog.message ? (
+            <div className="approval-dialog-prompt">
+              {pendingDialog.title ? (
+                <p className="approval-dialog-title" data-testid="approval-card-dialog-title">
+                  {pendingDialog.title}
+                </p>
+              ) : null}
+              {pendingDialog.message ? (
+                <p className="approval-dialog-message" data-testid="approval-card-dialog-message">
+                  {pendingDialog.message}
+                </p>
+              ) : null}
+            </div>
           ) : null}
 
           {pendingDialog.method === "select" ? (
@@ -110,7 +146,11 @@ function ApprovalItem({
                   <button
                     key={`${index}-${option}`}
                     type="button"
-                    className={/approve|accept|yes|proceed/i.test(option) ? "primary-button" : ""}
+                    className={
+                      /approve|accept|yes|proceed/i.test(option)
+                        ? "primary-button"
+                        : "btn-secondary"
+                    }
                     data-testid={`approval-choice-${index}`}
                     data-choice={option}
                     disabled={disabled}
@@ -140,6 +180,7 @@ function ApprovalItem({
               </button>
               <button
                 type="button"
+                className="btn-secondary"
                 data-testid="approval-decline"
                 disabled={disabled}
                 onClick={() => respond(pendingDialog.requestId, { confirmed: false })}
@@ -158,48 +199,68 @@ function ApprovalItem({
                 respond(pendingDialog.requestId, { value: feedback });
               }}
             >
-              <label htmlFor={`approval-feedback-${pendingDialog.requestId}`}>
+              <label
+                className="approval-feedback-label"
+                htmlFor={`approval-feedback-${pendingDialog.requestId}`}
+              >
                 Response text (feedback, not an approval)
               </label>
               {pendingDialog.method === "editor" ? (
                 <textarea
                   id={`approval-feedback-${pendingDialog.requestId}`}
+                  className="dialog-textarea"
                   data-testid="approval-feedback"
                   rows={4}
                   value={feedback}
                   disabled={disabled}
                   onChange={(event) => setFeedback(event.target.value)}
+                  onKeyDown={(event) => handleFeedbackKeyDown(pendingDialog.requestId, event)}
                 />
               ) : (
                 <input
                   id={`approval-feedback-${pendingDialog.requestId}`}
+                  className="dialog-input"
                   data-testid="approval-feedback"
                   type="text"
                   value={feedback}
                   placeholder={pendingDialog.placeholder ?? ""}
                   disabled={disabled}
                   onChange={(event) => setFeedback(event.target.value)}
+                  onKeyDown={(event) => handleFeedbackKeyDown(pendingDialog.requestId, event)}
                 />
               )}
-              <button type="submit" data-testid="approval-feedback-submit" disabled={disabled}>
-                Send response
-              </button>
+              <div className="approval-feedback-actions">
+                <button
+                  type="submit"
+                  className="btn-secondary gate-submit-btn"
+                  data-testid="approval-feedback-submit"
+                  disabled={disabled}
+                >
+                  <span>Send response</span>
+                  <kbd className="gate-kbd gate-kbd-secondary" aria-hidden="true">
+                    ⌘/Ctrl+↵
+                  </kbd>
+                </button>
+              </div>
             </form>
           ) : null}
 
-          <button
-            type="button"
-            data-testid="approval-cancel"
-            disabled={disabled}
-            onClick={() => respond(pendingDialog.requestId, { cancelled: true })}
-          >
-            Cancel (not approval)
-          </button>
+          <div className="approval-dialog-footer">
+            <button
+              type="button"
+              className="btn-ghost gate-cancel-btn"
+              data-testid="approval-cancel"
+              disabled={disabled}
+              onClick={() => respond(pendingDialog.requestId, { cancelled: true })}
+            >
+              Cancel (not approval)
+            </button>
+          </div>
         </div>
       )}
 
       {sentRequestId !== null ? (
-        <p className="muted" data-testid="approval-sent-note">
+        <p className="muted approval-sent-note" data-testid="approval-sent-note">
           Response sent. Waiting for Pi to continue.
         </p>
       ) : null}
