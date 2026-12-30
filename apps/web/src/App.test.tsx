@@ -97,8 +97,8 @@ describe("App loading state and dynamic document.title", () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId("login-page")).toBeTruthy();
+      expect(document.title).toBe("Sign in · Agent Actions Console");
     });
-    expect(document.title).toBe("Sign in · Agent Actions Console");
   });
 
   it("sets Local Bridge title in local mode", async () => {
@@ -107,8 +107,8 @@ describe("App loading state and dynamic document.title", () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId("app")).toBeTruthy();
+      expect(document.title).toBe("Local Bridge · Agent Actions Console");
     });
-    expect(document.title).toBe("Local Bridge · Agent Actions Console");
   });
 
   it("updates document.title dynamically across run list, run detail, popstate, non-UUID fallback, and logout", async () => {
@@ -177,8 +177,8 @@ describe("App loading state and dynamic document.title", () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId("run-list-page")).toBeTruthy();
+      expect(document.title).toBe("Runs · Agent Actions Console");
     });
-    expect(document.title).toBe("Runs · Agent Actions Console");
 
     // Browser navigation to a valid run UUID updates title to Run view.
     act(() => {
@@ -187,21 +187,21 @@ describe("App loading state and dynamic document.title", () => {
     });
     await waitFor(() => {
       expect(screen.getByTestId("run-detail-header")).toBeTruthy();
+      expect(document.title).toBe("Run · Agent Actions Console");
     });
-    expect(document.title).toBe("Run · Agent Actions Console");
 
     // Returning to Runs updates title back to Runs view.
     fireEvent.click(screen.getByTestId("back-to-runs"));
     await waitFor(() => {
       expect(screen.getByTestId("run-list-page")).toBeTruthy();
+      expect(document.title).toBe("Runs · Agent Actions Console");
     });
-    expect(document.title).toBe("Runs · Agent Actions Console");
 
     // Logging out transitions to Sign in view and title.
     fireEvent.click(screen.getByTestId("logout-button"));
     await waitFor(() => {
       expect(screen.getByTestId("login-page")).toBeTruthy();
+      expect(document.title).toBe("Sign in · Agent Actions Console");
     });
-    expect(document.title).toBe("Sign in · Agent Actions Console");
   });
 });
