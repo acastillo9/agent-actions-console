@@ -655,6 +655,40 @@ describe("secure hosted publication service and publisher", () => {
       failure: { code: "pr_conflict" },
     });
     expect(prConflict.github.pullCreateRequests).toHaveLength(0);
+
+    // Advancing main on the remote while the run executes must not fail PR verification:
+    // GitHub reports pr.base.sha as the current tip of main rather than candidate.baseSha.
+    const movedMain = await createHarness();
+    const movedClone = join(movedMain.tempDir, "other-clone");
+    git(movedMain.tempDir, ["clone", "--quiet", movedMain.bareRemote, movedClone]);
+    writeFileSync(join(movedClone, "unrelated-main-commit.txt"), "merged while run executed\n");
+    git(movedClone, ["add", "."]);
+    git(movedClone, ["commit", "--quiet", "-m", "advance main"]);
+    git(movedClone, ["push", "--quiet", "origin", "HEAD:refs/heads/main"]);
+    const newMainSha = git(movedClone, ["rev-parse", "HEAD"]);
+    expect(newMainSha).not.toBe(movedMain.baseSha);
+    movedMain.github.setBranchHead("acme", "target", "main", newMainSha);
+
+    const movedCreated = await submitCandidate(movedMain);
+    await approveCandidate(
+      movedMain,
+      movedCreated.snapshot.requestId,
+      movedCreated.snapshot.candidateHash!,
+    );
+    await uploadBundle(movedMain, movedCreated.snapshot);
+    await waitForCondition(async () => {
+      const snap = await movedMain.server.publications.snapshotForRun(movedMain.runId);
+      return snap?.state === "verified";
+    }, 60_000, "PR verified after main advanced");
+    const movedSnap = await movedMain.server.publications.snapshotForRun(movedMain.runId);
+    expect(movedSnap?.receipt).toMatchObject({
+      baseRef: "refs/heads/main",
+      baseSha: movedMain.baseSha,
+      branch: "feature/demo",
+      headSha: movedMain.headSha,
+      prNumber: 1,
+    });
+    expect(movedMain.github.pulls[0]?.base.sha).toBe(newMainSha);
   }, 300_000);
 });
 
