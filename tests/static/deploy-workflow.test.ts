@@ -8,12 +8,14 @@ const ciPath = resolve(ROOT, ".github/workflows/ci.yml");
 const deployWorkflowPath = resolve(ROOT, ".github/workflows/deploy.yml");
 const deployScriptPath = resolve(ROOT, "scripts/ops/deploy.sh");
 const triggerScriptPath = resolve(ROOT, "scripts/ops/deploy-trigger.sh");
+const verifyBackupScriptPath = resolve(ROOT, "scripts/ops/verify-backup.sh");
 
 const verifyWorkflow = readFileSync(verifyPath, "utf8");
 const ciWorkflow = readFileSync(ciPath, "utf8");
 const deployWorkflow = readFileSync(deployWorkflowPath, "utf8");
 const deployScript = readFileSync(deployScriptPath, "utf8");
 const triggerScript = readFileSync(triggerScriptPath, "utf8");
+const verifyBackupScript = readFileSync(verifyBackupScriptPath, "utf8");
 
 function assertNoRunScriptInterpolation(workflowContent: string): void {
   const lines = workflowContent.split("\n");
@@ -131,5 +133,8 @@ describe("CI and production deploy workflows", () => {
     expect(triggerCodeLines).toContain("merge-base --is-ancestor");
     expect(triggerCodeLines).toContain("origin/main");
     expect(triggerCodeLines).not.toMatch(/\beval\b|\bsh -c\b|\bbash -c\b/);
+
+    // Avoid pipefail + grep -q SIGPIPE failures when tar archives have multiple entries.
+    expect(verifyBackupScript).not.toMatch(/tar\s+-tzf[^\n]*\|\s*grep\s+[^\n]*-q/);
   });
 });
