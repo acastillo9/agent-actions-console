@@ -38,6 +38,7 @@ interface LifecycleHarness {
 function createHarness(options: {
   inactivityTimeoutMs?: number;
   settleTimeoutMs?: number;
+  cancelSnapshotTimeoutMs?: number;
   startMode?: "manual" | "automatic";
   supervisionPolicy?: "legacy" | "factory_v1";
   replayBufferEvents?: number;
@@ -84,6 +85,9 @@ function createHarness(options: {
     artifactDir,
     inactivityTimeoutMs: options.inactivityTimeoutMs ?? 0,
     settleTimeoutMs: options.settleTimeoutMs ?? 2_000,
+    ...(options.cancelSnapshotTimeoutMs !== undefined
+      ? { cancelSnapshotTimeoutMs: options.cancelSnapshotTimeoutMs }
+      : {}),
     ...(options.startMode !== undefined ? { startMode: options.startMode } : {}),
     ...(options.supervisionPolicy !== undefined
       ? { supervisionPolicy: options.supervisionPolicy }
@@ -447,5 +451,27 @@ describe("runner lifecycle finalization", () => {
     const again = await harness.lifecycle.finalizeAfterShutdown();
     expect(again).toBe(event);
     expect(harness.finalized).toHaveLength(1);
+  });
+
+  it("bounds snapshot collection during cancellation so slow Pi RPC cannot block finalization", async () => {
+    const harness = createHarness({ cancelSnapshotTimeoutMs: 80 });
+    await harness.run.start();
+    let snapshotCalls = 0;
+    harness.run.collectFinalSnapshot = () => {
+      snapshotCalls += 1;
+      return new Promise(() => {
+        // Simulate Pi RPC hanging on SIGINT/SIGTERM during active streaming.
+      });
+    };
+    const startedAt = Date.now();
+    const event = await harness.lifecycle.cancel("SIGINT");
+    const elapsedMs = Date.now() - startedAt;
+    expect(event?.payload).toMatchObject({
+      status: "cancelled",
+      reason: "SIGINT",
+    });
+    expect(harness.run.pid).toBeUndefined();
+    expect(snapshotCalls).toBe(1);
+    expect(elapsedMs).toBeLessThan(1_500);
   });
 });

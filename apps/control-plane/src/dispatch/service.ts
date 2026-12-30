@@ -155,6 +155,7 @@ export class DispatchService {
       orchestrationService?: OrchestrationService;
       publications?: PublicationService;
       jira?: JiraRepository;
+      onCancelRequested?: (runId: string) => void;
       now?: () => number;
     },
   ) {}
@@ -1176,6 +1177,9 @@ export class DispatchService {
       await this.deps.publications
         ?.cancelActiveForRun(run.id, "run_cancelled", "Run cancellation was requested")
         .catch(() => undefined);
+      if (run.status === "disconnected") {
+        this.deps.onCancelRequested?.(run.id);
+      }
       return {
         statusCode: 202,
         body: { run: await this.detailWithOrchestration(run) },
@@ -1257,6 +1261,9 @@ export class DispatchService {
       throw new DispatchError(502, "CANCEL_FAILED", "GitHub Actions cancellation failed");
     }
     const updated = await this.deps.runs.markCancelRequested(run.id);
+    if ((updated ?? run).status === "disconnected") {
+      this.deps.onCancelRequested?.(run.id);
+    }
     await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
     await this.deps.audit.recordBestEffort({
       actor: { type: actor.type, id: actor.id, login: actor.login },

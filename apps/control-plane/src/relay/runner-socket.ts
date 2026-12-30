@@ -45,6 +45,8 @@ import type { OrchestrationService } from "../orchestration/service.js";
 import type { PublicationService } from "../publication/service.js";
 import type { RunnerConnection, RunRegistry } from "./run-registry.js";
 
+export const DEFAULT_CANCELLED_OFFLINE_GRACE_MS = 5_000;
+
 export interface RunnerSocketDeps {
   config: ControlPlaneConfig;
   pool: Pool;
@@ -61,6 +63,7 @@ export interface RunnerSocketDeps {
   metrics: MetricsRegistry;
   orchestration: OrchestrationService;
   publications?: PublicationService;
+  cancelledOfflineGraceMs?: number;
   now?: () => number;
 }
 
@@ -962,7 +965,7 @@ export class RunnerSocketManager {
           .markRunnerDisconnected(run.id, record.connectionId)
           .then((updated) => {
             if (updated && updated.endedAt === null && updated.status === "disconnected") {
-              this.scheduleOfflineTimeout(run.id);
+              this.scheduleOfflineTimeout(run.id, updated.cancelRequestedAt !== null);
             }
           })
           .catch(() => undefined);
@@ -1239,20 +1242,68 @@ export class RunnerSocketManager {
         updated.status === "disconnected" &&
         !this.closed
       ) {
-        this.scheduleOfflineTimeout(runId);
+        this.scheduleOfflineTimeout(runId, updated.cancelRequestedAt !== null);
       }
     } catch {
       // Disconnect bookkeeping failures must not crash the control plane.
     }
   }
 
-  private scheduleOfflineTimeout(runId: string): void {
+  private offlineDelayMs(cancelRequested: boolean): number {
+    const fullTimeout = this.deps.config.runnerOfflineTimeoutMs;
+    if (!cancelRequested) return fullTimeout;
+    const grace = this.deps.cancelledOfflineGraceMs ?? DEFAULT_CANCELLED_OFFLINE_GRACE_MS;
+    return Math.max(0, Math.min(grace, fullTimeout));
+  }
+
+  onCancelRequested(runId: string): void {
+    if (this.closed) return;
+    if (this.deps.registry.getRunner(runId)) return;
+    // Runner is already disconnected; shorten offline finalization to the
+    // post-cancel grace window instead of waiting the full offline timeout.
+    this.scheduleOfflineTimeout(runId, true);
+  }
+
+  async sweepStaleDisconnectedRuns(limit = 100): Promise<number> {
+    if (this.closed) return 0;
+    const disconnected = await this.deps.runs.listDisconnectedRuns(limit);
+    const nowMs = this.now();
+    let finalizedCount = 0;
+    for (const run of disconnected) {
+      if (this.closed) break;
+      if (this.deps.registry.getRunner(run.id)) continue;
+      const cancelRequested = run.cancelRequestedAt !== null;
+      const disconnectedMs = Date.parse(run.runnerDisconnectedAt ?? run.updatedAt);
+      const cancelMs = run.cancelRequestedAt !== null ? Date.parse(run.cancelRequestedAt) : 0;
+      const referenceMs = cancelRequested
+        ? Math.max(Number.isFinite(disconnectedMs) ? disconnectedMs : 0, Number.isFinite(cancelMs) ? cancelMs : 0)
+        : Number.isFinite(disconnectedMs)
+          ? disconnectedMs
+          : 0;
+      const delayMs = this.offlineDelayMs(cancelRequested);
+      if (nowMs - referenceMs >= delayMs) {
+        this.cancelOfflineTimer(run.id);
+        const didFinalize = await this.handleOfflineTimeout(run.id);
+        if (didFinalize) finalizedCount += 1;
+      } else if (!this.offlineTimers.has(run.id)) {
+        const remainingMs = Math.max(10, delayMs - Math.max(0, nowMs - referenceMs));
+        this.scheduleOfflineTimeoutWithDelay(run.id, remainingMs);
+      }
+    }
+    return finalizedCount;
+  }
+
+  private scheduleOfflineTimeout(runId: string, cancelRequested = false): void {
+    this.scheduleOfflineTimeoutWithDelay(runId, this.offlineDelayMs(cancelRequested));
+  }
+
+  private scheduleOfflineTimeoutWithDelay(runId: string, delayMs: number): void {
     if (this.closed) return;
     this.cancelOfflineTimer(runId);
     const timer = setTimeout(() => {
       this.offlineTimers.delete(runId);
       void this.handleOfflineTimeout(runId);
-    }, this.deps.config.runnerOfflineTimeoutMs);
+    }, delayMs);
     timer.unref?.();
     this.offlineTimers.set(runId, timer);
   }
@@ -1265,9 +1316,9 @@ export class RunnerSocketManager {
     }
   }
 
-  private async handleOfflineTimeout(runId: string): Promise<void> {
-    if (this.closed) return;
-    if (this.deps.registry.getRunner(runId)) return;
+  private async handleOfflineTimeout(runId: string): Promise<boolean> {
+    if (this.closed) return false;
+    if (this.deps.registry.getRunner(runId)) return false;
     try {
       const message = `Runner was disconnected for more than ${this.deps.config.runnerOfflineTimeoutMs}ms`;
       const finalized = await finalizeOfflineRun(
@@ -1294,9 +1345,12 @@ export class RunnerSocketManager {
         }
         this.deps.registry.broadcast(runId, finalized.event);
         await this.deps.orchestration.refreshRun(runId).catch(() => undefined);
+        return true;
       }
+      return false;
     } catch {
       // Offline finalization is best-effort; next restart/query still sees disconnected state.
+      return false;
     }
   }
 }

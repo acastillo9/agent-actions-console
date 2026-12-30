@@ -92,6 +92,8 @@ export interface ControlPlaneServerOptions {
   oidcVerifier?: GitHubOidcVerifier;
   /** Test-only local bare remote override for Git publication transport. */
   publisherRemoteUrlFor?: (repository: { owner: string; name: string; id: number }) => string;
+  /** Optional override for post-cancel disconnected runner finalization grace (default 5000ms). */
+  cancelledOfflineGraceMs?: number;
   now?: () => number;
 }
 
@@ -269,6 +271,7 @@ export class ControlPlaneServer {
       orchestrationService: this.orchestration,
       publications: this.publications,
       jira: this.jiraRepo,
+      onCancelRequested: (runId) => this.runnerManager.onCancelRequested(runId),
       now: this.now,
     });
     this.checkoutGrants = new CheckoutGrantService({
@@ -327,6 +330,9 @@ export class ControlPlaneServer {
       metrics: this.metrics,
       orchestration: this.orchestration,
       publications: this.publications,
+      ...(options.cancelledOfflineGraceMs !== undefined
+        ? { cancelledOfflineGraceMs: options.cancelledOfflineGraceMs }
+        : {}),
       now: this.now,
     });
     this.operatorManager = new OperatorSocketManager({
@@ -503,6 +509,7 @@ export class ControlPlaneServer {
     this.maintenanceRunning = true;
     try {
       await this.dispatchService.sweepPendingDispatches().catch(() => 0);
+      await this.runnerManager.sweepStaleDisconnectedRuns().catch(() => 0);
       await this.orchestration.reconcileActiveAutomaticRuns().catch(() => 0);
       await this.publications.reconcile().catch(() => undefined);
       await this.jiraService?.tick().catch(() => undefined);

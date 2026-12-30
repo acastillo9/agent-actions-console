@@ -528,7 +528,8 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   commands. One active runner writer is allowed per run attempt; there is no implicit takeover.
   Finalization/cancellation revokes bound runner sessions with bounded grace; finished runs reject
   late registrations. Offline timeout finalizes `failed/runner_unreachable`, unless an operator
-  cancellation was requested, in which case it finalizes `cancelled/cancelled`; browser dispatch
+  cancellation was requested, in which case it finalizes `cancelled/cancelled` after a short 5s
+  post-cancel grace window (and stale disconnected runs are swept across restarts); browser dispatch
   timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
 - Operator reconnect with `resume` replays durable history after the cursor, buffers live
   broadcasts until replay completes, deduplicates overlaps, and closes slow/non-resuming clients

@@ -44,7 +44,7 @@ interface ServerContext {
 
 async function startServer(
   overrides: Partial<ControlPlaneConfigInput> = {},
-  options: { withWeb?: boolean } = {},
+  options: { withWeb?: boolean; cancelledOfflineGraceMs?: number } = {},
 ): Promise<ServerContext> {
   const db = await createTestDatabase();
   cleanups.push(db.cleanup);
@@ -68,7 +68,13 @@ async function startServer(
     },
     process.cwd(),
   );
-  const server = new ControlPlaneServer({ config, pool: db.pool });
+  const server = new ControlPlaneServer({
+    config,
+    pool: db.pool,
+    ...(options.cancelledOfflineGraceMs !== undefined
+      ? { cancelledOfflineGraceMs: options.cancelledOfflineGraceMs }
+      : {}),
+  });
   cleanups.push(async () => {
     await server.close().catch(() => undefined);
   });
@@ -367,12 +373,12 @@ async function sendRunnerEvent(
 }
 
 async function waitForCondition(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   timeoutMs = 3_000,
   label = "condition",
 ): Promise<void> {
   const start = Date.now();
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -1170,5 +1176,94 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     expect(error).toMatchObject({ fatal: true });
     await reconnected.waitClose();
     expect(validateBridgeEvent(first).ok).toBe(true);
+  });
+
+  it("finalizes cancelled disconnected runs within the short cancel grace instead of the full offline timeout", async () => {
+    const ctx = await startServer(
+      { runnerOfflineTimeoutMs: 60_000, heartbeatIntervalMs: 5_000 },
+      { cancelledOfflineGraceMs: 100 },
+    );
+
+    // Case 1: cancel requested while connected, then runner hard-killed without run_finalized.
+    const runnerA = await connectRunner(ctx, registration({ githubRunId: 4001 }));
+    await ctx.server.runs.markCancelRequested(runnerA.runId);
+    const disconnectStart = Date.now();
+    runnerA.ws.terminate();
+    await waitForCondition(async () => {
+      const detail = await fetchJson<{
+        run: { status: string; endedAt: string | null; result: { reason: string } | null };
+      }>(`${ctx.url}/api/runs/${runnerA.runId}`, { Authorization: `Bearer ${OPERATOR_TOKEN}` });
+      return detail.body.run.status === "cancelled" && detail.body.run.result?.reason === "cancelled";
+    }, 3_000, "cancelled run A finalized promptly");
+    expect(Date.now() - disconnectStart).toBeLessThan(3_000);
+
+    // Case 2: runner already disconnected under 60s timeout, then operator cancels.
+    const runnerB = await connectRunner(ctx, registration({ githubRunId: 4002 }));
+    runnerB.ws.terminate();
+    await waitForCondition(async () => {
+      const detail = await fetchJson<{ run: { status: string } }>(
+        `${ctx.url}/api/runs/${runnerB.runId}`,
+        { Authorization: `Bearer ${OPERATOR_TOKEN}` },
+      );
+      return detail.body.run.status === "disconnected";
+    }, 2_000, "run B disconnected");
+    await ctx.server.runs.markCancelRequested(runnerB.runId);
+    ctx.server.runnerManager.onCancelRequested(runnerB.runId);
+    await waitForCondition(async () => {
+      const detail = await fetchJson<{
+        run: { status: string; endedAt: string | null; result: { reason: string } | null };
+      }>(`${ctx.url}/api/runs/${runnerB.runId}`, { Authorization: `Bearer ${OPERATOR_TOKEN}` });
+      return detail.body.run.status === "cancelled" && detail.body.run.result?.reason === "cancelled";
+    }, 3_000, "already-disconnected cancelled run B finalized promptly");
+
+    // Case 3: stale disconnected cancelled run survives control-plane restart and is swept cleanly.
+    const runnerC = await connectRunner(ctx, registration({ githubRunId: 4003 }));
+    runnerC.ws.terminate();
+    await waitForCondition(async () => {
+      const detail = await fetchJson<{ run: { status: string } }>(
+        `${ctx.url}/api/runs/${runnerC.runId}`,
+        { Authorization: `Bearer ${OPERATOR_TOKEN}` },
+      );
+      return detail.body.run.status === "disconnected";
+    }, 2_000, "run C disconnected");
+    await ctx.server.runs.markCancelRequested(runnerC.runId);
+    await ctx.server.close();
+
+    // Age timestamps past the 100ms grace and restart a fresh server with no in-memory timers.
+    await ctx.db.pool.query(
+      `UPDATE runs
+       SET runner_disconnected_at = now() - interval '10 seconds',
+           cancel_requested_at = now() - interval '10 seconds',
+           updated_at = now() - interval '10 seconds'
+       WHERE id = $1`,
+      [runnerC.runId],
+    );
+    const restartedConfig = createControlPlaneConfig(
+      {
+        databaseUrl: ctx.db.url,
+        operatorToken: OPERATOR_TOKEN,
+        runnerToken: RUNNER_TOKEN,
+        host: "127.0.0.1",
+        port: 0,
+        heartbeatIntervalMs: 5_000,
+        runnerOfflineTimeoutMs: 60_000,
+      },
+      process.cwd(),
+    );
+    const restarted = new ControlPlaneServer({
+      config: restartedConfig,
+      pool: ctx.db.pool,
+      cancelledOfflineGraceMs: 100,
+    });
+    cleanups.push(async () => restarted.close().catch(() => undefined));
+    await restarted.listen();
+    await waitForCondition(async () => {
+      const detail = await fetchJson<{
+        run: { status: string; endedAt: string | null; result: { reason: string } | null };
+      }>(`${restarted.url}/api/runs/${runnerC.runId}`, {
+        Authorization: `Bearer ${OPERATOR_TOKEN}`,
+      });
+      return detail.body.run.status === "cancelled" && detail.body.run.result?.reason === "cancelled";
+    }, 3_000, "stale disconnected cancelled run C swept after restart");
   });
 });

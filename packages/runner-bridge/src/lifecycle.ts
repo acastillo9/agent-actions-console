@@ -28,6 +28,7 @@ export interface LifecycleOptions {
   deadlineMs?: number;
   env?: NodeJS.ProcessEnv;
   settleTimeoutMs?: number;
+  cancelSnapshotTimeoutMs?: number;
   startMode?: StartMode;
   supervisionPolicy?: SupervisionPolicy;
   verificationException?: FactoryVerificationException | null;
@@ -125,6 +126,7 @@ export class LifecycleController {
   private readonly deadlineMs: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly settleTimeoutMs: number;
+  private readonly cancelSnapshotTimeoutMs: number;
   private readonly publicationWaitTimeoutMs: number;
   private startMode: StartMode;
   private supervisionPolicy: SupervisionPolicy;
@@ -136,6 +138,7 @@ export class LifecycleController {
 
   private intent: LifecycleIntent | null = null;
   private snapshot: FinalSnapshot | null = null;
+  private snapshotAttempted = false;
   private settleFailed = false;
   private finalized = false;
   private finalizing: Promise<BridgeEventFor<"run_finalized"> | null> | null = null;
@@ -156,6 +159,7 @@ export class LifecycleController {
     this.deadlineMs = options.deadlineMs ?? 0;
     this.env = options.env ?? process.env;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 15_000;
+    this.cancelSnapshotTimeoutMs = options.cancelSnapshotTimeoutMs ?? 1_500;
     this.publicationWaitTimeoutMs = options.publicationWaitTimeoutMs ?? 30_000;
     this.startMode = options.startMode ?? "manual";
     this.supervisionPolicy = options.supervisionPolicy ?? "legacy";
@@ -365,7 +369,8 @@ export class LifecycleController {
     if (this.intent === null) {
       this.intent = "normal";
     } else if (this.intent !== "normal") {
-      if (this.snapshot === null) {
+      if (this.snapshot === null && !this.snapshotAttempted && this.intent !== "cancelled") {
+        this.snapshotAttempted = true;
         this.snapshot = await run.collectFinalSnapshot().catch(() => null);
       }
       return;
@@ -478,12 +483,31 @@ export class LifecycleController {
     return this.fail(reason, error);
   }
 
+  private async collectSnapshotBounded(timeoutMs: number): Promise<FinalSnapshot | null> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.run.collectFinalSnapshot().catch(() => null),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   async cancel(reason = "cancelled"): Promise<BridgeEventFor<"run_finalized"> | null> {
     if (this.finalized) return null;
     if (this.finalizing) return this.finalizing;
     this.intent = "cancelled";
+    this.snapshotAttempted = true;
     this.finalizing = (async () => {
-      const snapshot = this.snapshot ?? (await this.run.collectFinalSnapshot().catch(() => null));
+      // Bound snapshot RPC collection so GitHub Actions SIGINT/SIGTERM
+      // cancellation finalizes before the runner's ~10s SIGKILL cutoff.
+      const snapshot =
+        this.snapshot ?? (await this.collectSnapshotBounded(this.cancelSnapshotTimeoutMs));
       this.snapshot = snapshot;
       if (this.run.pid !== undefined) {
         try {
