@@ -3,6 +3,7 @@ import {
   ARTIFACT_LIMITS,
   type WorkflowArtifactSnapshot,
 } from "@agent-actions-console/protocol";
+import { CopyButton } from "./CopyButton";
 
 export interface MarkdownArtifactProps {
   artifact: WorkflowArtifactSnapshot | null;
@@ -11,6 +12,103 @@ export interface MarkdownArtifactProps {
 }
 
 const LINK_OR_IMAGE = /(!?)\[([^\]]*)\]\(([^)\s]+)\)/g;
+const BACKTICK_FENCE_OPEN = /^\s*(`{3,})([^`]*)$/;
+const TILDE_FENCE_OPEN = /^\s*(~{3,})(.*)$/;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+interface ClassifiedMarkdownLine {
+  text: string;
+  className: string;
+  inFence: boolean;
+}
+
+function classifyMarkdownLines(lines: string[]): ClassifiedMarkdownLine[] {
+  const result: ClassifiedMarkdownLine[] = [];
+  let openFence: { char: "`" | "~"; length: number } | null = null;
+
+  for (const line of lines) {
+    if (openFence !== null) {
+      const fenceChar = openFence.char;
+      const trimmed = line.trim();
+      const isClosing =
+        trimmed.length >= openFence.length &&
+        [...trimmed].every((ch) => ch === fenceChar);
+      if (isClosing) {
+        openFence = null;
+        result.push({
+          text: line,
+          className: "md-line md-code-fence md-code-fence-delim",
+          inFence: true,
+        });
+      } else {
+        result.push({
+          text: line,
+          className: "md-line md-code-fence",
+          inFence: true,
+        });
+      }
+      continue;
+    }
+
+    const backtickMatch = BACKTICK_FENCE_OPEN.exec(line);
+    if (backtickMatch?.[1] !== undefined) {
+      openFence = { char: "`", length: backtickMatch[1].length };
+      result.push({
+        text: line,
+        className: "md-line md-code-fence md-code-fence-delim",
+        inFence: true,
+      });
+      continue;
+    }
+
+    const tildeMatch = TILDE_FENCE_OPEN.exec(line);
+    if (tildeMatch?.[1] !== undefined) {
+      openFence = { char: "~", length: tildeMatch[1].length };
+      result.push({
+        text: line,
+        className: "md-line md-code-fence md-code-fence-delim",
+        inFence: true,
+      });
+      continue;
+    }
+
+    const headingMatch = /^(#{1,6})\s+/.exec(line);
+    if (headingMatch?.[1] !== undefined) {
+      const level = headingMatch[1].length;
+      const levelClass = level <= 3 ? `md-heading-${level}` : "md-heading-sub";
+      result.push({
+        text: line,
+        className: `md-line md-heading ${levelClass}`,
+        inFence: false,
+      });
+      continue;
+    }
+
+    const checkboxMatch = /^\s*[-*]\s+\[([ xX])\]\s+/.exec(line);
+    if (checkboxMatch?.[1] !== undefined) {
+      const checked = checkboxMatch[1].toLowerCase() === "x";
+      result.push({
+        text: line,
+        className: `md-line md-checkbox ${checked ? "md-checkbox-checked" : "md-checkbox-unchecked"}`,
+        inFence: false,
+      });
+      continue;
+    }
+
+    result.push({
+      text: line,
+      className: "md-line",
+      inFence: false,
+    });
+  }
+
+  return result;
+}
 
 /**
  * Renders markdown-ish artifact text as React text nodes only. Raw HTML is
@@ -84,6 +182,8 @@ export function MarkdownArtifact({
   const displayTruncated =
     charTruncated || lineTruncated || artifact.truncated === true || unavailableReason !== null;
 
+  const classifiedLines = classifyMarkdownLines(lines);
+
   return (
     <div
       className="artifact-detail"
@@ -94,14 +194,28 @@ export function MarkdownArtifact({
       data-binary={artifact.binary ? "true" : "false"}
     >
       <header className="artifact-detail-header">
-        <code data-testid="markdown-path">{artifact.path}</code>
-        <span className="badge" data-testid="markdown-kind">
-          {artifact.kind}
-        </span>
-        <span className="muted">
+        <div className="artifact-detail-path-row">
+          <span
+            className={`badge artifact-kind-badge artifact-kind-${artifact.kind}`}
+            data-testid="markdown-kind"
+          >
+            {artifact.kind}
+          </span>
+          <code className="artifact-detail-path" data-testid="markdown-path">
+            {artifact.path}
+          </code>
+          <CopyButton
+            value={artifact.path}
+            label={`Copy artifact path ${artifact.path}`}
+            copiedLabel="Copied artifact path"
+            testId="markdown-path-copy"
+          />
+        </div>
+        <div className="artifact-detail-meta muted tabular-nums">
           revision {artifact.revision.slice(0, 12)}
-          {artifact.sha256 ? ` · sha256 ${artifact.sha256.slice(0, 12)}…` : ""} · {artifact.bytes} B
-        </span>
+          {artifact.sha256 ? ` · sha256 ${artifact.sha256.slice(0, 12)}…` : ""} ·{" "}
+          {formatBytes(artifact.bytes)}
+        </div>
       </header>
 
       {unavailableReason !== null ? (
@@ -110,21 +224,12 @@ export function MarkdownArtifact({
         </p>
       ) : (
         <div className="markdown-artifact-text" data-testid="markdown-content">
-          {lines.map((line, index) => {
-            const isHeading = /^#{1,6}\s+/.test(line);
-            const isCheckbox = /^\s*[-*]\s+\[[ xX]\]\s+/.test(line);
-            const className = isHeading
-              ? "md-line md-heading"
-              : isCheckbox
-                ? "md-line md-checkbox"
-                : "md-line";
-            return (
-              <div key={`${index}-${line.slice(0, 24)}`} className={className}>
-                {renderSafeInline(line, `l${index}`)}
-                {"\n"}
-              </div>
-            );
-          })}
+          {classifiedLines.map((entry, index) => (
+            <div key={`${index}-${entry.text.slice(0, 24)}`} className={entry.className}>
+              {entry.inFence ? entry.text : renderSafeInline(entry.text, `l${index}`)}
+              {"\n"}
+            </div>
+          ))}
           {lines.length === 0 || (lines.length === 1 && lines[0] === "") ? (
             <p className="empty" data-testid="markdown-empty-content">
               Artifact is empty.
