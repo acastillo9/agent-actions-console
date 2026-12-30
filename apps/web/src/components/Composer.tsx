@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { LIMITS, type RunStatus } from "@agent-actions-console/protocol";
 
 export type ComposerMode = "prompt" | "steer" | "follow_up";
@@ -8,6 +8,9 @@ export interface ComposerProps {
   runStatus: RunStatus;
   onSend: (message: string, mode: ComposerMode) => boolean;
 }
+
+const CHAR_COUNTER_THRESHOLD = Math.floor(LIMITS.maxMessageChars * 0.75);
+const CHAR_COUNTER_WARN_THRESHOLD = Math.floor(LIMITS.maxMessageChars * 0.95);
 
 export function Composer({ connected, runStatus, onSend }: ComposerProps) {
   const [text, setText] = useState("");
@@ -19,9 +22,10 @@ export function Composer({ connected, runStatus, onSend }: ComposerProps) {
     connected && (runStatus === "ready" || runStatus === "streaming");
   const requiresChoice = streaming && streamingChoice === "";
   const disabled = !canSend || requiresChoice || text.trim().length === 0;
+  const showCharCounter = text.length > CHAR_COUNTER_THRESHOLD;
+  const nearCharLimit = text.length >= CHAR_COUNTER_WARN_THRESHOLD;
 
-  const handleSubmit = (event: FormEvent): void => {
-    event.preventDefault();
+  const submitMessage = (): void => {
     const message = text.trim();
     if (message.length === 0 || !canSend) return;
     if (streaming && streamingChoice === "") {
@@ -40,6 +44,18 @@ export function Composer({ connected, runStatus, onSend }: ComposerProps) {
     }
   };
 
+  const handleSubmit = (event: FormEvent): void => {
+    event.preventDefault();
+    submitMessage();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      submitMessage();
+    }
+  };
+
   let hint: string;
   if (!connected) hint = "Bridge disconnected. Reconnecting…";
   else if (runStatus === "not_started") hint = "Start the run before sending a prompt.";
@@ -52,9 +68,23 @@ export function Composer({ connected, runStatus, onSend }: ComposerProps) {
 
   return (
     <form className="composer panel" onSubmit={handleSubmit} data-testid="composer">
-      <label htmlFor="composer-input">Message</label>
+      <div className="composer-header">
+        <label className="composer-label" htmlFor="composer-input">
+          Message
+        </label>
+        {showCharCounter ? (
+          <span
+            className={`composer-char-count tabular-nums${nearCharLimit ? " composer-char-count-near" : ""}`}
+            data-testid="composer-char-count"
+          >
+            {text.length} / {LIMITS.maxMessageChars}
+          </span>
+        ) : null}
+      </div>
+
       <textarea
         id="composer-input"
+        className="composer-textarea"
         data-testid="composer-input"
         value={text}
         rows={3}
@@ -62,43 +92,75 @@ export function Composer({ connected, runStatus, onSend }: ComposerProps) {
         disabled={!canSend}
         placeholder="Ask Pi to brainstorm, implement, or review…"
         onChange={(event) => setText(event.target.value)}
+        onKeyDown={handleKeyDown}
       />
+
       {streaming ? (
-        <fieldset className="composer-modes">
+        <fieldset
+          className={`composer-modes${requiresChoice ? " composer-modes-required" : ""}`}
+          data-requires-choice={requiresChoice ? "true" : "false"}
+        >
           <legend>Streaming delivery (required)</legend>
-          <label>
-            <input
-              type="radio"
-              name="streaming-mode"
-              value="steer"
-              data-testid="composer-mode-steer"
-              checked={streamingChoice === "steer"}
-              disabled={!canSend}
-              onChange={() => setStreamingChoice("steer")}
-            />
-            Steer (before next model call)
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="streaming-mode"
-              value="follow_up"
-              data-testid="composer-mode-follow-up"
-              checked={streamingChoice === "follow_up"}
-              disabled={!canSend}
-              onChange={() => setStreamingChoice("follow_up")}
-            />
-            Follow-up (after current work)
-          </label>
+          <div className="composer-mode-options">
+            <label
+              className={`composer-mode-pill${streamingChoice === "steer" ? " composer-mode-pill-selected" : ""}`}
+            >
+              <input
+                type="radio"
+                name="streaming-mode"
+                value="steer"
+                data-testid="composer-mode-steer"
+                checked={streamingChoice === "steer"}
+                disabled={!canSend}
+                onChange={() => {
+                  setStreamingChoice("steer");
+                  setNotice(null);
+                }}
+              />
+              <span className="composer-mode-copy">
+                <span className="composer-mode-title">Steer</span>
+                <span className="composer-mode-desc">before next model call</span>
+              </span>
+            </label>
+            <label
+              className={`composer-mode-pill${streamingChoice === "follow_up" ? " composer-mode-pill-selected" : ""}`}
+            >
+              <input
+                type="radio"
+                name="streaming-mode"
+                value="follow_up"
+                data-testid="composer-mode-follow-up"
+                checked={streamingChoice === "follow_up"}
+                disabled={!canSend}
+                onChange={() => {
+                  setStreamingChoice("follow_up");
+                  setNotice(null);
+                }}
+              />
+              <span className="composer-mode-copy">
+                <span className="composer-mode-title">Follow-up</span>
+                <span className="composer-mode-desc">after current work</span>
+              </span>
+            </label>
+          </div>
         </fieldset>
       ) : null}
+
       <div className="composer-footer">
         <span className="hint" data-testid="composer-hint">
           {hint}
           {notice ? ` ${notice}` : ""}
         </span>
-        <button type="submit" data-testid="composer-send" disabled={disabled}>
-          Send
+        <button
+          type="submit"
+          className="primary-button composer-send"
+          data-testid="composer-send"
+          disabled={disabled}
+        >
+          <span>Send</span>
+          <kbd className="composer-kbd" aria-hidden="true">
+            ⌘/Ctrl+↵
+          </kbd>
         </button>
       </div>
     </form>

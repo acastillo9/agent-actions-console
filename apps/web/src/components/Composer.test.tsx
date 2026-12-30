@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { LIMITS } from "@agent-actions-console/protocol";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
@@ -62,5 +63,58 @@ describe("Composer", () => {
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("composer-hint").textContent).toContain("was not sent");
+  });
+
+  it("submits with Cmd+Enter and Ctrl+Enter when ready, but not plain Enter", () => {
+    const onSend = vi.fn(() => true);
+    render(<Composer connected runStatus="ready" onSend={onSend} />);
+    const textarea = screen.getByTestId("composer-input");
+
+    setTextarea("plain enter");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    expect(onSend).toHaveBeenCalledWith("plain enter", "prompt");
+
+    setTextarea("ctrl enter");
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(onSend).toHaveBeenCalledWith("ctrl enter", "prompt");
+  });
+
+  it("blocks Cmd+Enter and Ctrl+Enter while streaming until Steer or Follow-up is selected", () => {
+    const onSend = vi.fn(() => true);
+    render(<Composer connected runStatus="streaming" onSend={onSend} />);
+    const textarea = screen.getByTestId("composer-input");
+
+    setTextarea("mid-stream note");
+    const modesFieldset = screen.getByRole("group", { name: /Streaming delivery/i });
+    expect(modesFieldset.getAttribute("data-requires-choice")).toBe("true");
+
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByTestId("composer-hint").textContent).toContain("Choose Steer or Follow-up");
+
+    fireEvent.click(screen.getByTestId("composer-mode-steer"));
+    expect(modesFieldset.getAttribute("data-requires-choice")).toBe("false");
+
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(onSend).toHaveBeenCalledWith("mid-stream note", "steer");
+  });
+
+  it("shows character counter only when text exceeds 75% of LIMITS.maxMessageChars", () => {
+    const onSend = vi.fn(() => true);
+    render(<Composer connected runStatus="ready" onSend={onSend} />);
+
+    const belowThreshold = Math.floor(LIMITS.maxMessageChars * 0.75);
+    setTextarea("a".repeat(belowThreshold));
+    expect(screen.queryByTestId("composer-char-count")).toBeNull();
+
+    const aboveThreshold = belowThreshold + 1;
+    setTextarea("a".repeat(aboveThreshold));
+    const counter = screen.getByTestId("composer-char-count");
+    expect(counter.textContent).toContain(String(aboveThreshold));
+    expect(counter.textContent).toContain(String(LIMITS.maxMessageChars));
   });
 });
