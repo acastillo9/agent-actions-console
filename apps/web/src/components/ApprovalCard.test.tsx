@@ -194,4 +194,193 @@ describe("ApprovalCard", () => {
     expect(onRespondDialog).toHaveBeenCalledTimes(1);
     expect(onRespondDialog).toHaveBeenCalledWith("d-cancel", { cancelled: true });
   });
+
+  it("renders a monospace artifact chip with a sibling CopyButton when artifactPath is present", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const dialog = makeDialog({
+      requestId: "d-art",
+      method: "select",
+      options: ["Approve design", "Request changes"],
+    });
+    const { rerender } = render(
+      <ApprovalCard
+        projection={approvalProjection({
+          artifactPath: "docs/superpowers/specs/d.md",
+          dialogRequestId: "d-art",
+        })}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    const chip = screen.getByTestId("approval-artifact");
+    const code = screen.getByTestId("approval-artifact-path");
+    const copy = screen.getByTestId("copy-approval-artifact");
+    expect(code.tagName).toBe("CODE");
+    expect(code.textContent).toBe("docs/superpowers/specs/d.md");
+    expect(copy.parentElement).toBe(chip);
+    expect(code.contains(copy)).toBe(false);
+
+    fireEvent.click(copy);
+    expect(writeText).toHaveBeenCalledWith("docs/superpowers/specs/d.md");
+
+    rerender(
+      <ApprovalCard
+        projection={approvalProjection({ artifactPath: undefined, dialogRequestId: "d-art" })}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("approval-artifact")).toBeNull();
+  });
+
+  it("applies teal vs amber accent tones and primary/secondary/ghost button hierarchy", () => {
+    const dialog = makeDialog({
+      requestId: "d-tiers",
+      method: "select",
+      options: ["Approve design", "Request changes"],
+    });
+    const { rerender, container } = render(
+      <ApprovalCard
+        projection={approvalProjection({ kind: "design", dialogRequestId: "d-tiers" })}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.getByTestId("approval-card").getAttribute("data-approval-tone")).toBe("teal");
+    expect(screen.getByTestId("approval-card-kind").textContent).toBe("design approval");
+    expect(screen.getByTestId("approval-choice-0").classList.contains("primary-button")).toBe(true);
+    expect(screen.getByTestId("approval-choice-1").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-cancel").classList.contains("btn-ghost")).toBe(true);
+
+    const confirmDialog = makeDialog({ requestId: "d-sec", method: "confirm", title: "Proceed?" });
+    rerender(
+      <ApprovalCard
+        projection={approvalProjection({
+          kind: "security_sensitive",
+          dialogRequestId: "d-sec",
+        })}
+        dialogs={[confirmDialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("approval-card").getAttribute("data-approval-tone")).toBe("amber");
+    expect(screen.getByTestId("approval-card-kind").textContent).toBe(
+      "security_sensitive approval",
+    );
+    expect(screen.getByTestId("approval-approve").classList.contains("primary-button")).toBe(true);
+    expect(screen.getByTestId("approval-decline").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-cancel").classList.contains("btn-ghost")).toBe(true);
+  });
+
+  it("uses approval.choices[].approved first and never styles negated options as primary CTAs", () => {
+    const dialog = makeDialog({
+      requestId: "d-neg",
+      method: "select",
+      options: [
+        "Ship it",
+        "Do not approve",
+        "Disapprove",
+        "Do not proceed",
+      ],
+    });
+    render(
+      <ApprovalCard
+        projection={approvalProjection({
+          dialogRequestId: "d-neg",
+          choices: [
+            { label: "Ship it", approved: true },
+            { label: "Do not approve", approved: false },
+          ],
+        })}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    // Structured approved: true choice gets primary styling even without regex keywords.
+    expect(screen.getByTestId("approval-choice-0").classList.contains("primary-button")).toBe(true);
+    // Structured approved: false and unlisted negated labels must remain secondary.
+    expect(screen.getByTestId("approval-choice-1").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-1").classList.contains("primary-button")).toBe(false);
+    expect(screen.getByTestId("approval-choice-2").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-2").classList.contains("primary-button")).toBe(false);
+    expect(screen.getByTestId("approval-choice-3").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-3").classList.contains("primary-button")).toBe(false);
+  });
+
+  it("submits feedback forms on Cmd+Enter and Ctrl+Enter while preserving one-shot, plain-Enter, and offline guards", () => {
+    const onInputRespond = vi.fn();
+    const inputDialog = makeDialog({
+      requestId: "d-fb-in",
+      method: "input",
+      title: "Clarification",
+    });
+    render(
+      <ApprovalCard
+        projection={approvalProjection({ dialogRequestId: "d-fb-in" })}
+        dialogs={[inputDialog]}
+        connected
+        onRespondDialog={onInputRespond}
+      />,
+    );
+    expect(screen.getByTestId("approval-feedback-submit").classList.contains("btn-secondary")).toBe(
+      true,
+    );
+    const input = screen.getByTestId("approval-feedback");
+    fireEvent.change(input, { target: { value: "Tighten spacing" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(onInputRespond).toHaveBeenCalledTimes(1);
+    expect(onInputRespond).toHaveBeenCalledWith("d-fb-in", { value: "Tighten spacing" });
+    // One-shot lock prevents duplicate shortcut submission.
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(onInputRespond).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    const onEditorRespond = vi.fn();
+    const editorDialog = makeDialog({
+      requestId: "d-fb-ed",
+      method: "editor",
+      title: "Detailed feedback",
+    });
+    render(
+      <ApprovalCard
+        projection={approvalProjection({ dialogRequestId: "d-fb-ed" })}
+        dialogs={[editorDialog]}
+        connected
+        onRespondDialog={onEditorRespond}
+      />,
+    );
+    const editor = screen.getByTestId("approval-feedback");
+    fireEvent.change(editor, { target: { value: "Line 1\nLine 2" } });
+    // Plain Enter inside textarea does not submit.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onEditorRespond).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    expect(onEditorRespond).toHaveBeenCalledTimes(1);
+    expect(onEditorRespond).toHaveBeenCalledWith("d-fb-ed", { value: "Line 1\nLine 2" });
+
+    cleanup();
+    const offline = vi.fn();
+    render(
+      <ApprovalCard
+        projection={approvalProjection({ dialogRequestId: "d-fb-ed" })}
+        dialogs={[editorDialog]}
+        connected={false}
+        onRespondDialog={offline}
+      />,
+    );
+    fireEvent.keyDown(screen.getByTestId("approval-feedback"), { key: "Enter", metaKey: true });
+    expect(offline).not.toHaveBeenCalled();
+  });
 });

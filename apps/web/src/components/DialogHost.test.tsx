@@ -60,6 +60,7 @@ describe("DialogHost", () => {
     ]);
     const input = screen.getByTestId("dialog-input") as HTMLInputElement;
     expect(input.placeholder).toBe("your name");
+    expect(screen.getByRole("textbox", { name: "Name" })).toBe(input);
     fireEvent.change(input, { target: { value: "Andrés" } });
     fireEvent.click(screen.getByTestId("dialog-submit"));
     expect(onRespond).toHaveBeenCalledWith("d1", { value: "Andrés" });
@@ -71,6 +72,7 @@ describe("DialogHost", () => {
     ]);
     const editor = screen.getByTestId("dialog-editor") as HTMLTextAreaElement;
     expect(editor.value).toBe("line one\nline two");
+    expect(screen.getByRole("textbox", { name: "Edit" })).toBe(editor);
     fireEvent.change(editor, { target: { value: "changed" } });
     fireEvent.click(screen.getByTestId("dialog-submit"));
     expect(onRespond).toHaveBeenCalledWith("d1", { value: "changed" });
@@ -89,6 +91,89 @@ describe("DialogHost", () => {
     const yes = screen.getByTestId("dialog-confirm-yes") as HTMLButtonElement;
     expect(yes.disabled).toBe(true);
     fireEvent.click(yes);
+    expect(offline).not.toHaveBeenCalled();
+  });
+
+  it("renders a compact single-line idle status strip when no dialogs are pending", () => {
+    renderHost([dialog({ requestId: "d-done", status: "answered" })]);
+    const host = screen.getByTestId("dialog-host");
+    expect(host.getAttribute("data-state")).toBe("idle");
+    expect(host.classList.contains("dialogs-idle")).toBe(true);
+    expect(host.textContent).toContain("No pending dialogs.");
+    expect(screen.queryByTestId("dialog")).toBeNull();
+  });
+
+  it("elevates pending dialogs with method pills and primary/secondary/ghost button tiers", () => {
+    renderHost([
+      dialog({ requestId: "d-confirm", method: "confirm", title: "Confirm action" }),
+    ]);
+    const host = screen.getByTestId("dialog-host");
+    expect(host.getAttribute("data-state")).toBe("pending");
+    expect(host.classList.contains("dialogs-pending")).toBe(true);
+    expect(screen.getByTestId("dialog-method").textContent).toBe("confirm");
+    expect(screen.getByTestId("dialog-confirm-yes").classList.contains("primary-button")).toBe(true);
+    expect(screen.getByTestId("dialog-confirm-no").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("dialog-cancel").classList.contains("btn-ghost")).toBe(true);
+
+    cleanup();
+    renderHost([
+      dialog({
+        requestId: "d-select",
+        method: "select",
+        title: "Choose option",
+        options: ["First", "Second"],
+      }),
+    ]);
+    expect(screen.getByTestId("dialog-method").textContent).toBe("select");
+    expect(screen.getByTestId("dialog-option-0").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("dialog-cancel").classList.contains("btn-ghost")).toBe(true);
+
+    cleanup();
+    renderHost([
+      dialog({ requestId: "d-input", method: "input", title: "Enter label" }),
+    ]);
+    expect(screen.getByTestId("dialog-method").textContent).toBe("input");
+    expect(screen.getByTestId("dialog-submit").classList.contains("primary-button")).toBe(true);
+    expect(screen.getByTestId("dialog-cancel").classList.contains("btn-ghost")).toBe(true);
+  });
+
+  it("submits input and editor dialogs with Cmd+Enter and Ctrl+Enter while guarding plain Enter and offline/sent states", () => {
+    const onInputRespond = renderHost([
+      dialog({ requestId: "d-in", method: "input", title: "Branch name" }),
+    ]);
+    const input = screen.getByTestId("dialog-input");
+    fireEvent.change(input, { target: { value: "feature/test" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(onInputRespond).toHaveBeenCalledTimes(1);
+    expect(onInputRespond).toHaveBeenCalledWith("d-in", { value: "feature/test" });
+    // Second shortcut while sent is locked must not double-submit.
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(onInputRespond).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    const onEditorRespond = renderHost([
+      dialog({ requestId: "d-ed", method: "editor", title: "Notes", prefill: "hello" }),
+    ]);
+    const editor = screen.getByTestId("dialog-editor");
+    // Plain Enter inside textarea must not submit.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onEditorRespond).not.toHaveBeenCalled();
+
+    fireEvent.change(editor, { target: { value: "updated notes" } });
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    expect(onEditorRespond).toHaveBeenCalledTimes(1);
+    expect(onEditorRespond).toHaveBeenCalledWith("d-ed", { value: "updated notes" });
+
+    cleanup();
+    const offline = vi.fn();
+    render(
+      <DialogHost
+        connected={false}
+        dialogs={[dialog({ requestId: "d-off", method: "editor", title: "Offline", prefill: "x" })]}
+        onRespond={offline}
+      />,
+    );
+    fireEvent.keyDown(screen.getByTestId("dialog-editor"), { key: "Enter", metaKey: true });
     expect(offline).not.toHaveBeenCalled();
   });
 });
