@@ -866,6 +866,22 @@ export class RunsRepository {
     return result.rows.map(mapRunRow);
   }
 
+  async listDisconnectedRuns(
+    limit: number = 100,
+    queryable: Queryable = this.pool,
+  ): Promise<RunRecord[]> {
+    const result = await queryable.query<RunRow>(
+      `SELECT * FROM runs
+       WHERE status = 'disconnected'
+         AND ended_at IS NULL
+         AND runner_connection_id IS NULL
+       ORDER BY COALESCE(runner_disconnected_at, updated_at) ASC
+       LIMIT $1`,
+      [limit],
+    );
+    return result.rows.map(mapRunRow);
+  }
+
   async markRunnerConnected(
     runId: string,
     connectionId: string,
