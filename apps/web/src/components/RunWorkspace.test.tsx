@@ -176,7 +176,6 @@ describe("RunWorkspace dashboard layout", () => {
           selectedChoice: null,
           approved: null,
           toolCallId: "t-2",
-          dialogRequestId: null,
           createdAt: "2026-12-20T00:00:00.000Z",
           updatedAt: "2026-12-20T00:00:00.000Z",
         },
