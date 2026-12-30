@@ -21,7 +21,7 @@ async function copyToClipboard(value: string): Promise<boolean> {
       await navigator.clipboard.writeText(value);
       return true;
     } catch {
-      return false;
+      // Fall through to legacy execCommand copy fallback when available.
     }
   }
 
@@ -29,6 +29,8 @@ async function copyToClipboard(value: string): Promise<boolean> {
     return false;
   }
 
+  const previousActive =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const textarea = document.createElement("textarea");
   textarea.value = value;
   textarea.setAttribute("readonly", "");
@@ -39,6 +41,7 @@ async function copyToClipboard(value: string): Promise<boolean> {
   document.body.appendChild(textarea);
 
   try {
+    textarea.focus({ preventScroll: true });
     textarea.select();
     textarea.setSelectionRange(0, value.length);
     return document.execCommand("copy");
@@ -46,6 +49,7 @@ async function copyToClipboard(value: string): Promise<boolean> {
     return false;
   } finally {
     textarea.remove();
+    previousActive?.focus({ preventScroll: true });
   }
 }
 

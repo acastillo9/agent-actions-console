@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type {
   DialogResponse,
   PublicationSnapshot,
@@ -75,6 +75,27 @@ export function RunWorkspace({
 }: RunWorkspaceProps): ReactElement {
   const connected = state.connection.status === "connected";
   const [activeTab, setActiveTab] = useState<WorkflowTab>("artifacts");
+  const appRef = useRef<HTMLDivElement | null>(null);
+  const commandBarRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const appEl = appRef.current;
+    const barEl = commandBarRef.current;
+    if (!appEl || !barEl) return;
+
+    const syncBarHeight = (): void => {
+      const height = Math.ceil(barEl.getBoundingClientRect().height);
+      if (height > 0) {
+        appEl.style.setProperty("--workspace-bar-height", `${height}px`);
+      }
+    };
+
+    syncBarHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncBarHeight());
+    observer.observe(barEl);
+    return () => observer.disconnect();
+  }, []);
 
   const handleSend = useCallback(
     (message: string, mode: ComposerMode): boolean => {
@@ -155,11 +176,12 @@ export function RunWorkspace({
 
   return (
     <div
+      ref={appRef}
       className="app workspace-app"
       data-testid="app"
       data-socket-ready={socketReady ? "true" : "false"}
     >
-      <header className="workspace-command-bar">
+      <header ref={commandBarRef} className="workspace-command-bar">
         <div className="workspace-command-bar-inner">
           <div className="workspace-bar-left">
             {commandBarLeft ? (

@@ -140,6 +140,39 @@ describe("CopyButton", () => {
     expect(document.querySelector("textarea")).toBeNull();
   });
 
+  it("falls back to document.execCommand when navigator.clipboard.writeText rejects and restores focus", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error("clipboard permission denied");
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      writable: true,
+      value: { writeText },
+    });
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: execCommand,
+    });
+
+    render(<CopyButton value="recovered-id" label="Copy ID" testId="copy-recover" />);
+    const button = screen.getByTestId("copy-recover");
+    button.focus();
+    expect(document.activeElement).toBe(button);
+
+    await act(async () => {
+      fireEvent.click(button);
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith("recovered-id");
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(button.getAttribute("data-copied")).toBe("true");
+    expect(document.activeElement).toBe(button);
+    expect(document.querySelector("textarea")).toBeNull();
+  });
+
   it("handles rejected clipboard write and failed fallback gracefully without entering copied state", async () => {
     const writeText = vi.fn(async () => {
       throw new Error("clipboard permission denied");
@@ -148,6 +181,11 @@ describe("CopyButton", () => {
       configurable: true,
       writable: true,
       value: { writeText },
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => false),
     });
 
     const { rerender } = render(
@@ -164,7 +202,7 @@ describe("CopyButton", () => {
     expect(button.getAttribute("data-copied")).toBe("false");
     expect(button.getAttribute("aria-label")).toBe("Copy ID");
 
-    // Also test unavailable clipboard + failing execCommand
+    // Also test unavailable clipboard + unavailable execCommand
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       writable: true,
@@ -173,7 +211,7 @@ describe("CopyButton", () => {
     Object.defineProperty(document, "execCommand", {
       configurable: true,
       writable: true,
-      value: vi.fn(() => false),
+      value: undefined,
     });
     rerender(<CopyButton value="other-id" label="Copy ID" testId="copy-fail" />);
 

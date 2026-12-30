@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RunWorkspace } from "./RunWorkspace";
 import { RunStore } from "../state/run";
@@ -276,5 +276,69 @@ describe("RunWorkspace dashboard layout", () => {
     expect(screen.getByTestId("custom-alert")).toBeTruthy();
     expect(screen.getByTestId("theme-toggle")).toBeTruthy();
     expect(container.querySelector(".workspace-bar-divider")).not.toBeNull();
+  });
+
+  it("syncs --workspace-bar-height from the sticky command bar height via ResizeObserver", () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    let observedCallback: ResizeObserverCallback | null = null;
+    const disconnect = vi.fn();
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observedCallback = cb;
+      }
+      observe(): void {
+        // Triggered below by test
+      }
+      unobserve(): void {
+        // No-op
+      }
+      disconnect(): void {
+        disconnect();
+      }
+    }
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const store = new RunStore();
+      const state = {
+        ...store.getSnapshot(),
+        runId: "run-4",
+        connection: { status: "connected" as const, clients: 1 },
+      };
+
+      const { container, unmount } = render(
+        <RunWorkspace
+          store={store}
+          state={state}
+          sendCommand={vi.fn(() => true)}
+          socketReady
+        />,
+      );
+
+      const appEl = screen.getByTestId("app");
+      const headerEl = container.querySelector("header.workspace-command-bar") as HTMLElement;
+      expect(headerEl).not.toBeNull();
+      vi.spyOn(headerEl, "getBoundingClientRect").mockReturnValue({
+        width: 1200,
+        height: 104.2,
+        top: 0,
+        left: 0,
+        right: 1200,
+        bottom: 104.2,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      act(() => {
+        observedCallback?.([], {} as ResizeObserver);
+      });
+
+      expect(appEl.style.getPropertyValue("--workspace-bar-height")).toBe("105px");
+      unmount();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
   });
 });

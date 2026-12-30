@@ -109,6 +109,9 @@
   letter-spacing: -0.018em;
   color: var(--text-primary);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .workspace-local-pill {
@@ -144,6 +147,8 @@
   font-family: var(--font-mono);
   font-size: 0.72rem;
   line-height: 1.25;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .workspace-source-chip {
@@ -891,6 +896,7 @@
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--surface-subtle);
+  flex-wrap: wrap;
 }
 
 .capability-row-available {
@@ -982,6 +988,10 @@
 }
 
 @media (max-width: 600px) {
+  .workspace-command-bar {
+    position: static;
+  }
+
   .workspace-command-bar-inner,
   .workspace-command-bar-alert {
     padding-left: var(--space-2);
