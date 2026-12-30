@@ -463,4 +463,366 @@ describe("FinishCard", () => {
       value: "Push branch and create pull request",
     });
   });
+
+  it("renders structured option availability pills, 2-column candidate metadata with sibling CopyButtons, protected-path callout, file status badges, and verification pills", () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const projection = finishProjection({
+      approvals: [pendingFinishApproval("finish-rich")],
+      finish: {
+        environment: "detached_ci",
+        options: [
+          { id: "push_pr", label: "Push branch and create pull request", available: true },
+          { id: "keep_branch", label: "Keep branch (no push)", available: true },
+          { id: "merge_local", label: "Merge locally (explicit)", available: false, reason: "detached CI" },
+        ],
+      },
+    });
+    projection.verifications = [
+      {
+        id: "v-pass",
+        command: "pnpm test",
+        suite: "unit",
+        outcome: "passed",
+        evidence: "12 passed",
+        source: "observed",
+        independentlyVerified: true,
+        timestamp: "2026-12-21T00:00:00.000Z",
+      },
+      {
+        id: "v-fail",
+        command: "pnpm lint",
+        suite: null,
+        outcome: "failed",
+        evidence: "1 error",
+        source: "reported",
+        independentlyVerified: false,
+        timestamp: "2026-12-21T00:01:00.000Z",
+      },
+    ];
+    const dialog = makeDialog({
+      requestId: "finish-rich",
+      method: "select",
+      title: "Finish approval",
+      options: ["Push branch and create pull request", "Keep branch (no push)"],
+    });
+    const publication = {
+      requestId: "00000000-0000-4000-8000-000000000020",
+      runId: "00000000-0000-4000-8000-000000000001",
+      repository: { owner: "acme", name: "target", id: 42 },
+      state: "awaiting_approval" as const,
+      publishable: true,
+      issues: [],
+      candidateHash: "c".repeat(64),
+      idempotencyKey: "e".repeat(64),
+      approval: null,
+      artifact: {
+        name: "candidate.bundle" as const,
+        bytes: 4096,
+        sha256: "f".repeat(64),
+      },
+      receipt: null,
+      failure: null,
+      externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:00.000Z",
+      candidate: {
+        schemaVersion: 1 as const,
+        runId: "00000000-0000-4000-8000-000000000001",
+        repository: { owner: "acme", name: "target", id: 42 },
+        baseRef: "refs/heads/main",
+        baseSha: "a".repeat(40),
+        branch: "feature/aac-ui-gates-publication",
+        headSha: "b".repeat(40),
+        cleanTree: false,
+        protectedPaths: [".github/workflows/deploy.yml"],
+        diff: {
+          files: [
+            { path: "src/added.ts", status: "A" as const, additions: 10, deletions: 0 },
+            { path: "src/mod.ts", status: "M" as const, additions: 4, deletions: 2 },
+            { path: "src/old.ts", status: "D" as const, additions: 0, deletions: 5 },
+            { path: "src/link.ts", status: "T" as const, additions: null, deletions: null },
+          ],
+          fileCount: 4,
+          additions: 14,
+          deletions: 7,
+          preview: "diff --git a/src/added.ts b/src/added.ts\n+export const x = 1;",
+          previewTruncated: true,
+        },
+        capturedAt: "2026-12-21T00:00:00.000Z",
+      },
+    };
+
+    const { container } = render(
+      <FinishCard
+        projection={projection}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+        onSendPrompt={vi.fn(() => true)}
+        publication={publication}
+      />,
+    );
+
+    expect(container.querySelector("img")).toBeNull();
+    // Option availability pills
+    expect(
+      screen.getByTestId("finish-option-push_pr").querySelector(".badge-success"),
+    ).not.toBeNull();
+    expect(
+      screen.getByTestId("finish-option-merge_local").querySelector(".badge-success"),
+    ).toBeNull();
+
+    // Candidate metadata grid + sibling CopyButtons
+    const branchCell = screen.getByTestId("publication-preview-branch");
+    const copyBranch = screen.getByTestId("copy-publication-branch");
+    expect(branchCell.querySelector("code")?.contains(copyBranch)).toBe(false);
+    fireEvent.click(copyBranch);
+    expect(writeText).toHaveBeenCalledWith("feature/aac-ui-gates-publication");
+
+    const headCell = screen.getByTestId("publication-preview-head");
+    const copyHead = screen.getByTestId("copy-publication-head");
+    expect(headCell.querySelector("code")?.contains(copyHead)).toBe(false);
+    fireEvent.click(copyHead);
+    expect(writeText).toHaveBeenCalledWith("b".repeat(40));
+
+    // Clean worktree crimson pill when cleanTree === false
+    const cleanPill = screen.getByTestId("publication-preview-clean-pill");
+    expect(cleanPill.classList.contains("badge-danger")).toBe(true);
+    expect(cleanPill.textContent).toContain("no");
+
+    // Protected paths crimson danger callout
+    const protectedBox = screen.getByTestId("publication-preview-protected");
+    expect(protectedBox.classList.contains("publication-protected-alert")).toBe(true);
+    expect(protectedBox.textContent).toContain(".github/workflows/deploy.yml");
+
+    // Diff stat pills preserve +N / -N text contract
+    const diffSummary = screen.getByTestId("publication-preview-diff-summary");
+    expect(diffSummary.textContent).toContain("+14 / -7");
+    expect(diffSummary.textContent).toContain("4 file(s)");
+    expect(diffSummary.textContent).toContain("preview truncated");
+    expect(diffSummary.querySelector(".badge-success")?.textContent).toBe("+14");
+    expect(diffSummary.querySelector(".badge-danger")?.textContent).toBe("-7");
+
+    // Colored A/M/D/T file badges
+    const filesList = screen.getByTestId("publication-preview-files");
+    expect(filesList.querySelector('[data-file-status="A"]')?.textContent).toBe("A");
+    expect(filesList.querySelector('[data-file-status="M"]')?.textContent).toBe("M");
+    expect(filesList.querySelector('[data-file-status="D"]')?.textContent).toBe("D");
+    expect(filesList.querySelector('[data-file-status="T"]')?.textContent).toBe("T");
+
+    // Verification evidence pills
+    const verificationBox = screen.getByTestId("publication-preview-verification");
+    expect(
+      verificationBox.querySelector('[data-verification-outcome="passed"]')?.classList.contains(
+        "badge-success",
+      ),
+    ).toBe(true);
+    expect(
+      verificationBox.querySelector('[data-verification-outcome="failed"]')?.classList.contains(
+        "badge-danger",
+      ),
+    ).toBe(true);
+
+    // Bundle metadata badge
+    const bundle = screen.getByTestId("publication-preview-bundle");
+    expect(bundle.textContent).toContain("4096 bytes");
+    expect(bundle.textContent).toContain("f".repeat(16));
+
+    // Action button hierarchy + exact choice text preserved
+    const pushBtn = screen.getByTestId("finish-choice-0");
+    const keepBtn = screen.getByTestId("finish-choice-1");
+    const cancelBtn = screen.getByTestId("finish-cancel");
+    expect(pushBtn.textContent).toBe("Push branch and create pull request");
+    expect(pushBtn.classList.contains("primary-button")).toBe(true);
+    expect(keepBtn.classList.contains("btn-secondary")).toBe(true);
+    expect(cancelBtn.classList.contains("btn-ghost")).toBe(true);
+  });
+
+  it("syntax-tints diff preview purely as React text nodes with zero HTML or script injection", () => {
+    const projection = finishProjection({
+      approvals: [pendingFinishApproval("finish-diff")],
+      finish: {
+        environment: "detached_ci",
+        options: [
+          { id: "push_pr", label: "Push branch and create pull request", available: true },
+          { id: "keep_branch", label: "Keep branch (no push)", available: true },
+        ],
+      },
+    });
+    const diffText = [
+      "diff --git a/app.tsx b/app.tsx",
+      "index 1234567..89abcdef 100644",
+      "--- a/app.tsx",
+      "+++ b/app.tsx",
+      "@@ -1,3 +1,3 @@",
+      " const safe = true;",
+      '-const oldVal = "<script>alert(1)</script>";',
+      '+const newVal = "<img src=x onerror=alert(1)>";',
+    ].join("\n");
+    const publication = {
+      requestId: "00000000-0000-4000-8000-000000000021",
+      runId: "00000000-0000-4000-8000-000000000001",
+      repository: { owner: "acme", name: "target", id: 42 },
+      state: "awaiting_approval" as const,
+      publishable: true,
+      issues: [],
+      candidateHash: "d".repeat(64),
+      idempotencyKey: "e".repeat(64),
+      approval: null,
+      artifact: null,
+      receipt: null,
+      failure: null,
+      externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:00.000Z",
+      candidate: {
+        schemaVersion: 1 as const,
+        runId: "00000000-0000-4000-8000-000000000001",
+        repository: { owner: "acme", name: "target", id: 42 },
+        baseRef: "refs/heads/main",
+        baseSha: "a".repeat(40),
+        branch: "feature/safe-diff",
+        headSha: "b".repeat(40),
+        cleanTree: true,
+        protectedPaths: [],
+        diff: {
+          files: [{ path: "app.tsx", status: "M" as const, additions: 1, deletions: 1 }],
+          fileCount: 1,
+          additions: 1,
+          deletions: 1,
+          preview: diffText,
+          previewTruncated: false,
+        },
+        capturedAt: "2026-12-21T00:00:00.000Z",
+      },
+    };
+
+    render(
+      <FinishCard
+        projection={projection}
+        dialogs={[]}
+        connected
+        onRespondDialog={vi.fn()}
+        onSendPrompt={vi.fn(() => true)}
+        publication={publication}
+      />,
+    );
+
+    const diffEl = screen.getByTestId("publication-diff-preview");
+    expect(diffEl.querySelector("img")).toBeNull();
+    expect(diffEl.querySelector("script")).toBeNull();
+    expect(diffEl.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(diffEl.textContent).toContain("<script>alert(1)</script>");
+
+    const lineKinds = Array.from(diffEl.querySelectorAll("[data-diff-line]")).map((el) =>
+      el.getAttribute("data-diff-line"),
+    );
+    expect(lineKinds).toEqual([
+      "header", // diff --git
+      "header", // index
+      "header", // --- a/app.tsx (must NOT be del)
+      "header", // +++ b/app.tsx (must NOT be add)
+      "hunk", // @@ -1,3 +1,3 @@
+      "context", // const safe = true;
+      "del", // -const oldVal...
+      "add", // +const newVal...
+    ]);
+
+    // Clean worktree emerald pill when cleanTree === true
+    expect(screen.getByTestId("publication-preview-clean-pill").classList.contains("badge-success")).toBe(
+      true,
+    );
+  });
+
+  it("renders an emerald Verified PR Receipt banner with strict https:// link enforcement", () => {
+    const projection = finishProjection({
+      currentPhase: "complete",
+      finish: {
+        selectedOption: "push_pr",
+        selectedChoice: "Push branch and create pull request",
+        approved: true,
+        source: "observed",
+        branch: "feature/verified",
+        commit: "b".repeat(40),
+        pullRequest: { url: "https://github.com/acme/target/pull/99", verified: true },
+      },
+    });
+    const basePublication = {
+      requestId: "00000000-0000-4000-8000-000000000022",
+      runId: "00000000-0000-4000-8000-000000000001",
+      repository: { owner: "acme", name: "target", id: 42 },
+      state: "verified" as const,
+      publishable: true,
+      issues: [],
+      candidateHash: "d".repeat(64),
+      idempotencyKey: "e".repeat(64),
+      approval: null,
+      artifact: null,
+      candidate: null,
+      failure: null,
+      externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:00.000Z",
+      receipt: {
+        receiptId: "00000000-0000-4000-8000-000000000099",
+        requestId: "00000000-0000-4000-8000-000000000022",
+        runId: "00000000-0000-4000-8000-000000000001",
+        repository: { owner: "acme", name: "target", id: 42 },
+        baseRef: "refs/heads/main",
+        baseSha: "a".repeat(40),
+        branch: "feature/verified",
+        headSha: "b".repeat(40),
+        candidateHash: "d".repeat(64),
+        idempotencyKey: "e".repeat(64),
+        prNumber: 99,
+        prUrl: "https://github.com/acme/target/pull/99",
+        prState: "open" as const,
+        verificationSource: "github_api" as const,
+        verifiedAt: "2026-12-21T00:02:00.000Z",
+      },
+    };
+
+    const { rerender } = render(
+      <FinishCard
+        projection={projection}
+        dialogs={[]}
+        connected
+        onRespondDialog={vi.fn()}
+        onSendPrompt={vi.fn(() => true)}
+        publication={basePublication}
+      />,
+    );
+
+    const receipt = screen.getByTestId("publication-preview-receipt");
+    expect(receipt.classList.contains("publication-receipt-banner")).toBe(true);
+    const link = receipt.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("https://github.com/acme/target/pull/99");
+    expect(link?.getAttribute("rel")).toContain("noopener");
+    expect(screen.getByTestId("finish-pr-source").classList.contains("badge-success")).toBe(true);
+
+    rerender(
+      <FinishCard
+        projection={projection}
+        dialogs={[]}
+        connected
+        onRespondDialog={vi.fn()}
+        onSendPrompt={vi.fn(() => true)}
+        publication={{
+          ...basePublication,
+          receipt: {
+            ...basePublication.receipt,
+            prUrl: "javascript:alert(1)",
+          },
+        }}
+      />,
+    );
+    const unsafeReceipt = screen.getByTestId("publication-preview-receipt");
+    expect(unsafeReceipt.querySelector("a")).toBeNull();
+    expect(unsafeReceipt.textContent).toContain("javascript:alert(1)");
+  });
 });
