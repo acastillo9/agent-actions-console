@@ -64,6 +64,7 @@ function isTerminalStatus(status: string): boolean {
 export class OrchestrationService {
   private readonly now: () => number;
   private readonly locks = new Map<string, Promise<void>>();
+  private readonly sentCommandsByConnection = new WeakMap<RunnerConnection, Set<string>>();
 
   constructor(private readonly deps: OrchestrationServiceDeps) {
     this.now = deps.now ?? Date.now;
@@ -125,7 +126,7 @@ export class OrchestrationService {
 
   async sendPolicyToRunner(runId: string): Promise<boolean> {
     const connection = this.deps.registry.getRunner(runId);
-    if (!connection) return false;
+    if (!connection || connection.readyForCommands === false) return false;
     const policy = await this.runnerPolicyFor(runId);
     return connection.send({
       protocolVersion: PROTOCOL_VERSION,
@@ -157,11 +158,8 @@ export class OrchestrationService {
         RELAY_LIMITS.maxCommandsPerReconnect,
       );
       for (const command of unfinished) {
-        const sent = connection.send({
-          protocolVersion: PROTOCOL_VERSION,
-          type: "runner_command",
-          command: command.request,
-        });
+        if (this.hasSentCommand(connection, command.commandId)) continue;
+        const sent = this.sendCommand(connection, command.request);
         if (!sent) break;
         await this.deps.commands.markDelivered(runId, command.commandId).catch(() => undefined);
       }
@@ -187,10 +185,17 @@ export class OrchestrationService {
 
   async reconcileRun(runId: string): Promise<void> {
     await this.withRunLock(runId, async () => {
+      const candidate = this.deps.registry.getRunner(runId) ?? null;
+      if (candidate !== null && candidate.readyForCommands === false) {
+        // Runner registration is still in progress; onRunnerRegistered owns
+        // initial bootstrap command creation and single delivery after
+        // runner_registered + runner_policy are sent.
+        return;
+      }
       await this.reconcileBootstrapLocked(runId, {
         createCommands: true,
-        allowSend: true,
-        connection: this.deps.registry.getRunner(runId) ?? null,
+        allowSend: candidate !== null,
+        connection: candidate,
       });
       await this.refreshFactoryStateLocked(runId);
     });
@@ -536,7 +541,8 @@ export class OrchestrationService {
       if (
         options.allowSend &&
         currentStart?.state === "pending" &&
-        options.connection !== null
+        options.connection !== null &&
+        !this.hasSentCommand(options.connection, startId)
       ) {
         const sent = this.sendCommand(options.connection, currentStart.request);
         if (sent) {
@@ -599,7 +605,8 @@ export class OrchestrationService {
     if (
       options.allowSend &&
       promptCommand.state === "pending" &&
-      options.connection !== null
+      options.connection !== null &&
+      !this.hasSentCommand(options.connection, promptId)
     ) {
       const sent = this.sendCommand(options.connection, promptCommand.request);
       if (sent) {
@@ -615,12 +622,25 @@ export class OrchestrationService {
     });
   }
 
+  private hasSentCommand(connection: RunnerConnection, commandId: string): boolean {
+    return this.sentCommandsByConnection.get(connection)?.has(commandId) ?? false;
+  }
+
   private sendCommand(connection: RunnerConnection, command: BrowserCommand): boolean {
-    return connection.send({
+    const sent = connection.send({
       protocolVersion: PROTOCOL_VERSION,
       type: "runner_command",
       command,
     });
+    if (sent) {
+      let delivered = this.sentCommandsByConnection.get(connection);
+      if (!delivered) {
+        delivered = new Set<string>();
+        this.sentCommandsByConnection.set(connection, delivered);
+      }
+      delivered.add(command.commandId);
+    }
+    return sent;
   }
 
   private async updateBootstrapStateLocked(
