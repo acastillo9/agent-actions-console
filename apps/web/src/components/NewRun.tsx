@@ -1,4 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from "react";
 import {
   getSupportedThinkingLevels,
   isThinkingLevel,
@@ -9,11 +16,13 @@ import {
   dispatchRun,
   type SessionRepositoryRole,
 } from "../api/runs";
+import { Play } from "./Icons";
 
 export interface NewRunProps {
   repositories: SessionRepositoryRole[];
   allowedModels?: string[];
   onCreated?: (runId: string) => void;
+  onClose?: () => void;
 }
 
 const DEFAULT_MODELS = ["kimi-k3.1-pro"];
@@ -25,7 +34,12 @@ function newIdempotencyKey(): string {
   return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) {
+export function NewRun({
+  repositories,
+  allowedModels,
+  onCreated,
+  onClose,
+}: NewRunProps): ReactElement | null {
   const adminRepos = repositories.filter((repo) => repo.role === "admin");
   const models =
     allowedModels !== undefined && allowedModels.length > 0 ? allowedModels : DEFAULT_MODELS;
@@ -44,6 +58,7 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (adminRepos.length === 0) return;
@@ -67,9 +82,13 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
 
   if (adminRepos.length === 0) return null;
 
-  const submit = async (event: FormEvent): Promise<void> => {
-    event.preventDefault();
-    if (busy || repository.length === 0 || objective.trim().length === 0) return;
+  const canSubmit = !busy && repository.length > 0 && objective.trim().length > 0;
+
+  const executeDispatch = async (): Promise<void> => {
+    if (submittingRef.current || busy || repository.length === 0 || objective.trim().length === 0) {
+      return;
+    }
+    submittingRef.current = true;
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -102,143 +121,208 @@ export function NewRun({ repositories, allowedModels, onCreated }: NewRunProps) 
         setError(caught instanceof Error ? caught.message : "Unable to dispatch run");
       }
     } finally {
+      submittingRef.current = false;
       setBusy(false);
+    }
+  };
+
+  const handleSubmit = (event: FormEvent): void => {
+    event.preventDefault();
+    void executeDispatch();
+  };
+
+  const handleObjectiveKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void executeDispatch();
     }
   };
 
   return (
     <section className="panel new-run-panel" aria-label="Dispatch run" data-testid="new-run-panel">
-      <h2>Dispatch trusted workflow</h2>
-      <p className="muted">
-        Browser dispatch uses a least-privilege GitHub App to start the one reviewed workflow on an
-        allowlisted repository/ref. Inputs are validated; no shell, arbitrary workflow, or YAML is
-        accepted.
-      </p>
-      <form className="new-run-form" onSubmit={(event) => void submit(event)}>
-        <label htmlFor="new-run-repository">Repository</label>
-        <select
-          id="new-run-repository"
-          data-testid="new-run-repository"
-          value={repository}
-          onChange={(event) => setRepository(event.target.value)}
-          disabled={busy}
-        >
-          {adminRepos.map((repo) => {
-            const value = `${repo.owner}/${repo.name}`;
-            return (
-              <option key={value} value={value}>
-                {value}
-              </option>
-            );
-          })}
-        </select>
-        <label htmlFor="new-run-ref">Target ref</label>
-        <input
-          id="new-run-ref"
-          data-testid="new-run-ref"
-          value={targetRef}
-          onChange={(event) => setTargetRef(event.target.value)}
-          disabled={busy}
-          maxLength={200}
-        />
-        <label htmlFor="new-run-objective">Objective</label>
-        <textarea
-          id="new-run-objective"
-          data-testid="new-run-objective"
-          value={objective}
-          onChange={(event) => setObjective(event.target.value)}
-          disabled={busy}
-          rows={3}
-          maxLength={16000}
-        />
-        <label htmlFor="new-run-model">Model</label>
-        <select
-          id="new-run-model"
-          data-testid="new-run-model"
-          value={model}
-          onChange={(event) => setModel(event.target.value)}
-          disabled={busy}
-        >
-          {models.map((candidate) => (
-            <option key={candidate} value={candidate}>
-              {candidate}
-            </option>
-          ))}
-        </select>
-        <label htmlFor="new-run-effort">Effort</label>
-        <select
-          id="new-run-effort"
-          data-testid="new-run-effort"
-          value={thinkingLevel}
-          onChange={(event) => {
-            const value = event.target.value;
-            setThinkingLevel(isThinkingLevel(value) ? value : "");
-          }}
-          disabled={busy}
-        >
-          <option value="">default (model default)</option>
-          {supportedEfforts.map((level) => (
-            <option key={level} value={level}>
-              {level}
-            </option>
-          ))}
-        </select>
-        <label htmlFor="new-run-mode">Execution mode</label>
-        <select
-          id="new-run-mode"
-          data-testid="new-run-mode"
-          value={executionMode}
-          onChange={(event) => setExecutionMode(event.target.value === "subagent" ? "subagent" : "inline")}
-          disabled={busy}
-        >
-          <option value="inline">inline</option>
-          <option value="subagent">subagent</option>
-        </select>
-        <label htmlFor="new-run-start-mode">Start mode</label>
-        <select
-          id="new-run-start-mode"
-          data-testid="new-run-start-mode"
-          value={startMode}
-          onChange={(event) =>
-            setStartMode(event.target.value === "automatic" ? "automatic" : "manual")
-          }
-          disabled={busy}
-        >
-          <option value="manual">manual (browser Start/Prompt)</option>
-          <option value="automatic">automatic (host bootstrap once)</option>
-        </select>
-        <label htmlFor="new-run-policy">Supervision policy</label>
-        <select
-          id="new-run-policy"
-          data-testid="new-run-policy"
-          value={supervisionPolicy}
-          onChange={(event) =>
-            setSupervisionPolicy(
-              event.target.value === "factory_v1" ? "factory_v1" : "legacy",
-            )
-          }
-          disabled={busy}
-        >
-          <option value="legacy">legacy (normal completion)</option>
-          <option value="factory_v1">factory_v1 (host completion gates)</option>
-        </select>
+      <div className="new-run-header">
+        <div className="new-run-heading">
+          <h2>Dispatch trusted workflow</h2>
+          <p className="muted new-run-description">
+            Uses a least-privilege GitHub App to start the reviewed workflow on an allowlisted
+            repository and ref. Inputs are validated; no shell or arbitrary YAML is accepted.
+          </p>
+        </div>
+        {onClose ? (
+          <button
+            type="button"
+            className="btn-ghost new-run-close"
+            data-testid="new-run-close"
+            onClick={onClose}
+          >
+            Close
+          </button>
+        ) : null}
+      </div>
+
+      <form className="new-run-form new-run-grid" onSubmit={handleSubmit}>
+        <div className="new-run-row new-run-row-2">
+          <div className="new-run-field">
+            <label htmlFor="new-run-repository">Repository</label>
+            <select
+              id="new-run-repository"
+              data-testid="new-run-repository"
+              value={repository}
+              onChange={(event) => setRepository(event.target.value)}
+              disabled={busy}
+            >
+              {adminRepos.map((repo) => {
+                const value = `${repo.owner}/${repo.name}`;
+                return (
+                  <option key={value} value={value}>
+                    {value}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <div className="new-run-field">
+            <label htmlFor="new-run-ref">Target ref</label>
+            <input
+              id="new-run-ref"
+              data-testid="new-run-ref"
+              value={targetRef}
+              onChange={(event) => setTargetRef(event.target.value)}
+              disabled={busy}
+              maxLength={200}
+            />
+          </div>
+        </div>
+
+        <div className="new-run-row new-run-row-3">
+          <div className="new-run-field">
+            <label htmlFor="new-run-model">Model</label>
+            <select
+              id="new-run-model"
+              data-testid="new-run-model"
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+              disabled={busy}
+            >
+              {models.map((candidate) => (
+                <option key={candidate} value={candidate}>
+                  {candidate}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="new-run-field">
+            <label htmlFor="new-run-effort">Effort</label>
+            <select
+              id="new-run-effort"
+              data-testid="new-run-effort"
+              value={thinkingLevel}
+              onChange={(event) => {
+                const value = event.target.value;
+                setThinkingLevel(isThinkingLevel(value) ? value : "");
+              }}
+              disabled={busy}
+            >
+              <option value="">default (model default)</option>
+              {supportedEfforts.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="new-run-field">
+            <label htmlFor="new-run-mode">Execution mode</label>
+            <select
+              id="new-run-mode"
+              data-testid="new-run-mode"
+              value={executionMode}
+              onChange={(event) =>
+                setExecutionMode(event.target.value === "subagent" ? "subagent" : "inline")
+              }
+              disabled={busy}
+            >
+              <option value="inline">inline</option>
+              <option value="subagent">subagent</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="new-run-row new-run-row-full">
+          <div className="new-run-field">
+            <label htmlFor="new-run-objective">Objective</label>
+            <textarea
+              id="new-run-objective"
+              data-testid="new-run-objective"
+              value={objective}
+              onChange={(event) => setObjective(event.target.value)}
+              onKeyDown={handleObjectiveKeyDown}
+              disabled={busy}
+              rows={3}
+              maxLength={16000}
+              placeholder="Describe the objective for the agent run…"
+            />
+          </div>
+        </div>
+
+        <div className="new-run-row new-run-row-2">
+          <div className="new-run-field">
+            <label htmlFor="new-run-start-mode">Start mode</label>
+            <select
+              id="new-run-start-mode"
+              data-testid="new-run-start-mode"
+              value={startMode}
+              onChange={(event) =>
+                setStartMode(event.target.value === "automatic" ? "automatic" : "manual")
+              }
+              disabled={busy}
+            >
+              <option value="manual">manual (browser Start/Prompt)</option>
+              <option value="automatic">automatic (host bootstrap once)</option>
+            </select>
+          </div>
+          <div className="new-run-field">
+            <label htmlFor="new-run-policy">Supervision policy</label>
+            <select
+              id="new-run-policy"
+              data-testid="new-run-policy"
+              value={supervisionPolicy}
+              onChange={(event) =>
+                setSupervisionPolicy(
+                  event.target.value === "factory_v1" ? "factory_v1" : "legacy",
+                )
+              }
+              disabled={busy}
+            >
+              <option value="legacy">legacy (normal completion)</option>
+              <option value="factory_v1">factory_v1 (host completion gates)</option>
+            </select>
+          </div>
+        </div>
+
         {error ? (
-          <p className="error" role="alert" data-testid="new-run-error">
+          <p className="error new-run-feedback" role="alert" data-testid="new-run-error">
             {error}
           </p>
         ) : null}
         {status ? (
-          <p className="muted" data-testid="new-run-status">
+          <p className="muted new-run-feedback" data-testid="new-run-status">
             {status}
           </p>
         ) : null}
-        <button
-          type="submit"
-          data-testid="new-run-submit"
-          disabled={busy || repository.length === 0 || objective.trim().length === 0}
-        >
-          {busy ? "Dispatching…" : "Dispatch run"}
-        </button>
+
+        <div className="new-run-footer">
+          <span className="hint new-run-shortcut">Press Cmd/Ctrl+Enter in Objective to dispatch</span>
+          <button
+            type="submit"
+            className="btn-primary new-run-submit"
+            data-testid="new-run-submit"
+            disabled={!canSubmit}
+          >
+            <Play size={14} />
+            <span>{busy ? "Dispatching…" : "Dispatch run"}</span>
+          </button>
+        </div>
       </form>
     </section>
   );
