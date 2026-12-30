@@ -554,6 +554,59 @@ describe("automatic factory bootstrap and durable orchestration", () => {
     expect(fourth.values.some((frame) => frame.type === "runner_command")).toBe(false);
   });
 
+  it("never duplicates bootstrap start or sends commands before registration completes under concurrent reconciliation", async () => {
+    const ctx = await startServer({ heartbeatIntervalMs: 25 });
+    for (let i = 0; i < 4; i += 1) {
+      const runId = await createPendingRun(ctx, {
+        startMode: "automatic",
+        supervisionPolicy: "factory_v1",
+        githubRunId: 1200 + i,
+      });
+      const ws = await openSocket(ctx.runnerWsUrl, { Authorization: `Bearer ${RUNNER_TOKEN}` });
+      const runner = new SocketCollector<ControlToRunnerFrame>(ws) as RunnerClient;
+      runner.runId = "";
+      cleanups.push(() => runner.close());
+
+      // Fire aggressive maintenance reconciliations while runner registration is in flight.
+      const reconcileBurst = (async () => {
+        for (let tick = 0; tick < 10; tick += 1) {
+          await ctx.server.orchestration.reconcileActiveAutomaticRuns();
+        }
+      })();
+      runner.sendJson({
+        protocolVersion: PROTOCOL_VERSION,
+        type: "runner_register",
+        registration: registration(runId, {
+          githubRunId: 1200 + i,
+          startMode: "automatic",
+          supervisionPolicy: "factory_v1",
+        }),
+      } satisfies RunnerToControlFrame);
+
+      await runner.waitFor((frame) => frame.type === "runner_registered");
+      await runner.waitFor((frame) => frame.type === "runner_policy");
+      await runner.waitFor(
+        (frame) => frame.type === "runner_command" && frame.command.type === "start",
+      );
+      await reconcileBurst;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      const startCommands = runner.values.filter(
+        (frame) => frame.type === "runner_command" && frame.command.type === "start",
+      );
+      expect(startCommands).toHaveLength(1);
+      const registeredIdx = runner.values.findIndex((frame) => frame.type === "runner_registered");
+      const policyIdx = runner.values.findIndex((frame) => frame.type === "runner_policy");
+      const startIdx = runner.values.findIndex(
+        (frame) => frame.type === "runner_command" && frame.command.type === "start",
+      );
+      expect(registeredIdx).toBeGreaterThanOrEqual(0);
+      expect(policyIdx).toBeGreaterThan(registeredIdx);
+      expect(startIdx).toBeGreaterThan(policyIdx);
+      await runner.close();
+    }
+  });
+
   it("surfaces explicit bootstrap failure on start or prompt rejection without retrying", async () => {
     const ctx = await startServer();
     const startRunId = await createPendingRun(ctx, {

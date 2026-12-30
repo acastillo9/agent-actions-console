@@ -114,6 +114,7 @@ class RunnerRecord implements RunnerConnection {
   private _runId = "";
   registered = false;
   registering = false;
+  readyForCommands = false;
   closed = false;
   cleaned = false;
   invalidFrames = 0;
@@ -1042,8 +1043,10 @@ export class RunnerSocketManager {
     // Prepare durable automatic bootstrap commands before redelivery, then
     // redeliver every unfinished command once under existing idempotency while
     // holding the per-run orchestration lock so maintenance/reconnect cannot
-    // interleave a second send.
+    // interleave a second send. Mark readyForCommands only after initial
+    // registration/bootstrap delivery completes.
     await this.deps.orchestration.onRunnerRegistered(run.id, record).catch(() => undefined);
+    record.readyForCommands = true;
     await this.deps.publications?.onRunnerRegistered(run.id).catch(() => undefined);
   }
 

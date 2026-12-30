@@ -4,6 +4,7 @@ export interface RunnerConnection {
   readonly connectionId: string;
   readonly runId: string;
   readonly socket: { readyState: number; terminate: () => void; close: (code?: number, reason?: string) => void };
+  readonly readyForCommands?: boolean;
   isAlive: boolean;
   lastSeenAt: number;
   send(frame: ControlToRunnerFrame): boolean;
