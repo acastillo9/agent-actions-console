@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunnerRegistration } from "@agent-actions-console/protocol";
 import {
+  GitHubApiError,
   GitHubOidcError,
   GitHubOidcVerifier,
   OidcReplayRepository,
@@ -379,5 +380,99 @@ describe("runner and operator session storage", () => {
     expect(isAuthorizedForAction("approver", "verification_exception")).toBe(true);
     expect(isAuthorizedForAction("approver", "dispatch")).toBe(false);
     expect(isAuthorizedForAction("admin", "dispatch")).toBe(true);
+  });
+
+  it("coalesces concurrent refreshes, retries transient GitHub errors once without negative caching, and fails closed without retrying 401/403", async () => {
+    const config = createControlPlaneConfig({
+      databaseUrl: "postgres://user:pass@127.0.0.1:5432/aac",
+      operatorToken: "operator-token-0123456789abcdef",
+      runnerToken: "runner-token-0123456789abcdefghij",
+      allowedRepositories: [{ owner: "acastillo9", name: "demo", id: 12345 }],
+      permissionCacheTtlMs: 60_000,
+    });
+    let nowMs = 2_000_000;
+    let calls = 0;
+    let behavior: "ok" | "transient-once" | "transient-always" | "unauthorized" = "ok";
+    const fakeGithub = {
+      async getRepositoryAccess() {
+        calls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (behavior === "transient-once") {
+          behavior = "ok";
+          throw new GitHubApiError("GitHub API request failed", 502);
+        }
+        if (behavior === "transient-always") {
+          throw new GitHubApiError("GitHub API request failed", 0);
+        }
+        if (behavior === "unauthorized") {
+          throw new GitHubApiError("GitHub repository lookup failed with HTTP 401", 401);
+        }
+        return { permission: "admin" as const, repositoryId: 12345 };
+      },
+    } as unknown as GitHubClient;
+    const fakeSessions = {
+      async findValidById() {
+        return {
+          id: "session-1",
+          githubUserId: 1,
+          githubLogin: "alice",
+          oauthAccessToken: "token",
+          createdAt: "",
+          expiresAt: "",
+          revokedAt: null,
+        };
+      },
+    };
+    const permissions = new PermissionService(
+      config,
+      fakeGithub,
+      fakeSessions as unknown as OperatorSessionStore,
+      () => nowMs,
+      { retryDelayMs: 5 },
+    );
+    const actor = { type: "operator" as const, sessionId: "session-1", userId: "1", login: "alice" };
+    const repo = { owner: "acastillo9", name: "demo", id: 12345 };
+
+    // Singleflight: 4 concurrent requests trigger only 1 GitHub API call.
+    const concurrent = await Promise.all([
+      permissions.getRole(actor, repo),
+      permissions.getRole(actor, repo),
+      permissions.getRole(actor, repo),
+      permissions.getRole(actor, repo),
+    ]);
+    expect(concurrent).toEqual(["admin", "admin", "admin", "admin"]);
+    expect(calls).toBe(1);
+
+    // Transient 502 retries once and recovers seamlessly without false denial.
+    nowMs += 65_000;
+    calls = 0;
+    behavior = "transient-once";
+    expect(await permissions.getRole(actor, repo)).toBe("admin");
+    expect(calls).toBe(2);
+
+    // Persistent transient failure fails closed (null) but is NOT negative-cached for 10s.
+    nowMs += 65_000;
+    calls = 0;
+    behavior = "transient-always";
+    expect(await permissions.getRole(actor, repo)).toBeNull();
+    expect(calls).toBe(2);
+    behavior = "ok";
+    nowMs += 100; // Well under 10s: must recover immediately on next call.
+    expect(await permissions.getRole(actor, repo)).toBe("admin");
+    expect(calls).toBe(3);
+
+    // Definitive 401 fails closed immediately with no retry and IS negative-cached.
+    nowMs += 65_000;
+    calls = 0;
+    behavior = "unauthorized";
+    expect(await permissions.getRole(actor, repo)).toBeNull();
+    expect(calls).toBe(1);
+    behavior = "ok";
+    nowMs += 100;
+    expect(await permissions.getRole(actor, repo)).toBeNull();
+    expect(calls).toBe(1);
+    nowMs += 10_500;
+    expect(await permissions.getRole(actor, repo)).toBe("admin");
+    expect(calls).toBe(2);
   });
 });
