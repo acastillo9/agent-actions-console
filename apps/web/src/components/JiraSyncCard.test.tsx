@@ -177,6 +177,22 @@ describe("JiraSyncCard", () => {
     expect(screen.getByTestId("jira-sync-last-transition-none")).toBeTruthy();
     expect(screen.getByTestId("jira-sync-operation").textContent).toContain("next retry");
 
+    // Same desired & applied category with an older appliedVersion must NOT report synced even if operation is null
+    rerender(
+      <JiraSyncCard
+        sync={makeSync({
+          desiredState: "in_progress",
+          appliedState: "in_progress",
+          desiredVersion: 5,
+          appliedVersion: 4,
+          operation: null,
+          deadLetterCount: 0,
+        })}
+        canAdmin
+      />,
+    );
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe("pending");
+
     // Dead-letter busy state, action error, control-char URL guard, and hostile HTML text safety
     rerender(
       <JiraSyncCard

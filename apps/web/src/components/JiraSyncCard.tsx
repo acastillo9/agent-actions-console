@@ -46,6 +46,7 @@ function computeSyncStatus(
   if (
     sync.appliedState !== null &&
     sync.appliedState === sync.desiredState &&
+    sync.appliedVersion === sync.desiredVersion &&
     opSettled
   ) {
     return "synced";

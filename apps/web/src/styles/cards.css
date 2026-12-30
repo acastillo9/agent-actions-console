@@ -591,23 +591,23 @@
 }
 
 .jira-sync-compare-synced {
-  border-top-color: var(--success-text);
   border-color: var(--success-border);
+  border-top-color: var(--success-text);
   background: var(--surface-subtle);
   background: color-mix(in srgb, var(--success-bg) 28%, var(--surface));
 }
 
 .jira-sync-compare-pending,
 .jira-sync-compare-dry_run {
-  border-top-color: var(--warning-text);
   border-color: var(--warning-border);
+  border-top-color: var(--warning-text);
   background: var(--surface-subtle);
   background: color-mix(in srgb, var(--warning-bg) 26%, var(--surface));
 }
 
 .jira-sync-compare-dead_letter {
-  border-top-color: var(--danger-text);
   border-color: var(--danger-border);
+  border-top-color: var(--danger-text);
   background: var(--surface-subtle);
   background: color-mix(in srgb, var(--danger-bg) 28%, var(--surface));
 }
@@ -1999,6 +1999,7 @@ textarea:focus-visible,
 }
 
 @media (max-width: 640px) {
+  .app-header,
   .workspace-command-bar {
     position: static;
   }
@@ -2053,6 +2054,7 @@ textarea:focus-visible,
   /* >= 44px (2.75rem) mobile touch targets on interactive controls */
   button,
   .button-link,
+  .login-github-cta,
   .workspace-control-btn,
   .workspace-back-btn,
   .theme-toggle-button,
