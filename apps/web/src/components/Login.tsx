@@ -127,7 +127,7 @@ export function Login({
                     type="button"
                     className="login-token-toggle"
                     data-testid="login-token-toggle"
-                    aria-label={showToken ? "Hide operator token" : "Show operator token"}
+                    aria-label="Show operator token"
                     aria-pressed={showToken}
                     disabled={busy}
                     onClick={() => setShowToken((visible) => !visible)}

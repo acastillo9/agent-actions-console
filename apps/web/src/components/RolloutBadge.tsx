@@ -7,10 +7,32 @@ export function RolloutBadge({
   rollout: RolloutInfo | undefined;
 }): ReactElement | null {
   if (!rollout) return null;
-  const dryRun = rollout.jiraDryRun || rollout.jiraSyncMode === "dry_run";
-  const summaryTitle = dryRun
-    ? "Jira dry-run mode (no Jira writes or automatic publication)"
-    : `Jira intake: ${rollout.jiraEnabled ? "enabled" : "disabled"} · sync: ${rollout.jiraSyncMode} · publishing: ${rollout.publishingEnabled ? "enabled" : "disabled"}`;
+
+  const intakeLabel = rollout.jiraDryRun
+    ? "dry-run"
+    : rollout.jiraEnabled
+      ? "enabled"
+      : "disabled";
+  const intakeTone = rollout.jiraDryRun
+    ? "rollout-chip-warning"
+    : rollout.jiraEnabled
+      ? "rollout-chip-info"
+      : "rollout-chip-neutral";
+
+  const syncLabel = rollout.jiraSyncMode === "dry_run" ? "dry-run" : rollout.jiraSyncMode;
+  const syncTone =
+    rollout.jiraSyncMode === "dry_run"
+      ? "rollout-chip-warning"
+      : rollout.jiraSyncMode === "enabled"
+        ? "rollout-chip-success"
+        : "rollout-chip-neutral";
+
+  const publishLabel = rollout.publishingEnabled ? "enabled" : "disabled";
+  const publishTone = rollout.publishingEnabled
+    ? "rollout-chip-success"
+    : "rollout-chip-neutral";
+
+  const summaryTitle = `Jira intake: ${intakeLabel} · sync: ${syncLabel} · publishing: ${publishLabel}`;
 
   return (
     <span
@@ -22,45 +44,18 @@ export function RolloutBadge({
       data-publishing-enabled={rollout.publishingEnabled ? "true" : "false"}
       title={summaryTitle}
     >
-      {dryRun ? (
-        <span className="rollout-chip rollout-chip-warning">
-          <span className="rollout-chip-dot" aria-hidden="true" />
-          Jira dry-run
-        </span>
-      ) : (
-        <>
-          <span
-            className={
-              rollout.jiraEnabled
-                ? "rollout-chip rollout-chip-info"
-                : "rollout-chip rollout-chip-neutral"
-            }
-          >
-            <span className="rollout-chip-dot" aria-hidden="true" />
-            Jira: {rollout.jiraEnabled ? "enabled" : "disabled"}
-          </span>
-          <span
-            className={
-              rollout.jiraSyncMode === "enabled"
-                ? "rollout-chip rollout-chip-success"
-                : "rollout-chip rollout-chip-neutral"
-            }
-          >
-            <span className="rollout-chip-dot" aria-hidden="true" />
-            sync: {rollout.jiraSyncMode}
-          </span>
-          <span
-            className={
-              rollout.publishingEnabled
-                ? "rollout-chip rollout-chip-success"
-                : "rollout-chip rollout-chip-neutral"
-            }
-          >
-            <span className="rollout-chip-dot" aria-hidden="true" />
-            publish: {rollout.publishingEnabled ? "enabled" : "disabled"}
-          </span>
-        </>
-      )}
+      <span className={`rollout-chip ${intakeTone}`}>
+        <span className="rollout-chip-dot" aria-hidden="true" />
+        Jira: {intakeLabel}
+      </span>{" "}
+      <span className={`rollout-chip ${syncTone}`}>
+        <span className="rollout-chip-dot" aria-hidden="true" />
+        sync: {syncLabel}
+      </span>{" "}
+      <span className={`rollout-chip ${publishTone}`}>
+        <span className="rollout-chip-dot" aria-hidden="true" />
+        publish: {publishLabel}
+      </span>
     </span>
   );
 }

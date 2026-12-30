@@ -97,21 +97,22 @@ describe("Login", () => {
     expect(submit.disabled).toBe(true);
     expect(toggle.type).toBe("button");
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(toggle.getAttribute("aria-label")).toMatch(/show/i);
+    expect(toggle.getAttribute("aria-label")).toBe("Show operator token");
 
     fireEvent.change(input, { target: { value: "dev-secret-token" } });
     expect(submit.disabled).toBe(false);
 
-    // Clicking Show/Hide reveals token without submitting the form.
+    // Clicking Show/Hide reveals token without submitting and keeps stable toggle aria-label.
     fireEvent.click(toggle);
     expect(input.type).toBe("text");
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    expect(toggle.getAttribute("aria-label")).toMatch(/hide/i);
+    expect(toggle.getAttribute("aria-label")).toBe("Show operator token");
     expect(fetchMock).not.toHaveBeenCalled();
 
     fireEvent.click(toggle);
     expect(input.type).toBe("password");
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("Show operator token");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

@@ -43,11 +43,15 @@ describe("RolloutBadge semantic chips", () => {
     expect(root.getAttribute("data-jira-sync-mode")).toBe("dry_run");
     expect(root.getAttribute("data-publishing-enabled")).toBe("false");
     expect(root.textContent).toContain("dry-run");
-    const warningChip = root.querySelector(".rollout-chip.rollout-chip-warning");
-    expect(warningChip).not.toBeNull();
+    expect(root.textContent).toContain("publish: disabled");
+    const warningChips = root.querySelectorAll(".rollout-chip.rollout-chip-warning");
+    expect(warningChips.length).toBeGreaterThanOrEqual(1);
+    expect(root.getAttribute("title")).toContain("Jira intake: dry-run");
+    expect(root.getAttribute("title")).toContain("sync: dry-run");
+    expect(root.getAttribute("title")).toContain("publishing: disabled");
   });
 
-  it("treats jiraSyncMode dry_run as dry-run even when jiraDryRun is false", () => {
+  it("preserves live intake and publishing flags alongside warning sync chip during staged dry-run", () => {
     render(
       <RolloutBadge
         rollout={{
@@ -61,8 +65,14 @@ describe("RolloutBadge semantic chips", () => {
     const root = screen.getByTestId("rollout-mode");
     expect(root.getAttribute("data-jira-dry-run")).toBe("false");
     expect(root.getAttribute("data-jira-sync-mode")).toBe("dry_run");
-    expect(root.textContent).toContain("dry-run");
-    expect(root.querySelector(".rollout-chip-warning")).not.toBeNull();
+    expect(root.getAttribute("data-publishing-enabled")).toBe("true");
+    expect(root.textContent).toBe("Jira: enabled sync: dry-run publish: enabled");
+    expect(root.querySelector(".rollout-chip-info")?.textContent).toContain("Jira: enabled");
+    expect(root.querySelector(".rollout-chip-warning")?.textContent).toContain("sync: dry-run");
+    expect(root.querySelector(".rollout-chip-success")?.textContent).toContain("publish: enabled");
+    expect(root.getAttribute("title")).toBe(
+      "Jira intake: enabled · sync: dry-run · publishing: enabled",
+    );
   });
 
   it("renders compact semantic chips for live rollout states preserving sync: enabled", () => {
