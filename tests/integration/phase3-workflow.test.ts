@@ -94,11 +94,12 @@ class OperatorClient {
 
   static async connect(url: string, token: string): Promise<OperatorClient> {
     const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } });
+    const client = new OperatorClient(ws);
     await new Promise<void>((resolveOpen, rejectOpen) => {
       ws.once("open", () => resolveOpen());
       ws.once("error", rejectOpen);
     });
-    return new OperatorClient(ws);
+    return client;
   }
 
   send(command: CommandInput, commandId: string): void {

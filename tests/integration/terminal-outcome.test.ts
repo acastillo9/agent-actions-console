@@ -204,11 +204,6 @@ async function connectOperator(
     `${harness.server.wsUrl}?runId=${encodeURIComponent(runId)}`,
     { headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` } },
   );
-  await new Promise<void>((resolveOpen, reject) => {
-    ws.once("open", () => resolveOpen());
-    ws.once("error", reject);
-    ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
-  });
   const events: BridgeEvent[] = [];
   const waiters = new Set<{
     predicate: (event: BridgeEvent) => boolean;
@@ -232,6 +227,11 @@ async function connectOperator(
         waiter.resolve(event);
       }
     }
+  });
+  await new Promise<void>((resolveOpen, reject) => {
+    ws.once("open", () => resolveOpen());
+    ws.once("error", reject);
+    ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
   });
   const closed = new Promise<void>((resolveClose) => ws.once("close", () => resolveClose()));
   const client: OperatorSocket = {
