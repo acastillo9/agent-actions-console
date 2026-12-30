@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { DialogResponse } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
 
@@ -10,23 +10,44 @@ export interface DialogHostProps {
 
 export function DialogHost({ dialogs, connected, onRespond }: DialogHostProps) {
   const pending = dialogs.filter((dialog) => dialog.status === "pending");
+  if (pending.length === 0) {
+    return (
+      <section
+        className="panel dialogs dialogs-idle"
+        aria-label="Dialogs"
+        data-testid="dialog-host"
+        data-state="idle"
+      >
+        <span className="dialogs-idle-dot" aria-hidden="true" />
+        <h2 className="dialogs-idle-heading">Dialogs</h2>
+        <p className="empty dialogs-idle-text">No pending dialogs.</p>
+      </section>
+    );
+  }
+
   return (
-    <section className="panel dialogs" aria-label="Dialogs" data-testid="dialog-host">
-      <h2>Dialogs</h2>
-      {pending.length === 0 ? (
-        <p className="empty">No pending dialogs.</p>
-      ) : (
-        <div className="dialog-list">
-          {pending.map((dialog) => (
-            <DialogCard
-              key={dialog.requestId}
-              dialog={dialog}
-              connected={connected}
-              onRespond={onRespond}
-            />
-          ))}
-        </div>
-      )}
+    <section
+      className="panel dialogs dialogs-pending"
+      aria-label="Dialogs"
+      data-testid="dialog-host"
+      data-state="pending"
+    >
+      <header className="dialogs-header">
+        <h2>Dialogs</h2>
+        <span className="badge badge-info dialogs-pending-count tabular-nums">
+          {pending.length} pending
+        </span>
+      </header>
+      <div className="dialog-list">
+        {pending.map((dialog) => (
+          <DialogCard
+            key={dialog.requestId}
+            dialog={dialog}
+            connected={connected}
+            onRespond={onRespond}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -57,6 +78,15 @@ function DialogCard({
     onRespond(dialog.requestId, response);
   };
 
+  const handleKeyDown = (
+    event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ): void => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      respond({ value: text });
+    }
+  };
+
   const disabled = !connected || sent;
 
   return (
@@ -66,7 +96,12 @@ function DialogCard({
       data-method={dialog.method}
       data-request-id={dialog.requestId}
     >
-      <h3 data-testid="dialog-title">{dialog.title ?? dialog.method}</h3>
+      <header className="dialog-header">
+        <h3 data-testid="dialog-title">{dialog.title ?? dialog.method}</h3>
+        <span className="badge dialog-method-pill" data-testid="dialog-method">
+          {dialog.method}
+        </span>
+      </header>
       {dialog.message ? (
         <p className="dialog-message" data-testid="dialog-message">
           {dialog.message}
@@ -79,6 +114,7 @@ function DialogCard({
             <button
               key={`${index}-${option}`}
               type="button"
+              className="btn-secondary"
               data-testid={`dialog-option-${index}`}
               disabled={disabled}
               onClick={() => respond({ value: option })}
@@ -93,6 +129,7 @@ function DialogCard({
         <div className="dialog-actions">
           <button
             type="button"
+            className="primary-button"
             data-testid="dialog-confirm-yes"
             disabled={disabled}
             onClick={() => respond({ confirmed: true })}
@@ -101,6 +138,7 @@ function DialogCard({
           </button>
           <button
             type="button"
+            className="btn-secondary"
             data-testid="dialog-confirm-no"
             disabled={disabled}
             onClick={() => respond({ confirmed: false })}
@@ -120,31 +158,46 @@ function DialogCard({
         >
           {dialog.method === "editor" ? (
             <textarea
+              className="dialog-textarea"
               data-testid="dialog-editor"
               value={text}
               rows={5}
               disabled={disabled}
               onChange={(event) => setText(event.target.value)}
+              onKeyDown={handleKeyDown}
             />
           ) : (
             <input
+              className="dialog-input"
               data-testid="dialog-input"
               type="text"
               value={text}
               placeholder={dialog.placeholder ?? ""}
               disabled={disabled}
               onChange={(event) => setText(event.target.value)}
+              onKeyDown={handleKeyDown}
             />
           )}
-          <button type="submit" data-testid="dialog-submit" disabled={disabled}>
-            Submit
-          </button>
+          <div className="dialog-form-actions">
+            <button
+              type="submit"
+              className="primary-button gate-submit-btn"
+              data-testid="dialog-submit"
+              disabled={disabled}
+            >
+              <span>Submit</span>
+              <kbd className="gate-kbd" aria-hidden="true">
+                ⌘/Ctrl+↵
+              </kbd>
+            </button>
+          </div>
         </form>
       ) : null}
 
-      <div className="dialog-actions">
+      <div className="dialog-footer">
         <button
           type="button"
+          className="btn-ghost gate-cancel-btn"
           data-testid="dialog-cancel"
           disabled={disabled}
           onClick={() => respond({ cancelled: true })}
