@@ -14,7 +14,15 @@ import { DialogHost } from "./DialogHost";
 import { DiffPanel } from "./DiffPanel";
 import { ExecutionModeCard } from "./ExecutionModeCard";
 import { FinishCard } from "./FinishCard";
-import { BrandMark } from "./Icons";
+import {
+  AlertTriangle,
+  BrandMark,
+  ChevronRight,
+  Cpu,
+  RefreshCw,
+  Terminal,
+  XCircle,
+} from "./Icons";
 import { OrchestrationCard } from "./OrchestrationCard";
 import { PhaseStepper } from "./PhaseStepper";
 import { ReviewTimeline } from "./ReviewTimeline";
@@ -447,12 +455,36 @@ export function RunWorkspace({
             </section>
 
             {state.notifications.length > 0 ? (
-              <section className="panel" aria-label="Notifications" data-testid="notifications">
-                <h2>Notifications</h2>
-                <ul>
+              <section
+                className="panel notifications-panel"
+                aria-label="Notifications"
+                data-testid="notifications"
+              >
+                <div className="secondary-panel-header">
+                  <h2>Notifications</h2>
+                  <span className="count-pill tabular-nums">{state.notifications.length}</span>
+                </div>
+                <ul className="notifications-list">
                   {state.notifications.map((notification) => (
-                    <li key={notification.id} className={`notice notice-${notification.level}`}>
-                      {notification.message}
+                    <li
+                      key={notification.id}
+                      className={`notice notice-item notice-${notification.level}`}
+                    >
+                      <span className="notice-icon" aria-hidden="true">
+                        {notification.level === "error" ? (
+                          <XCircle size={13} />
+                        ) : notification.level === "warning" ? (
+                          <AlertTriangle size={13} />
+                        ) : (
+                          <span className="notice-dot" />
+                        )}
+                      </span>
+                      <div className="notice-body">
+                        <span className={`badge notice-level-pill notice-level-${notification.level}`}>
+                          {notification.level}
+                        </span>
+                        <span className="notice-message">{notification.message}</span>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -460,68 +492,131 @@ export function RunWorkspace({
             ) : null}
 
             {hasExtensionInfo ? (
-              <section className="panel" aria-label="Extension state" data-testid="extension-state">
-                <h2>Extension state</h2>
-                {state.extensionTitle ? <p>Title: {state.extensionTitle}</p> : null}
+              <section
+                className="panel extension-state-panel"
+                aria-label="Extension state"
+                data-testid="extension-state"
+              >
+                <div className="secondary-panel-header">
+                  <div className="secondary-panel-title">
+                    <Cpu size={14} className="secondary-panel-icon" />
+                    <h2>Extension state</h2>
+                  </div>
+                  {state.extensionTitle ? (
+                    <span className="badge badge-info extension-title-chip">
+                      {state.extensionTitle}
+                    </span>
+                  ) : null}
+                </div>
                 {extensionStatusEntries.length > 0 ? (
-                  <ul>
+                  <dl className="extension-status-list">
                     {extensionStatusEntries.map(([key, value]) => (
-                      <li key={key}>
-                        {key}: {value}
-                      </li>
+                      <div key={key} className="extension-status-row">
+                        <dt>{key}</dt>
+                        <dd>{value}</dd>
+                      </div>
                     ))}
-                  </ul>
+                  </dl>
                 ) : null}
                 {extensionWidgetEntries.map(([key, lines]) => (
-                  <pre key={key} data-testid={`extension-widget-${key}`}>
-                    {lines.join("\n")}
-                  </pre>
+                  <div key={key} className="extension-widget-block">
+                    <span className="card-section-label">{key}</span>
+                    <pre
+                      className="extension-widget-pre"
+                      data-testid={`extension-widget-${key}`}
+                    >
+                      {lines.join("\n")}
+                    </pre>
+                  </div>
                 ))}
                 {state.extensionEditorText ? (
-                  <p>Editor suggestion available: {state.extensionEditorText}</p>
+                  <div className="extension-editor-suggestion">
+                    <span className="card-section-label">Editor suggestion</span>
+                    <p>{state.extensionEditorText}</p>
+                  </div>
                 ) : null}
               </section>
             ) : null}
 
             {state.retry || state.compaction || state.processExit ? (
-              <section className="panel" aria-label="Lifecycle" data-testid="lifecycle-state">
-                <h2>Lifecycle</h2>
-                {state.retry ? (
-                  <p>
-                    Retry ({state.retry.phase}): attempt {state.retry.attempt ?? "?"}/
-                    {state.retry.maxAttempts ?? "?"}
-                    {state.retry.errorMessage ? ` — ${state.retry.errorMessage}` : ""}
-                    {state.retry.finalError ? ` — ${state.retry.finalError}` : ""}
-                  </p>
-                ) : null}
-                {state.compaction ? (
-                  <p>
-                    Compaction ({state.compaction.phase})
-                    {state.compaction.reason ? `: ${state.compaction.reason}` : ""}
-                    {state.compaction.errorMessage ? ` — ${state.compaction.errorMessage}` : ""}
-                  </p>
-                ) : null}
-                {state.processExit ? (
-                  <p data-testid="process-exit">
-                    Pi exit: code {state.processExit.code ?? "null"}, signal{" "}
-                    {state.processExit.signal ?? "null"} (
-                    {state.processExit.expected ? "expected" : "unexpected"})
-                    {state.processExit.error ? ` — ${state.processExit.error}` : ""}
-                  </p>
-                ) : null}
+              <section
+                className="panel lifecycle-panel"
+                aria-label="Lifecycle"
+                data-testid="lifecycle-state"
+              >
+                <div className="secondary-panel-header">
+                  <div className="secondary-panel-title">
+                    <RefreshCw size={14} className="secondary-panel-icon" />
+                    <h2>Lifecycle</h2>
+                  </div>
+                </div>
+                <div className="lifecycle-rows">
+                  {state.retry ? (
+                    <div className="lifecycle-row">
+                      <span className="badge badge-warning">Retry · {state.retry.phase}</span>
+                      <p className="lifecycle-text tabular-nums">
+                        attempt {state.retry.attempt ?? "?"}/{state.retry.maxAttempts ?? "?"}
+                        {state.retry.errorMessage ? ` — ${state.retry.errorMessage}` : ""}
+                        {state.retry.finalError ? ` — ${state.retry.finalError}` : ""}
+                      </p>
+                    </div>
+                  ) : null}
+                  {state.compaction ? (
+                    <div className="lifecycle-row">
+                      <span className="badge badge-info">Compaction · {state.compaction.phase}</span>
+                      <p className="lifecycle-text">
+                        {state.compaction.reason ? state.compaction.reason : "context compaction"}
+                        {state.compaction.errorMessage ? ` — ${state.compaction.errorMessage}` : ""}
+                      </p>
+                    </div>
+                  ) : null}
+                  {state.processExit ? (
+                    <div
+                      className={`lifecycle-row ${state.processExit.expected ? "lifecycle-row-expected" : "lifecycle-row-unexpected"}`}
+                      data-testid="process-exit"
+                    >
+                      <span
+                        className={
+                          state.processExit.expected
+                            ? "badge badge-success"
+                            : "badge badge-danger"
+                        }
+                      >
+                        Pi exit · {state.processExit.expected ? "expected" : "unexpected"}
+                      </span>
+                      <p className="lifecycle-text tabular-nums">
+                        code <code>{state.processExit.code ?? "null"}</code>, signal{" "}
+                        <code>{state.processExit.signal ?? "null"}</code>
+                        {state.processExit.error ? ` — ${state.processExit.error}` : ""}
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
               </section>
             ) : null}
 
             {state.diagnostics.length > 0 ? (
-              <details className="panel diagnostics" data-testid="diagnostics">
-                <summary>Diagnostics ({state.diagnostics.length})</summary>
-                <ul>
+              <details className="panel diagnostics diagnostics-panel" data-testid="diagnostics">
+                <summary className="diagnostics-summary">
+                  <span className="diagnostics-summary-left">
+                    <ChevronRight size={14} className="diagnostics-chevron" />
+                    <Terminal size={14} className="secondary-panel-icon" />
+                    <span>Diagnostics</span>
+                  </span>
+                  <span className="count-pill tabular-nums">{state.diagnostics.length}</span>
+                </summary>
+                <ul className="diagnostics-list">
                   {state.diagnostics.slice(-20).map((diagnostic, index) => (
-                    <li key={`${diagnostic.timestamp}-${index}`}>
-                      <strong>
+                    <li
+                      key={`${diagnostic.timestamp}-${index}`}
+                      className={`diagnostic-row diagnostic-level-${diagnostic.level}`}
+                    >
+                      <strong
+                        className={`diagnostic-tag diagnostic-tag-${diagnostic.level}`}
+                      >
                         [{diagnostic.source}/{diagnostic.level}]
                       </strong>{" "}
-                      {diagnostic.message}
+                      <span className="diagnostic-message">{diagnostic.message}</span>
                     </li>
                   ))}
                 </ul>

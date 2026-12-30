@@ -509,4 +509,106 @@ describe("RunWorkspace dashboard layout", () => {
     expect(screen.queryByTestId("workflow-tab-verification-failed-dot")).toBeNull();
     expect(screen.queryByTestId("workflow-tab-diff-indicator")).toBeNull();
   });
+
+  it("renders polished Notifications, Extension state, Lifecycle, and collapsible Diagnostics panels as text-safe content", () => {
+    const store = new RunStore();
+    const state = {
+      ...store.getSnapshot(),
+      runId: "run-secondary-1",
+      connection: { status: "connected" as const, clients: 1 },
+      notifications: [
+        {
+          id: "n1",
+          level: "info" as const,
+          message: "Connected cleanly",
+          timestamp: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          id: "n2",
+          level: "warning" as const,
+          message: "Rate limit nearing <img src=x onerror=alert(1)>",
+          timestamp: "2026-12-20T00:00:01.000Z",
+        },
+        {
+          id: "n3",
+          level: "error" as const,
+          message: "Tool failed <script>alert(1)</script>",
+          timestamp: "2026-12-20T00:00:02.000Z",
+        },
+      ],
+      extensionTitle: "Superpowers Companion",
+      extensionStatus: { phase: "execution", mode: "inline" },
+      extensionWidgets: { summary: ["line 1", "<b>line 2</b>"] },
+      extensionEditorText: "Suggested reply text",
+      retry: {
+        phase: "start" as const,
+        attempt: 2,
+        maxAttempts: 5,
+        errorMessage: "temporary 503",
+      },
+      compaction: {
+        phase: "end" as const,
+        reason: "context threshold",
+      },
+      processExit: {
+        code: 1,
+        signal: "SIGTERM",
+        expected: false,
+        error: "unexpected exit",
+        timestamp: "2026-12-20T00:00:05.000Z",
+      },
+      diagnostics: Array.from({ length: 25 }, (_, i) => ({
+        level: (i % 4 === 0 ? "error" : i % 4 === 1 ? "warn" : i % 4 === 2 ? "info" : "debug") as
+          | "error"
+          | "warn"
+          | "info"
+          | "debug",
+        source: "stderr" as const,
+        message: `diag-${i + 1}`,
+        timestamp: `2026-12-20T00:00:${String(i).padStart(2, "0")}.000Z`,
+      })),
+    };
+
+    const { container } = render(
+      <RunWorkspace
+        store={store}
+        state={state}
+        sendCommand={vi.fn(() => true)}
+        socketReady
+      />,
+    );
+
+    const notifications = screen.getByTestId("notifications");
+    expect(notifications.classList.contains("notifications-panel")).toBe(true);
+    expect(notifications.querySelectorAll("li")).toHaveLength(3);
+    expect(notifications.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(notifications.textContent).toContain("<script>alert(1)</script>");
+
+    const ext = screen.getByTestId("extension-state");
+    expect(ext.classList.contains("extension-state-panel")).toBe(true);
+    expect(ext.textContent).toContain("Superpowers Companion");
+    expect(ext.textContent).toContain("execution");
+    expect(screen.getByTestId("extension-widget-summary").textContent).toContain("<b>line 2</b>");
+    expect(ext.textContent).toContain("Suggested reply text");
+
+    const lifecycle = screen.getByTestId("lifecycle-state");
+    expect(lifecycle.classList.contains("lifecycle-panel")).toBe(true);
+    expect(lifecycle.textContent).toContain("2/5");
+    expect(lifecycle.textContent).toContain("context threshold");
+    const processExit = screen.getByTestId("process-exit");
+    expect(processExit.textContent).toContain("unexpected");
+    expect(processExit.textContent).toContain("SIGTERM");
+
+    const diagnostics = screen.getByTestId("diagnostics");
+    expect(diagnostics.classList.contains("diagnostics-panel")).toBe(true);
+    expect(diagnostics.querySelector("summary")?.textContent).toContain("25");
+    const diagRows = diagnostics.querySelectorAll("li");
+    expect(diagRows).toHaveLength(20);
+    expect(diagRows[0]?.textContent).toContain("diag-6");
+    expect(diagRows[19]?.textContent).toContain("diag-25");
+
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("b")).toBeNull();
+  });
 });

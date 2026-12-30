@@ -138,6 +138,117 @@ describe("JiraSyncCard", () => {
     expect(screen.queryByRole("link")).toBeNull();
     expect(screen.getByTestId("jira-sync-dry-run-badge").textContent).toContain("dry-run");
     expect(screen.getByTestId("jira-verified-pr-link").textContent).toBe("javascript:alert(1)");
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe("dry_run");
+  });
+
+  it("distinguishes synced, pending, and dead-letter comparison states and rejects control-char URLs", () => {
+    const { rerender } = render(<JiraSyncCard sync={makeSync()} canAdmin />);
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe("synced");
+
+    // Same desired & applied state while a newer outbox operation is still pending must NOT show synced
+    rerender(
+      <JiraSyncCard
+        sync={makeSync({
+          desiredState: "in_progress",
+          appliedState: "in_progress",
+          desiredVersion: 3,
+          appliedVersion: 2,
+          operation: {
+            id: "99999999-2222-3333-4444-555555555555",
+            kind: "state_sync",
+            state: "pending",
+            attempts: 1,
+            nextAttemptAt: "2026-01-01T00:01:00.000Z",
+            lastErrorCategory: "rate_limit",
+            lastErrorCode: "http_429",
+          },
+          lastErrorCategory: "rate_limit",
+          lastErrorCode: "http_429",
+          lastTransition: null,
+          lastComment: null,
+          verifiedPublication: null,
+        })}
+        canAdmin
+      />,
+    );
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe("pending");
+    expect(screen.getByTestId("jira-sync-error").getAttribute("data-retryable")).toBe("true");
+    expect(screen.getByTestId("jira-sync-error").textContent).toContain("Retryable sync error");
+    expect(screen.getByTestId("jira-sync-last-transition-none")).toBeTruthy();
+    expect(screen.getByTestId("jira-sync-operation").textContent).toContain("next retry");
+
+    // Same desired & applied category with an older appliedVersion must NOT report synced even if operation is null
+    rerender(
+      <JiraSyncCard
+        sync={makeSync({
+          desiredState: "in_progress",
+          appliedState: "in_progress",
+          desiredVersion: 5,
+          appliedVersion: 4,
+          operation: null,
+          deadLetterCount: 0,
+        })}
+        canAdmin
+      />,
+    );
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe("pending");
+
+    // Dead-letter busy state, action error, control-char URL guard, and hostile HTML text safety
+    rerender(
+      <JiraSyncCard
+        sync={makeSync({
+          issueUrl: "https://jira.example.com/browse/PROJ-1\njavascript:alert(1)",
+          issueKey: "PROJ-1 <script>alert(1)</script>",
+          desiredState: "failed",
+          appliedState: null,
+          appliedVersion: null,
+          deadLetterCount: 2,
+          operation: {
+            id: "99999999-2222-3333-4444-555555555555",
+            kind: "state_sync",
+            state: "dead_letter",
+            attempts: 5,
+            nextAttemptAt: "2026-01-01T00:02:00.000Z",
+            lastErrorCategory: "auth",
+            lastErrorCode: "http_403",
+          },
+          lastErrorCategory: "auth",
+          lastErrorCode: "http_403",
+          verifiedPublication: {
+            receiptId: "aaaaaaaa-2222-3333-4444-555555555555",
+            prNumber: 7,
+            prUrl: "https://github.com/acme/target/pull/7 with spaces",
+            branch: "feature/<img src=x onerror=alert(1)>",
+            headSha: "a".repeat(40),
+            candidateHash: "b".repeat(64),
+            verifiedAt: "2026-01-01T00:00:02.000Z",
+          },
+        })}
+        canAdmin
+        busy
+        error="Retry failed: 503"
+      />,
+    );
+
+    const card = screen.getByTestId("jira-sync-card");
+    expect(screen.getByTestId("jira-sync-compare").getAttribute("data-sync-status")).toBe(
+      "dead_letter",
+    );
+    expect(screen.getByTestId("jira-sync-error").getAttribute("data-retryable")).toBe("false");
+    expect(screen.getByTestId("jira-sync-applied").textContent).toContain("not applied");
+    const retryBtn = screen.getByTestId("jira-sync-retry") as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(true);
+    expect(retryBtn.textContent).toContain("Retrying");
+    expect(screen.getByTestId("jira-sync-action-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("jira-sync-action-error").textContent).toBe("Retry failed: 503");
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(card.querySelector("script")).toBeNull();
+    expect(card.querySelector("img")).toBeNull();
+  });
+
+  it("renders nothing when sync snapshot is absent", () => {
+    const { container } = render(<JiraSyncCard sync={null} canAdmin />);
+    expect(container.textContent).toBe("");
   });
 });
 
