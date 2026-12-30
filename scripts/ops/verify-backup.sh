@@ -60,11 +60,11 @@ else
   fi
 fi
 
-if ! tar -tzf "${BACKUP_DIR}/artifacts.tgz" >/dev/null 2>&1; then
+if ! tar_entries="$(tar -tzf "${BACKUP_DIR}/artifacts.tgz" 2>/dev/null)"; then
   ac_log ERROR "verify-backup: artifacts.tgz is not a readable gzip tar archive"
   exit 1
 fi
-if ! tar -tzf "${BACKUP_DIR}/artifacts.tgz" | grep -q '^artifacts/$'; then
+if ! grep -Fx 'artifacts/' <<< "${tar_entries}" >/dev/null; then
   ac_log ERROR "verify-backup: artifacts.tgz does not contain the artifacts directory"
   exit 1
 fi
