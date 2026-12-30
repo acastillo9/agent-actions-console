@@ -273,12 +273,29 @@ export class OrchestrationRepository {
             : startMode === "automatic"
               ? "pending"
               : "not_required";
-    const factoryState = supervisionPolicy === "factory_v1" ? "active" : "not_applicable";
+    const factoryState: FactoryState =
+      supervisionPolicy !== "factory_v1"
+        ? "not_applicable"
+        : bootstrapState === "failed"
+          ? "failed"
+          : startMode === "automatic" &&
+              bootstrapState !== "prompt_accepted" &&
+              bootstrapState !== "skipped_resume"
+            ? "bootstrapping"
+            : "active";
+    const factoryStateReason: string | null =
+      supervisionPolicy !== "factory_v1"
+        ? null
+        : bootstrapState === "failed"
+          ? "bootstrap_failed"
+          : factoryState === "bootstrapping"
+            ? `bootstrap_${bootstrapState}`
+            : null;
     await queryable.query(
       `INSERT INTO run_orchestration
          (run_id, start_mode, supervision_policy, policy_version, bootstrap_state,
-          bootstrap_gate, factory_state)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
+          bootstrap_gate, factory_state, factory_state_reason)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
        ON CONFLICT (run_id) DO NOTHING`,
       [
         runId,
@@ -288,6 +305,7 @@ export class OrchestrationRepository {
         bootstrapState,
         bootstrapGate,
         factoryState,
+        factoryStateReason,
       ],
     );
     const existing = await this.findByRunId(runId, queryable);
