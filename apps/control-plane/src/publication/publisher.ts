@@ -39,6 +39,12 @@ import type {
   PublisherRepositoryInfo,
 } from "./github.js";
 
+const HEX_SHA_40 = /^[0-9a-f]{40}$/;
+
+function isValidHexSha(value: string): boolean {
+  return HEX_SHA_40.test(value);
+}
+
 export interface PublisherGitContext {
   rootDir: string;
   homeDir: string;
@@ -876,7 +882,11 @@ export class FixedPublisher {
       pr.baseRepositoryFullName.toLowerCase() === fullName &&
       pr.headRepositoryFullName.toLowerCase() === fullName &&
       pr.baseRef === baseBranch &&
-      pr.baseSha === candidate.baseSha &&
+      // GitHub sets pr.base.sha to the live tip of baseRef, which legitimately
+      // advances when another commit merges to the base branch while a run executes.
+      // Candidate baseSha existence on the remote and ancestry of candidate.headSha
+      // are already verified in Git before pushing.
+      isValidHexSha(pr.baseSha) &&
       pr.headRef === candidate.branch &&
       pr.headSha === candidate.headSha &&
       this.isValidPrUrl(pr.url, repository, pr.number)
