@@ -474,4 +474,55 @@ describe("RunStore reducer", () => {
     expect(state.commandErrors).toHaveLength(0);
     expect(state.commandAcks.at(-1)).toMatchObject({ commandId: "cmd-1", duplicate: true });
   });
+
+  it("ignores empty message_block_completed events and settles prior streaming messages", () => {
+    const store = new RunStore();
+    readyRun(store);
+    store.applyEvent(ev("agent_start", {}));
+    store.applyEvent(
+      ev("message_completed", {
+        messageId: "m1",
+        role: "assistant",
+        text: "",
+        thinking: "Checking files",
+      }),
+    );
+    // Tool-only turns that emitted empty thinking_end blocks with no message_completed
+    // must not leave orphan empty "streaming..." cards in the conversation.
+    for (const orphanId of ["m2", "m3", "m4"]) {
+      store.applyEvent(
+        ev("message_block_completed", {
+          messageId: orphanId,
+          contentIndex: 0,
+          kind: "thinking",
+          content: "",
+        }),
+      );
+    }
+    expect(store.getSnapshot().messages.map((m) => m.id)).toEqual(["m1"]);
+
+    // Starting a new assistant message settles any lingering prior streaming message.
+    store.applyEvent(
+      ev("assistant_delta", {
+        messageId: "m5",
+        contentIndex: 0,
+        kind: "thinking",
+        delta: "Drafting fix",
+      }),
+    );
+    expect(messageById(store.getSnapshot(), "m5")?.streaming).toBe(true);
+    store.applyEvent(
+      ev("assistant_delta", {
+        messageId: "m6",
+        contentIndex: 0,
+        kind: "text",
+        delta: "Done",
+      }),
+    );
+    expect(messageById(store.getSnapshot(), "m5")?.streaming).toBe(false);
+    expect(messageById(store.getSnapshot(), "m6")).toMatchObject({
+      text: "Done",
+      streaming: true,
+    });
+  });
 });

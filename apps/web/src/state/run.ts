@@ -228,6 +228,29 @@ function replayGapBaseline(payload: ReplayGapPayload): number {
  * Pure, snapshot-based reducer/store. Every logged event is applied at most
  * once by sequence, and queued events are replaced by authoritative content.
  */
+function settleStreamingMessages(
+  messages: UiMessage[],
+  keepStreamingId?: string,
+): UiMessage[] {
+  let changed = false;
+  const result: UiMessage[] = [];
+  for (const message of messages) {
+    if (!message.streaming || message.id === keepStreamingId) {
+      result.push(message);
+      continue;
+    }
+    changed = true;
+    const isEmptyPlaceholder =
+      message.text.length === 0 &&
+      message.thinking.length === 0 &&
+      message.errorMessage === undefined;
+    if (!isEmptyPlaceholder) {
+      result.push({ ...message, streaming: false });
+    }
+  }
+  return changed ? result : messages;
+}
+
 export class RunStore {
   private state: RunUiState = initialState();
   private readonly listeners = new Set<() => void>();
@@ -282,9 +305,7 @@ export class RunStore {
         };
         const clearedStreaming =
           !run.agentActive && run.status !== "streaming"
-            ? this.state.messages.map((message) =>
-                message.streaming ? { ...message, streaming: false } : message,
-              )
+            ? settleStreamingMessages(this.state.messages)
             : this.state.messages;
         this.commit({ ...base, run, messages: clearedStreaming });
         return;
@@ -293,6 +314,10 @@ export class RunStore {
         const { messageId, contentIndex, delta, kind } = event.payload;
         const existing = this.state.messages.find((message) => message.id === messageId);
         if (existing && !existing.streaming) {
+          this.commit(base);
+          return;
+        }
+        if (existing === undefined && delta.length === 0) {
           this.commit(base);
           return;
         }
@@ -314,13 +339,16 @@ export class RunStore {
           streaming: true,
           createdAt: existing?.createdAt ?? event.timestamp,
         };
+        const baseMessages = existing
+          ? this.state.messages
+          : settleStreamingMessages(this.state.messages);
         this.commit({
           ...base,
           messages: existing
-            ? this.state.messages.map((message) =>
+            ? baseMessages.map((message) =>
                 message.id === messageId ? updated : message,
               )
-            : [...this.state.messages, updated],
+            : [...baseMessages, updated],
         });
         return;
       }
@@ -328,6 +356,12 @@ export class RunStore {
         const { messageId, contentIndex, kind, content } = event.payload;
         const existing = this.state.messages.find((message) => message.id === messageId);
         if (existing && !existing.streaming) {
+          this.commit(base);
+          return;
+        }
+        // Ignore empty completed blocks (e.g. empty thinking_end on tool-only turns)
+        // when no message exists so they do not leave orphan "streaming..." cards.
+        if (existing === undefined && content.length === 0) {
           this.commit(base);
           return;
         }
@@ -345,13 +379,16 @@ export class RunStore {
           streaming: true,
           createdAt: existing?.createdAt ?? event.timestamp,
         };
+        const baseMessages = existing
+          ? this.state.messages
+          : settleStreamingMessages(this.state.messages);
         this.commit({
           ...base,
           messages: existing
-            ? this.state.messages.map((message) =>
+            ? baseMessages.map((message) =>
                 message.id === messageId ? updated : message,
               )
-            : [...this.state.messages, updated],
+            : [...baseMessages, updated],
         });
         return;
       }
@@ -375,13 +412,14 @@ export class RunStore {
             : {}),
           ...(event.payload.truncated === true ? { truncated: true } : {}),
         };
+        const settled = settleStreamingMessages(this.state.messages, event.payload.messageId);
         this.commit({
           ...base,
           messages: existing
-            ? this.state.messages.map((message) =>
+            ? settled.map((message) =>
                 message.id === event.payload.messageId ? updated : message,
               )
-            : [...this.state.messages, updated],
+            : [...settled, updated],
         });
         return;
       }
@@ -580,9 +618,7 @@ export class RunStore {
       case "agent_settled": {
         const status: RunStatus =
           this.state.run.status === "stopping" ? "stopping" : "ready";
-        const messages = this.state.messages.map((message) =>
-          message.streaming ? { ...message, streaming: false } : message,
-        );
+        const messages = settleStreamingMessages(this.state.messages);
         this.commit({
           ...base,
           messages,
@@ -636,9 +672,7 @@ export class RunStore {
           this.commit({
             ...base,
             processExit: exit,
-            messages: this.state.messages.map((message) =>
-              message.streaming ? { ...message, streaming: false } : message,
-            ),
+            messages: settleStreamingMessages(this.state.messages),
             run: {
               ...this.state.run,
               status: "failed",
@@ -659,9 +693,7 @@ export class RunStore {
         this.commit({
           ...base,
           runFinalized: { ...event.payload, timestamp: event.timestamp },
-          messages: this.state.messages.map((message) =>
-            message.streaming ? { ...message, streaming: false } : message,
-          ),
+          messages: settleStreamingMessages(this.state.messages),
           run: {
             ...this.state.run,
             status,

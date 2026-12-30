@@ -1862,6 +1862,7 @@ export class LocalRun implements CommandHost {
       case "thinking_end": {
         const kind = ev.type === "text_end" ? "text" : "thinking";
         const content = typeof ev.content === "string" ? ev.content : "";
+        if (content.length === 0) return;
         const messageId = this.ensureAssistantMessageId();
         const maxChars =
           kind === "text" ? EVENT_LIMITS.maxMessageTextChars : EVENT_LIMITS.maxThinkingChars;
