@@ -132,6 +132,7 @@ export function NewRun({
   };
 
   const handleObjectiveKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.nativeEvent.isComposing || event.repeat) return;
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       void executeDispatch();

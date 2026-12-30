@@ -392,6 +392,7 @@
 }
 
 .status-pill[aria-pressed="true"] .status-pill-count {
+  background: transparent;
   background: color-mix(in srgb, var(--brand-on) 18%, transparent);
   border-color: transparent;
   color: var(--brand-on);

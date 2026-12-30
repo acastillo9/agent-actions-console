@@ -212,6 +212,11 @@ describe("NewRun", () => {
     fireEvent.keyDown(objective, { key: "Enter" });
     expect(mocks.dispatchRun).not.toHaveBeenCalled();
 
+    // Key repeat and IME composition must not trigger unintended dispatch.
+    fireEvent.keyDown(objective, { key: "Enter", metaKey: true, repeat: true });
+    fireEvent.keyDown(objective, { key: "Enter", ctrlKey: true, isComposing: true });
+    expect(mocks.dispatchRun).not.toHaveBeenCalled();
+
     // Cmd+Enter submits.
     fireEvent.keyDown(objective, { key: "Enter", metaKey: true });
     await waitFor(() => expect(mocks.dispatchRun).toHaveBeenCalledTimes(1));

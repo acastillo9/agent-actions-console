@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   isTerminalRunStatus,
   type ControlRunStatus,
@@ -216,7 +216,9 @@ export function RunList({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [repoFilter, setRepoFilter] = useState("all");
   const [quickSearch, setQuickSearch] = useState("");
-  const [dispatchToggle, setDispatchToggle] = useState<boolean | null>(null);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const dispatchInitializedRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   const canShowDispatch =
     session?.canDispatch === true &&
@@ -224,6 +226,7 @@ export function RunList({
     session.repositories.some((repo) => repo.role === "admin");
 
   const refresh = useCallback(async (): Promise<void> => {
+    const seq = ++requestSeqRef.current;
     try {
       const trimmed = appliedJiraQuery.trim();
       const filter: RunListQuery = trimmed
@@ -232,9 +235,17 @@ export function RunList({
           : { jiraIssueKey: trimmed }
         : {};
       const next = await listRuns(100, filter);
+      if (seq !== requestSeqRef.current) return;
       setRuns(next);
       setError(null);
+      if (!dispatchInitializedRef.current) {
+        dispatchInitializedRef.current = true;
+        if (next.length === 0 && trimmed.length === 0) {
+          setDispatchOpen(true);
+        }
+      }
     } catch (caught) {
+      if (seq !== requestSeqRef.current) return;
       if (caught instanceof ApiError && caught.status === 401) {
         onUnauthorized?.();
         return;
@@ -253,9 +264,17 @@ export function RunList({
 
   const loadedRuns = useMemo(() => runs ?? [], [runs]);
 
-  const autoExpandDispatch =
-    runs !== null && runs.length === 0 && appliedJiraQuery.trim().length === 0;
-  const isDispatchOpen = canShowDispatch && (dispatchToggle ?? autoExpandDispatch);
+  const isDispatchOpen = canShowDispatch && dispatchOpen;
+
+  const handleToggleDispatch = (): void => {
+    dispatchInitializedRef.current = true;
+    setDispatchOpen((open) => !open);
+  };
+
+  const handleCloseDispatch = (): void => {
+    dispatchInitializedRef.current = true;
+    setDispatchOpen(false);
+  };
 
   const distinctRepos = useMemo(() => {
     const unique = new Set<string>();
@@ -266,7 +285,14 @@ export function RunList({
   }, [loadedRuns]);
 
   const effectiveRepoFilter =
-    repoFilter === "all" || distinctRepos.includes(repoFilter) ? repoFilter : "all";
+    distinctRepos.length > 1 && distinctRepos.includes(repoFilter) ? repoFilter : "all";
+
+  useEffect(() => {
+    if (runs === null || repoFilter === "all") return;
+    if (distinctRepos.length <= 1 || !distinctRepos.includes(repoFilter)) {
+      setRepoFilter("all");
+    }
+  }, [runs, distinctRepos, repoFilter]);
 
   const metrics = useMemo(() => {
     let active = 0;
@@ -363,9 +389,10 @@ export function RunList({
               type="button"
               className="btn-primary run-list-dispatch-toggle"
               data-testid="dispatch-toggle-button"
+              aria-label={isDispatchOpen ? "Close Dispatch run panel" : "Open Dispatch run panel"}
               aria-expanded={isDispatchOpen}
-              aria-controls="dispatch-drawer"
-              onClick={() => setDispatchToggle(!isDispatchOpen)}
+              aria-controls={isDispatchOpen ? "dispatch-drawer" : undefined}
+              onClick={handleToggleDispatch}
             >
               <Plus size={14} />
               <span>Dispatch run</span>
@@ -381,7 +408,7 @@ export function RunList({
               repositories={session.repositories}
               allowedModels={session.allowedModels}
               onCreated={onOpen}
-              onClose={() => setDispatchToggle(false)}
+              onClose={handleCloseDispatch}
             />
           </div>
         ) : null}
@@ -813,21 +840,13 @@ export function RunList({
                         {run.bootstrapError || run.dispatchError ? (
                           <div className="run-item-errors">
                             {run.bootstrapError ? (
-                              <div
-                                className="run-item-error"
-                                role="status"
-                                data-testid="run-bootstrap-error"
-                              >
+                              <div className="run-item-error" data-testid="run-bootstrap-error">
                                 <AlertTriangle size={13} />
                                 <span>{run.bootstrapError}</span>
                               </div>
                             ) : null}
                             {run.dispatchError ? (
-                              <div
-                                className="run-item-error"
-                                role="status"
-                                data-testid="run-dispatch-error"
-                              >
+                              <div className="run-item-error" data-testid="run-dispatch-error">
                                 <AlertTriangle size={13} />
                                 <span>{run.dispatchError}</span>
                               </div>

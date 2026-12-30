@@ -283,11 +283,13 @@ describe("RunList", () => {
     expect(prLink?.getAttribute("rel")).toContain("noopener");
     expect(linkedMain?.contains(prBox)).toBe(false);
 
-    // Inline error callouts render outside primary <a>.
+    // Inline error callouts render outside primary <a> without live-region spam.
     const bootErr = linkedItem.querySelector('[data-testid="run-bootstrap-error"]');
     const dispErr = linkedItem.querySelector('[data-testid="run-dispatch-error"]');
     expect(bootErr?.textContent).toContain("Bootstrap warning detail");
     expect(dispErr?.textContent).toContain("Dispatch error detail");
+    expect(bootErr?.getAttribute("role")).toBeNull();
+    expect(dispErr?.getAttribute("role")).toBeNull();
     expect(linkedMain?.contains(bootErr)).toBe(false);
     expect(linkedMain?.contains(dispErr)).toBe(false);
 
@@ -524,7 +526,7 @@ describe("RunList", () => {
     await waitFor(() => expect(mocks.listRuns).toHaveBeenCalledWith(100, {}));
     expect((screen.getByTestId("jira-filter-input") as HTMLInputElement).value).toBe("");
 
-    // Stale repo filter fallback: select beta, then Jira query returns only alpha -> alpha is still shown.
+    // Stale repo filter reset: select beta, narrow to alpha only, then clear -> both repos return.
     fireEvent.change(screen.getByTestId("repo-filter-select"), { target: { value: "acme/beta" } });
     expect(screen.getAllByTestId("run-item")).toHaveLength(1);
     mocks.listRuns.mockResolvedValue([repoARun]);
@@ -532,6 +534,19 @@ describe("RunList", () => {
     fireEvent.click(screen.getByTestId("jira-filter-submit"));
     await waitFor(() => expect(screen.getByTestId("run-item-repo").textContent).toBe("acme/alpha"));
     expect(screen.queryByTestId("repo-filter-select")).toBeNull();
+
+    mocks.listRuns.mockResolvedValue([repoARun, repoBRun]);
+    fireEvent.click(screen.getByTestId("jira-filter-clear"));
+    await waitFor(() => expect(screen.getAllByTestId("run-item")).toHaveLength(2));
+    expect((screen.getByTestId("repo-filter-select") as HTMLSelectElement).value).toBe("all");
+
+    // Narrowing to only the selected repo clears hidden repo filter so count does not stay filtered.
+    fireEvent.change(screen.getByTestId("repo-filter-select"), { target: { value: "acme/beta" } });
+    mocks.listRuns.mockResolvedValue([repoBRun]);
+    fireEvent.change(screen.getByTestId("jira-filter-input"), { target: { value: "BETA-1" } });
+    fireEvent.click(screen.getByTestId("jira-filter-submit"));
+    await waitFor(() => expect(screen.queryByTestId("repo-filter-select")).toBeNull());
+    expect(screen.getByTestId("runs-count-meta").textContent).toBe("1 run");
   });
 
   it("handles collapsible Dispatch panel toggle for admins, auto-expands on empty runs, and hides for viewers", async () => {
@@ -553,14 +568,23 @@ describe("RunList", () => {
     await waitFor(() => expect(screen.getAllByTestId("run-item")).toHaveLength(1));
     const toggle = screen.getByTestId("dispatch-toggle-button");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
+    expect(toggle.getAttribute("aria-label")).toBe("Open Dispatch run panel");
     expect(screen.queryByTestId("new-run-panel")).toBeNull();
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.getAttribute("aria-controls")).toBe("dispatch-drawer");
+    expect(toggle.getAttribute("aria-label")).toBe("Close Dispatch run panel");
     expect(screen.getByTestId("new-run-panel")).toBeTruthy();
+    // Submit button has unique accessible name "Dispatch run" even while drawer is open.
+    expect(screen.getByRole("button", { name: "Dispatch run" })).toBe(
+      screen.getByTestId("new-run-submit"),
+    );
 
     fireEvent.click(screen.getByTestId("new-run-close"));
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
     expect(screen.queryByTestId("new-run-panel")).toBeNull();
 
     // Jira filter returning 0 runs must NOT auto-open dispatch drawer.
@@ -571,17 +595,36 @@ describe("RunList", () => {
     expect(screen.queryByTestId("new-run-panel")).toBeNull();
     unmountAdmin();
 
-    // Admin with empty initial runs (no Jira filter): auto-expanded by default, collapsible manually.
-    mocks.listRuns.mockResolvedValue([]);
-    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
-    await waitFor(() => expect(screen.getByTestId("new-run-panel")).toBeTruthy());
-    expect(screen.getByTestId("dispatch-toggle-button").getAttribute("aria-expanded")).toBe("true");
+    // Admin with empty initial runs (no Jira filter): auto-expanded once, stays open across 0 -> >0 poll, and collapsible manually.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mocks.listRuns.mockResolvedValueOnce([]);
+      render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
+      await waitFor(() => expect(screen.getByTestId("new-run-panel")).toBeTruthy());
+      expect(screen.getByTestId("dispatch-toggle-button").getAttribute("aria-expanded")).toBe(
+        "true",
+      );
 
-    fireEvent.click(screen.getByTestId("dispatch-toggle-button"));
-    expect(screen.queryByTestId("new-run-panel")).toBeNull();
-    expect(screen.getByTestId("dispatch-toggle-button").getAttribute("aria-expanded")).toBe(
-      "false",
-    );
+      // Type an objective draft, then let a 1.5s poll return a new run -> drawer stays mounted with draft intact.
+      fireEvent.change(screen.getByTestId("new-run-objective"), {
+        target: { value: "Draft objective in progress" },
+      });
+      mocks.listRuns.mockResolvedValue([makeRun()]);
+      await vi.advanceTimersByTimeAsync(1_600);
+      await waitFor(() => expect(screen.getAllByTestId("run-item")).toHaveLength(1));
+      expect(screen.getByTestId("new-run-panel")).toBeTruthy();
+      expect((screen.getByTestId("new-run-objective") as HTMLTextAreaElement).value).toBe(
+        "Draft objective in progress",
+      );
+
+      fireEvent.click(screen.getByTestId("dispatch-toggle-button"));
+      expect(screen.queryByTestId("new-run-panel")).toBeNull();
+      expect(screen.getByTestId("dispatch-toggle-button").getAttribute("aria-expanded")).toBe(
+        "false",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders error banner on load failure and invokes onUnauthorized on HTTP 401", async () => {
