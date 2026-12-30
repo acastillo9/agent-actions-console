@@ -77,19 +77,19 @@ function safeHttpsUrl(url: string): boolean {
 function publicationStateBadgeClass(state: PublicationSnapshot["state"]): string {
   switch (state) {
     case "verified":
-    case "published":
       return "badge badge-success";
     case "failed":
-    case "rejected":
-    case "expired":
     case "cancelled":
       return "badge badge-danger";
     case "awaiting_approval":
+    case "candidate_pending":
       return "badge badge-warning";
-    case "capturing":
+    case "requested":
     case "approved":
+    case "uploading":
     case "publishing":
-    case "verifying":
+    case "pushed":
+    case "pr_created":
       return "badge badge-info";
     default:
       return "badge";
