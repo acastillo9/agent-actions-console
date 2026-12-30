@@ -8,7 +8,8 @@ afterEach(() => cleanup());
 
 describe("PhaseStepper", () => {
   it("shows all pipeline phases as unknown with explicit unknown evidence when no reports exist", () => {
-    render(<PhaseStepper projection={null} />);
+    const { container } = render(<PhaseStepper projection={null} />);
+    expect(container.querySelector("img")).toBeNull();
     expect(screen.getByTestId("phase-current").textContent).toContain("unknown");
     expect(screen.getByTestId("phase-current-source").textContent).toBe("unknown");
     for (const phase of [
@@ -84,6 +85,77 @@ describe("PhaseStepper", () => {
     expect(screen.getByTestId("phase-step-design_review").textContent).toContain(
       "2026-12-20T01:02:00.000Z",
     );
+  });
+
+  it("renders vertical timeline indicator nodes across completed, waiting_for_approval, active, blocked, pending, and unknown statuses", () => {
+    const projection = makeProjection({
+      currentPhase: "planning",
+      currentPhaseSource: "reported",
+    });
+    projection.phases = projection.phases.map((entry) => {
+      switch (entry.phase) {
+        case "brainstorming":
+          return { ...entry, status: "completed", source: "reported", updatedAt: "2026-12-20T01:00:00.000Z" };
+        case "design_review":
+          return {
+            ...entry,
+            status: "waiting_for_approval",
+            source: "reported",
+            artifactPath: "docs/superpowers/specs/demo.md",
+            updatedAt: "2026-12-20T01:01:00.000Z",
+          };
+        case "planning":
+          return { ...entry, status: "active", source: "reported", updatedAt: "2026-12-20T01:02:00.000Z" };
+        case "plan_review":
+          return { ...entry, status: "blocked", source: "reported", updatedAt: "2026-12-20T01:03:00.000Z" };
+        case "execution":
+          return { ...entry, status: "pending", source: "reported", updatedAt: "2026-12-20T01:04:00.000Z" };
+        default:
+          return entry;
+      }
+    });
+
+    const { container } = render(<PhaseStepper projection={projection} />);
+    expect(container.querySelector("ol.phase-timeline")).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+
+    const completedNode = screen
+      .getByTestId("phase-step-brainstorming")
+      .querySelector('[data-node-status="completed"]');
+    expect(completedNode).not.toBeNull();
+    expect(completedNode?.querySelector("svg")).not.toBeNull();
+
+    const waitingNode = screen
+      .getByTestId("phase-step-design_review")
+      .querySelector('[data-node-status="waiting_for_approval"]');
+    expect(waitingNode).not.toBeNull();
+
+    const artifactChip = screen
+      .getByTestId("phase-step-design_review")
+      .querySelector("code.phase-artifact-chip");
+    expect(artifactChip?.textContent).toBe("docs/superpowers/specs/demo.md");
+
+    const activeNode = screen
+      .getByTestId("phase-step-planning")
+      .querySelector('[data-node-status="active"]');
+    expect(activeNode).not.toBeNull();
+    expect(screen.getByTestId("phase-step-planning").getAttribute("aria-current")).toBe("step");
+
+    const blockedNode = screen
+      .getByTestId("phase-step-plan_review")
+      .querySelector('[data-node-status="blocked"]');
+    expect(blockedNode).not.toBeNull();
+    expect(blockedNode?.querySelector("svg")).not.toBeNull();
+
+    const pendingNode = screen
+      .getByTestId("phase-step-execution")
+      .querySelector('[data-node-status="pending"]');
+    expect(pendingNode).not.toBeNull();
+
+    const unknownNode = screen
+      .getByTestId("phase-step-complete")
+      .querySelector('[data-node-status="unknown"]');
+    expect(unknownNode).not.toBeNull();
   });
 
   it("renders blocked state and conflicting reports without hiding evidence", () => {
