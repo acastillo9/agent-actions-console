@@ -400,14 +400,16 @@ export function registerApprovalTool(pi: PiExtensionApi, state: ApprovalState): 
       "Ask the human operator for an explicit structured decision using a supported dialog " +
       "(select, confirm, input, or editor). Returns approved=true only when the operator explicitly " +
       "selects an approved choice or confirms; cancellation and timeout are never approval. " +
-      "Use for design, plan, finish (push/PR), and security-sensitive actions. Before requesting " +
-      "design or plan approval, output the full design or implementation plan in a visible " +
-      "assistant chat message (not only in thinking blocks or the short summary). Never ask for " +
+      "Use for design, plan, finish (push/PR), and security-sensitive actions. For design or plan " +
+      "approval, output the full design or implementation plan in a visible assistant chat message " +
+      "and call request_superpowers_approval in the same assistant turn (never rely only on " +
+      "thinking blocks or the short summary, and never end a turn asking for approval in chat " +
+      "without calling this tool). Never ask for " +
       "approval of ordinary brainstorming questions as a hard gate—ask those in chat.",
     promptSnippet:
       "Request explicit operator approvals for design, plan, finish, or security-sensitive actions with request_superpowers_approval.",
     promptGuidelines: [
-      "Before calling request_superpowers_approval with kind='design' or kind='plan', write the full design or implementation plan in a visible assistant chat message so the operator can review it in the Conversation view (never rely solely on thinking blocks or the short approval summary).",
+      "When requesting kind='design' or kind='plan' approval, write the full design or implementation plan in a visible assistant chat message AND call request_superpowers_approval in the same assistant turn so the operator sees both the full content and the Approve dialog (never rely solely on thinking blocks or the short approval summary, and never end a turn asking for approval in plain chat text without calling request_superpowers_approval).",
       "Call request_superpowers_approval before finalizing a design or plan and before any push, branch publish, or pull request.",
       "Only proceed with a finish/publish action when the tool result has approved === true; cancellation, dismissal, or timeout is not approval.",
       "Ordinary brainstorming questions belong in normal chat responses, not approval dialogs.",

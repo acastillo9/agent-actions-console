@@ -66,5 +66,11 @@ describe("companion context injection", () => {
     expect(COMPANION_INSTRUCTIONS).toContain(
       "ALWAYS present the full design or implementation plan in a visible assistant chat message",
     );
+    expect(COMPANION_INSTRUCTIONS).toContain(
+      "call request_superpowers_approval in the SAME assistant turn",
+    );
+    expect(COMPANION_INSTRUCTIONS).toContain(
+      "never end a turn asking the operator to approve in plain chat text without calling request_superpowers_approval",
+    );
   });
 });

@@ -85,7 +85,9 @@ describe("request_superpowers_approval tool", () => {
     expect(approved.content[0]?.text).toContain("approved");
     const registeredTool = fake.tools.get("request_superpowers_approval");
     expect(registeredTool?.description).toContain("visible assistant chat message");
+    expect(registeredTool?.description).toContain("same assistant turn");
     expect(registeredTool?.promptGuidelines?.join("\n")).toContain("visible assistant chat message");
+    expect(registeredTool?.promptGuidelines?.join("\n")).toContain("same assistant turn");
 
     ctx.ui.select.mockResolvedValueOnce("Request changes");
     const answered = await fake.callTool("request_superpowers_approval", baseArgs, ctx);
