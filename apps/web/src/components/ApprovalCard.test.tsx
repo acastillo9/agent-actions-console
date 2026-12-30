@@ -282,6 +282,42 @@ describe("ApprovalCard", () => {
     expect(screen.getByTestId("approval-cancel").classList.contains("btn-ghost")).toBe(true);
   });
 
+  it("uses approval.choices[].approved first and never styles negated options as primary CTAs", () => {
+    const dialog = makeDialog({
+      requestId: "d-neg",
+      method: "select",
+      options: [
+        "Ship it",
+        "Do not approve",
+        "Disapprove",
+        "Do not proceed",
+      ],
+    });
+    render(
+      <ApprovalCard
+        projection={approvalProjection({
+          dialogRequestId: "d-neg",
+          choices: [
+            { label: "Ship it", approved: true },
+            { label: "Do not approve", approved: false },
+          ],
+        })}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={vi.fn()}
+      />,
+    );
+    // Structured approved: true choice gets primary styling even without regex keywords.
+    expect(screen.getByTestId("approval-choice-0").classList.contains("primary-button")).toBe(true);
+    // Structured approved: false and unlisted negated labels must remain secondary.
+    expect(screen.getByTestId("approval-choice-1").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-1").classList.contains("primary-button")).toBe(false);
+    expect(screen.getByTestId("approval-choice-2").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-2").classList.contains("primary-button")).toBe(false);
+    expect(screen.getByTestId("approval-choice-3").classList.contains("btn-secondary")).toBe(true);
+    expect(screen.getByTestId("approval-choice-3").classList.contains("primary-button")).toBe(false);
+  });
+
   it("submits feedback forms on Cmd+Enter and Ctrl+Enter while preserving one-shot, plain-Enter, and offline guards", () => {
     const onInputRespond = vi.fn();
     const inputDialog = makeDialog({

@@ -60,6 +60,7 @@ describe("DialogHost", () => {
     ]);
     const input = screen.getByTestId("dialog-input") as HTMLInputElement;
     expect(input.placeholder).toBe("your name");
+    expect(screen.getByRole("textbox", { name: "Name" })).toBe(input);
     fireEvent.change(input, { target: { value: "Andrés" } });
     fireEvent.click(screen.getByTestId("dialog-submit"));
     expect(onRespond).toHaveBeenCalledWith("d1", { value: "Andrés" });
@@ -71,6 +72,7 @@ describe("DialogHost", () => {
     ]);
     const editor = screen.getByTestId("dialog-editor") as HTMLTextAreaElement;
     expect(editor.value).toBe("line one\nline two");
+    expect(screen.getByRole("textbox", { name: "Edit" })).toBe(editor);
     fireEvent.change(editor, { target: { value: "changed" } });
     fireEvent.click(screen.getByTestId("dialog-submit"));
     expect(onRespond).toHaveBeenCalledWith("d1", { value: "changed" });

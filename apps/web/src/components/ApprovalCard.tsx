@@ -142,23 +142,27 @@ function ApprovalItem({
           {pendingDialog.method === "select" ? (
             (pendingDialog.options ?? []).length > 0 ? (
               <div className="approval-choices">
-                {(pendingDialog.options ?? []).map((option, index) => (
-                  <button
-                    key={`${index}-${option}`}
-                    type="button"
-                    className={
-                      /approve|accept|yes|proceed/i.test(option)
-                        ? "primary-button"
-                        : "btn-secondary"
-                    }
-                    data-testid={`approval-choice-${index}`}
-                    data-choice={option}
-                    disabled={disabled}
-                    onClick={() => respond(pendingDialog.requestId, { value: option })}
-                  >
-                    {option}
-                  </button>
-                ))}
+                {(pendingDialog.options ?? []).map((option, index) => {
+                  const choiceMeta = approval.choices.find((choice) => choice.label === option);
+                  const isApproveChoice =
+                    choiceMeta !== undefined
+                      ? choiceMeta.approved
+                      : !/\b(not|no|don't|never|reject|decline|cancel)\b/i.test(option) &&
+                        /\b(approve|accept|yes|proceed)\b/i.test(option);
+                  return (
+                    <button
+                      key={`${index}-${option}`}
+                      type="button"
+                      className={isApproveChoice ? "primary-button" : "btn-secondary"}
+                      data-testid={`approval-choice-${index}`}
+                      data-choice={option}
+                      disabled={disabled}
+                      onClick={() => respond(pendingDialog.requestId, { value: option })}
+                    >
+                      {option}
+                    </button>
+                  );
+                })}
               </div>
             ) : (
               <p className="muted" data-testid="approval-no-choices">

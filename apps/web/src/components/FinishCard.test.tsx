@@ -663,6 +663,8 @@ describe("FinishCard", () => {
       " const safe = true;",
       '-const oldVal = "<script>alert(1)</script>";',
       '+const newVal = "<img src=x onerror=alert(1)>";',
+      "--- SQL comment removed",
+      "+++ count incremented",
     ].join("\n");
     const publication = {
       requestId: "00000000-0000-4000-8000-000000000021",
@@ -731,6 +733,8 @@ describe("FinishCard", () => {
       "context", // const safe = true;
       "del", // -const oldVal...
       "add", // +const newVal...
+      "del", // --- SQL comment removed (deleted line starting with "-- ")
+      "add", // +++ count incremented (added line starting with "++ ")
     ]);
 
     // Clean worktree emerald pill when cleanTree === true

@@ -14,20 +14,20 @@
   font-weight: 500;
   padding: 0.08rem 0.34rem;
   border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.18);
-  border: 1px solid rgba(255, 255, 255, 0.26);
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.24);
   line-height: 1.2;
 }
 
 :root[data-theme="dark"] .gate-kbd {
-  background: rgba(4, 25, 23, 0.26);
-  border-color: rgba(4, 25, 23, 0.38);
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(4, 25, 23, 0.32);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .gate-kbd {
-    background: rgba(4, 25, 23, 0.26);
-    border-color: rgba(4, 25, 23, 0.38);
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(4, 25, 23, 0.32);
   }
 }
 

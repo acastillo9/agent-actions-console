@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { DialogResponse } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
 
@@ -61,6 +61,7 @@ function DialogCard({
   connected: boolean;
   onRespond: (requestId: string, response: DialogResponse) => void;
 }) {
+  const titleId = useId();
   const [text, setText] = useState(
     dialog.method === "editor" ? (dialog.prefill ?? "") : "",
   );
@@ -97,7 +98,9 @@ function DialogCard({
       data-request-id={dialog.requestId}
     >
       <header className="dialog-header">
-        <h3 data-testid="dialog-title">{dialog.title ?? dialog.method}</h3>
+        <h3 id={titleId} data-testid="dialog-title">
+          {dialog.title ?? dialog.method}
+        </h3>
         <span className="badge dialog-method-pill" data-testid="dialog-method">
           {dialog.method}
         </span>
@@ -159,6 +162,7 @@ function DialogCard({
           {dialog.method === "editor" ? (
             <textarea
               className="dialog-textarea"
+              aria-labelledby={titleId}
               data-testid="dialog-editor"
               value={text}
               rows={5}
@@ -169,6 +173,7 @@ function DialogCard({
           ) : (
             <input
               className="dialog-input"
+              aria-labelledby={titleId}
               data-testid="dialog-input"
               type="text"
               value={text}

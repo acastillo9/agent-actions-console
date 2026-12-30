@@ -43,11 +43,18 @@ export type DiffLineKind = "header" | "hunk" | "add" | "del" | "context";
 export function classifyDiffLine(line: string): DiffLineKind {
   if (
     line.startsWith("diff --git ") ||
-    line.startsWith("--- ") ||
-    line.startsWith("+++ ") ||
+    line.startsWith("--- a/") ||
+    line.startsWith('--- "a/') ||
+    line === "--- /dev/null" ||
+    line.startsWith("+++ b/") ||
+    line.startsWith('+++ "b/') ||
+    line === "+++ /dev/null" ||
     line.startsWith("index ") ||
     line.startsWith("new file mode ") ||
-    line.startsWith("deleted file mode ")
+    line.startsWith("deleted file mode ") ||
+    line.startsWith("old mode ") ||
+    line.startsWith("new mode ") ||
+    line.startsWith("Binary files ")
   ) {
     return "header";
   }
