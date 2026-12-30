@@ -30,6 +30,7 @@
 /* Unified Sticky Command Bar & Workspace Shell */
 
 .workspace-app {
+  --workspace-bar-min-height: 54px;
   --workspace-bar-height: 54px;
   max-width: none;
   padding: 0;
@@ -61,7 +62,9 @@
 
 .workspace-command-bar-inner {
   max-width: 1600px;
-  min-height: var(--workspace-bar-height);
+  /* Keep decoupled from --workspace-bar-height (written by ResizeObserver on the outer
+     header including border-bottom/alert) to avoid an infinite height feedback loop. */
+  min-height: var(--workspace-bar-min-height);
   margin: 0 auto;
   padding: 0.42rem var(--space-4);
   display: flex;

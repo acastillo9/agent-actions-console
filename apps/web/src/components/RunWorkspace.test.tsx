@@ -330,11 +330,20 @@ describe("RunWorkspace dashboard layout", () => {
         toJSON: () => ({}),
       });
 
+      const setPropertySpy = vi.spyOn(appEl.style, "setProperty");
+
       act(() => {
         observedCallback?.([], {} as ResizeObserver);
       });
 
       expect(appEl.style.getPropertyValue("--workspace-bar-height")).toBe("105px");
+      expect(setPropertySpy).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        observedCallback?.([], {} as ResizeObserver);
+      });
+      expect(setPropertySpy).toHaveBeenCalledTimes(1);
+
       unmount();
       expect(disconnect).toHaveBeenCalledTimes(1);
     } finally {

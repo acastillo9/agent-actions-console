@@ -86,7 +86,10 @@ export function RunWorkspace({
     const syncBarHeight = (): void => {
       const height = Math.ceil(barEl.getBoundingClientRect().height);
       if (height > 0) {
-        appEl.style.setProperty("--workspace-bar-height", `${height}px`);
+        const next = `${height}px`;
+        if (appEl.style.getPropertyValue("--workspace-bar-height") !== next) {
+          appEl.style.setProperty("--workspace-bar-height", next);
+        }
       }
     };
 
