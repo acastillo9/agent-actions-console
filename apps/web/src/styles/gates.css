@@ -24,16 +24,26 @@
   border-color: rgba(4, 25, 23, 0.38);
 }
 
-.gate-kbd-secondary {
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .gate-kbd {
+    background: rgba(4, 25, 23, 0.26);
+    border-color: rgba(4, 25, 23, 0.38);
+  }
+}
+
+.gate-kbd-secondary,
+:root[data-theme="dark"] .gate-kbd-secondary {
   background: var(--surface-subtle);
   border-color: var(--border);
   color: var(--text-muted);
 }
 
-:root[data-theme="dark"] .gate-kbd-secondary {
-  background: var(--surface-subtle);
-  border-color: var(--border);
-  color: var(--text-muted);
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .gate-kbd-secondary {
+    background: var(--surface-subtle);
+    border-color: var(--border);
+    color: var(--text-muted);
+  }
 }
 
 .gate-cancel-btn {
@@ -219,6 +229,7 @@
   background: var(--surface-elevated);
   border: 1px solid var(--brand);
   border-left: 4px solid var(--brand);
+  box-shadow: var(--shadow-md);
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--brand) 16%, transparent),
     0 8px 22px -6px color-mix(in srgb, var(--brand) 22%, transparent),
@@ -228,6 +239,7 @@
 .panel.approval-card-amber {
   border-color: var(--warning-border);
   border-left: 4px solid var(--warning-text);
+  box-shadow: var(--shadow-md);
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--warning-text) 18%, transparent),
     0 8px 22px -6px color-mix(in srgb, var(--warning-text) 22%, transparent),
@@ -468,6 +480,7 @@
 
 .finish-option-available {
   border-color: var(--success-border);
+  background: var(--surface);
   background: color-mix(in srgb, var(--success-bg) 35%, var(--surface));
 }
 
@@ -685,6 +698,7 @@
   font-size: 0.76rem;
   padding: 0.1rem 0.42rem;
   border-radius: var(--radius-sm);
+  background: var(--danger-bg);
   background: color-mix(in srgb, var(--danger-text) 12%, transparent);
   border: 1px solid var(--danger-border);
   color: var(--danger-text);
