@@ -28,6 +28,7 @@ import type { PublicationService } from "../publication/service.js";
 import type { PublicationReceiptRecord } from "../publication/repository.js";
 import type {
   EnsureOrchestrationInput,
+  OrchestrationPatch,
   OrchestrationRecord,
   OrchestrationRepository,
 } from "./repository.js";
@@ -137,12 +138,12 @@ export class OrchestrationService {
 
   async prepareForRegistration(runId: string): Promise<void> {
     await this.withRunLock(runId, async () => {
-      await this.reconcileBootstrapLocked(runId, {
+      const bootstrapPatch = await this.reconcileBootstrapLocked(runId, {
         createCommands: true,
         allowSend: false,
         connection: null,
       });
-      await this.refreshFactoryStateLocked(runId);
+      await this.refreshFactoryStateLocked(runId, bootstrapPatch);
     });
   }
 
@@ -163,23 +164,23 @@ export class OrchestrationService {
         if (!sent) break;
         await this.deps.commands.markDelivered(runId, command.commandId).catch(() => undefined);
       }
-      await this.reconcileBootstrapLocked(runId, {
+      const bootstrapPatch = await this.reconcileBootstrapLocked(runId, {
         createCommands: false,
         allowSend: false,
         connection: null,
       });
-      await this.refreshFactoryStateLocked(runId);
+      await this.refreshFactoryStateLocked(runId, bootstrapPatch);
     });
   }
 
   async onCommandsDelivered(runId: string): Promise<void> {
     await this.withRunLock(runId, async () => {
-      await this.reconcileBootstrapLocked(runId, {
+      const bootstrapPatch = await this.reconcileBootstrapLocked(runId, {
         createCommands: false,
         allowSend: false,
         connection: null,
       });
-      await this.refreshFactoryStateLocked(runId);
+      await this.refreshFactoryStateLocked(runId, bootstrapPatch);
     });
   }
 
@@ -192,12 +193,12 @@ export class OrchestrationService {
         // runner_registered + runner_policy are sent.
         return;
       }
-      await this.reconcileBootstrapLocked(runId, {
+      const bootstrapPatch = await this.reconcileBootstrapLocked(runId, {
         createCommands: true,
         allowSend: candidate !== null,
         connection: candidate,
       });
-      await this.refreshFactoryStateLocked(runId);
+      await this.refreshFactoryStateLocked(runId, bootstrapPatch);
     });
   }
 
@@ -215,12 +216,12 @@ export class OrchestrationService {
     await this.withRunLock(runId, async () => {
       await this.deps.orchestration.ensure(runId);
       await this.handleApprovalEventLocked(runId, event);
-      await this.reconcileBootstrapLocked(runId, {
+      const bootstrapPatch = await this.reconcileBootstrapLocked(runId, {
         createCommands: true,
         allowSend: true,
         connection: connection ?? this.deps.registry.getRunner(runId) ?? null,
       });
-      await this.refreshFactoryStateLocked(runId);
+      await this.refreshFactoryStateLocked(runId, bootstrapPatch);
     });
     if (event.type === "run_finalized") {
       const receipt = event.payload.publicationReceipt ?? null;
@@ -450,33 +451,33 @@ export class OrchestrationService {
       allowSend: boolean;
       connection: RunnerConnection | null;
     },
-  ): Promise<void> {
+  ): Promise<OrchestrationPatch | null> {
     const run = await this.deps.runs.findById(runId);
-    if (!run) return;
+    if (!run) return null;
     const record = await this.deps.orchestration.ensure(runId);
-    if (record.startMode !== "automatic") return;
+    if (record.startMode !== "automatic") return null;
     if (run.resumeFromCheckpointId !== null || run.resumeFromRunId !== null) {
       if (
         record.bootstrapState !== "skipped_resume" ||
         record.gates.bootstrap !== "skipped_resume"
       ) {
-        await this.deps.orchestration.update(runId, {
+        return {
           bootstrapState: "skipped_resume",
           bootstrapError: null,
           gates: { bootstrap: "skipped_resume" },
-        });
+        };
       }
-      return;
+      return null;
     }
     if (
       record.bootstrapState === "failed" ||
       record.bootstrapState === "prompt_accepted"
     ) {
-      return;
+      return null;
     }
     // Bootstrap authority begins only after a runner has successfully
     // correlated with the pending run and registered.
-    if (run.runnerConnectedAt === null) return;
+    if (run.runnerConnectedAt === null) return null;
 
     const objective = run.objective ?? "";
     const objectiveValid =
@@ -488,7 +489,7 @@ export class OrchestrationService {
         runId,
         "Automatic bootstrap requires a valid non-empty objective",
       );
-      return;
+      return null;
     }
     const objectiveHash = sha256Hex(objective);
     if (record.objectiveHash !== null && record.objectiveHash !== objectiveHash) {
@@ -496,7 +497,7 @@ export class OrchestrationService {
         runId,
         "Automatic bootstrap objective does not match the persisted objective hash",
       );
-      return;
+      return null;
     }
     const startId = OrchestrationService.startCommandId(runId);
     const promptId = OrchestrationService.promptCommandId(runId);
@@ -506,7 +507,7 @@ export class OrchestrationService {
         runId,
         startCommand.error?.message ?? "Bootstrap start command failed",
       );
-      return;
+      return null;
     }
     let currentStart = startCommand;
     if (currentStart === null && options.createCommands) {
@@ -550,12 +551,11 @@ export class OrchestrationService {
           bootstrapState = "start_sent";
         }
       }
-      await this.updateBootstrapStateLocked(runId, {
+      return this.buildBootstrapStatePatch(record, {
         state: bootstrapState,
         startCommandId: startId,
         objectiveHash,
       });
-      return;
     }
 
     const latestState = await this.deps.events.latestRunState(runId);
@@ -569,7 +569,7 @@ export class OrchestrationService {
         runId,
         promptCommand.error?.message ?? "Bootstrap objective prompt failed",
       );
-      return;
+      return null;
     }
     if (promptCommand === null && options.createCommands && ready) {
       const command: BrowserCommand = {
@@ -590,12 +590,11 @@ export class OrchestrationService {
     }
 
     if (promptCommand === null) {
-      await this.updateBootstrapStateLocked(runId, {
+      return this.buildBootstrapStatePatch(record, {
         state: "start_accepted",
         startCommandId: startId,
         objectiveHash,
       });
-      return;
     }
 
     let promptState: OrchestrationRecord["bootstrapState"];
@@ -614,7 +613,7 @@ export class OrchestrationService {
         promptState = "prompt_sent";
       }
     }
-    await this.updateBootstrapStateLocked(runId, {
+    return this.buildBootstrapStatePatch(record, {
       state: promptState,
       startCommandId: startId,
       promptCommandId: promptId,
@@ -643,8 +642,8 @@ export class OrchestrationService {
     return sent;
   }
 
-  private async updateBootstrapStateLocked(
-    runId: string,
+  private buildBootstrapStatePatch(
+    record: OrchestrationRecord,
     input: {
       state: OrchestrationRecord["bootstrapState"];
       startCommandId?: string | null;
@@ -652,8 +651,7 @@ export class OrchestrationService {
       objectiveHash?: string | null;
       error?: string | null;
     },
-  ): Promise<void> {
-    const record = await this.deps.orchestration.ensure(runId);
+  ): OrchestrationPatch | null {
     const bootstrapGate: FactoryGateState["bootstrap"] =
       input.state === "prompt_accepted"
         ? "satisfied"
@@ -683,16 +681,16 @@ export class OrchestrationService {
       record.bootstrapError === error &&
       record.gates.bootstrap === bootstrapGate
     ) {
-      return;
+      return null;
     }
-    await this.deps.orchestration.update(runId, {
+    return {
       bootstrapState: input.state,
       bootstrapStartCommandId: startCommandId,
       bootstrapPromptCommandId: promptCommandId,
       objectiveHash,
       bootstrapError: error,
       gates: { bootstrap: bootstrapGate },
-    });
+    };
   }
 
   private async markBootstrapFailedLocked(runId: string, message: string): Promise<void> {
@@ -959,16 +957,48 @@ export class OrchestrationService {
   // Host-owned factory state / gates
   // -------------------------------------------------------------------------
 
-  private async refreshFactoryStateLocked(runId: string): Promise<void> {
+  private async refreshFactoryStateLocked(
+    runId: string,
+    bootstrapPatch: OrchestrationPatch | null = null,
+  ): Promise<void> {
     const run = await this.deps.runs.findById(runId);
     if (!run) return;
-    const record = await this.deps.orchestration.ensure(runId);
+    const persisted = await this.deps.orchestration.ensure(runId);
+    const record: OrchestrationRecord =
+      bootstrapPatch === null
+        ? persisted
+        : {
+            ...persisted,
+            bootstrapState: bootstrapPatch.bootstrapState ?? persisted.bootstrapState,
+            bootstrapStartCommandId:
+              bootstrapPatch.bootstrapStartCommandId !== undefined
+                ? bootstrapPatch.bootstrapStartCommandId
+                : persisted.bootstrapStartCommandId,
+            bootstrapPromptCommandId:
+              bootstrapPatch.bootstrapPromptCommandId !== undefined
+                ? bootstrapPatch.bootstrapPromptCommandId
+                : persisted.bootstrapPromptCommandId,
+            objectiveHash:
+              bootstrapPatch.objectiveHash !== undefined
+                ? bootstrapPatch.objectiveHash
+                : persisted.objectiveHash,
+            bootstrapError:
+              bootstrapPatch.bootstrapError !== undefined
+                ? bootstrapPatch.bootstrapError
+                : persisted.bootstrapError,
+            gates: {
+              ...persisted.gates,
+              ...(bootstrapPatch.gates ?? {}),
+            },
+          };
     if (record.supervisionPolicy !== "factory_v1") {
       if (
-        record.factoryState !== "not_applicable" ||
-        record.factoryStateReason !== null
+        bootstrapPatch !== null ||
+        persisted.factoryState !== "not_applicable" ||
+        persisted.factoryStateReason !== null
       ) {
         await this.deps.orchestration.update(runId, {
+          ...(bootstrapPatch ?? {}),
           factoryState: "not_applicable",
           factoryStateReason: null,
         });
@@ -1122,27 +1152,29 @@ export class OrchestrationService {
     }
 
     const gateChanged =
-      record.gates.bootstrap !== gates.bootstrap ||
-      record.gates.designApproval !== gates.designApproval ||
-      record.gates.planApproval !== gates.planApproval ||
-      record.gates.execution !== gates.execution ||
-      record.gates.review !== gates.review ||
-      record.gates.verification !== gates.verification ||
-      record.gates.finish !== gates.finish ||
-      record.gates.finishOption !== gates.finishOption ||
-      record.gates.publication !== gates.publication;
+      persisted.gates.bootstrap !== gates.bootstrap ||
+      persisted.gates.designApproval !== gates.designApproval ||
+      persisted.gates.planApproval !== gates.planApproval ||
+      persisted.gates.execution !== gates.execution ||
+      persisted.gates.review !== gates.review ||
+      persisted.gates.verification !== gates.verification ||
+      persisted.gates.finish !== gates.finish ||
+      persisted.gates.finishOption !== gates.finishOption ||
+      persisted.gates.publication !== gates.publication;
     const failuresChanged =
-      JSON.stringify(record.verificationFailures) !==
+      JSON.stringify(persisted.verificationFailures) !==
       JSON.stringify(evidence.verification.unresolvedFailures);
     if (
+      bootstrapPatch === null &&
       !gateChanged &&
-      record.factoryState === factoryState &&
-      record.factoryStateReason === reason &&
+      persisted.factoryState === factoryState &&
+      persisted.factoryStateReason === reason &&
       !failuresChanged
     ) {
       return;
     }
     await this.deps.orchestration.update(runId, {
+      ...(bootstrapPatch ?? {}),
       factoryState,
       factoryStateReason: reason,
       gates,

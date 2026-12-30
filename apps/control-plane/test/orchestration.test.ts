@@ -306,6 +306,34 @@ describe("automatic factory bootstrap and durable orchestration", () => {
       startMode: "automatic",
       supervisionPolicy: "factory_v1",
     });
+    let detail = await fetchJson<{
+      run: {
+        startMode: string;
+        supervisionPolicy: string;
+        bootstrapState: string;
+        factoryState: string;
+        factoryStateReason: string | null;
+        orchestration: {
+          startMode: string;
+          supervisionPolicy: string;
+          bootstrapState: string;
+          bootstrapStartCommandId: string | null;
+          bootstrapPromptCommandId: string | null;
+          objectiveHash: string | null;
+          factoryState: string;
+          factoryStateReason: string | null;
+          gates: { bootstrap: string };
+        };
+      };
+    }>(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
+    expect(detail.body.run).toMatchObject({
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+      bootstrapState: "pending",
+      factoryState: "bootstrapping",
+      factoryStateReason: "bootstrap_pending",
+    });
+
     const runner = await connectRunner(
       ctx,
       registration(runId, { startMode: "automatic", supervisionPolicy: "factory_v1" }),
@@ -328,29 +356,13 @@ describe("automatic factory bootstrap and durable orchestration", () => {
     ).toBe(false);
 
     await waitForState(ctx.url, runId, "start_sent");
-    let detail = await fetchJson<{
-      run: {
-        startMode: string;
-        supervisionPolicy: string;
-        bootstrapState: string;
-        factoryState: string;
-        orchestration: {
-          startMode: string;
-          supervisionPolicy: string;
-          bootstrapState: string;
-          bootstrapStartCommandId: string | null;
-          bootstrapPromptCommandId: string | null;
-          objectiveHash: string | null;
-          factoryState: string;
-          gates: { bootstrap: string };
-        };
-      };
-    }>(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
+    detail = await fetchJson(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
     expect(detail.body.run).toMatchObject({
       startMode: "automatic",
       supervisionPolicy: "factory_v1",
       bootstrapState: "start_sent",
       factoryState: "bootstrapping",
+      factoryStateReason: "bootstrap_start_sent",
     });
     expect(detail.body.run.orchestration.bootstrapStartCommandId).toBe(startCommandId);
     expect(detail.body.run.orchestration.objectiveHash).toMatch(/^[0-9a-f]{64}$/);
@@ -401,6 +413,7 @@ describe("automatic factory bootstrap and durable orchestration", () => {
     expect(detail.body.run).toMatchObject({
       bootstrapState: "prompt_sent",
       factoryState: "bootstrapping",
+      factoryStateReason: "bootstrap_prompt_sent",
     });
     expect(detail.body.run.orchestration.bootstrapPromptCommandId).toBe(
       `bootstrap:prompt:${runId}`,
@@ -415,17 +428,7 @@ describe("automatic factory bootstrap and durable orchestration", () => {
       }),
     );
     await waitForState(ctx.url, runId, "prompt_accepted");
-    const factoryDeadline = Date.now() + 3_000;
-    for (;;) {
-      detail = await fetchJson(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
-      if (
-        detail.body.run.factoryState === "waiting_for_human_input" ||
-        Date.now() > factoryDeadline
-      ) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    detail = await fetchJson(`${ctx.url}/api/runs/${runId}`, OPERATOR_TOKEN);
     expect(detail.body.run).toMatchObject({
       bootstrapState: "prompt_accepted",
       factoryState: "waiting_for_human_input",
@@ -453,6 +456,133 @@ describe("automatic factory bootstrap and durable orchestration", () => {
       { command_id: `bootstrap:start:${runId}`, state: "completed", sender_type: "system" },
       { command_id: `bootstrap:prompt:${runId}`, state: "completed", sender_type: "system" },
     ]);
+  });
+
+  it("persists bootstrapState and factoryState atomically across initial creation and bootstrap transitions", async () => {
+    const ctx = await startServer();
+    const autoFactoryRunId = await createPendingRun(ctx, {
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1001,
+    });
+    const manualFactoryRunId = await createPendingRun(ctx, {
+      startMode: "manual",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1002,
+    });
+    const resumeFactoryRunId = await createPendingRun(ctx, {
+      startMode: "automatic",
+      supervisionPolicy: "factory_v1",
+      githubRunId: 1003,
+      resumeFromRunId: manualFactoryRunId,
+    });
+    const autoLegacyRunId = await createPendingRun(ctx, {
+      startMode: "automatic",
+      supervisionPolicy: "legacy",
+      githubRunId: 1004,
+    });
+
+    expect(await ctx.server.orchestrationRepo.findByRunId(autoFactoryRunId)).toMatchObject({
+      bootstrapState: "pending",
+      factoryState: "bootstrapping",
+      factoryStateReason: "bootstrap_pending",
+    });
+    expect(await ctx.server.orchestrationRepo.findByRunId(manualFactoryRunId)).toMatchObject({
+      bootstrapState: "not_required",
+      factoryState: "active",
+      factoryStateReason: null,
+    });
+    expect(await ctx.server.orchestrationRepo.findByRunId(resumeFactoryRunId)).toMatchObject({
+      bootstrapState: "skipped_resume",
+      factoryState: "active",
+      factoryStateReason: null,
+    });
+    expect(await ctx.server.orchestrationRepo.findByRunId(autoLegacyRunId)).toMatchObject({
+      bootstrapState: "pending",
+      factoryState: "not_applicable",
+      factoryStateReason: null,
+    });
+
+    const persistedSnapshots: Array<{
+      bootstrapState: string;
+      factoryState: string;
+      factoryStateReason: string | null;
+    }> = [];
+    const originalUpdate = ctx.server.orchestrationRepo.update.bind(ctx.server.orchestrationRepo);
+    ctx.server.orchestrationRepo.update = async (id, patch, queryable) => {
+      const updated = await originalUpdate(id, patch, queryable);
+      if (id === autoFactoryRunId) {
+        persistedSnapshots.push({
+          bootstrapState: updated.bootstrapState,
+          factoryState: updated.factoryState,
+          factoryStateReason: updated.factoryStateReason,
+        });
+      }
+      return updated;
+    };
+
+    const runner = await connectRunner(
+      ctx,
+      registration(autoFactoryRunId, {
+        githubRunId: 1001,
+        startMode: "automatic",
+        supervisionPolicy: "factory_v1",
+      }),
+    );
+    cleanups.push(() => runner.close());
+    const startFrame = await runner.waitFor(
+      (frame) => frame.type === "runner_command" && frame.command.type === "start",
+    );
+    if (startFrame.type !== "runner_command") throw new Error("missing start");
+    await waitForState(ctx.url, autoFactoryRunId, "start_sent");
+
+    await sendRunnerEvent(
+      runner,
+      makeEvent(autoFactoryRunId, 1, "run_state", {
+        status: "ready",
+        agentActive: false,
+        sessionId: "s1",
+        sessionFile: "/tmp/s1.jsonl",
+        model: "fake-model",
+        cwd: "/tmp/target",
+        queue: { steering: [], followUp: [] },
+        pendingDialogIds: [],
+        lastError: null,
+      }),
+    );
+    await sendRunnerEvent(
+      runner,
+      makeEvent(autoFactoryRunId, 2, "command_ack", {
+        commandId: startFrame.command.commandId,
+        commandType: "start",
+      }),
+    );
+    const promptFrame = await runner.waitFor(
+      (frame) => frame.type === "runner_command" && frame.command.type === "prompt",
+    );
+    if (promptFrame.type !== "runner_command") throw new Error("missing prompt");
+    await waitForState(ctx.url, autoFactoryRunId, "prompt_sent");
+
+    await sendRunnerEvent(
+      runner,
+      makeEvent(autoFactoryRunId, 3, "command_ack", {
+        commandId: promptFrame.command.commandId,
+        commandType: "prompt",
+      }),
+    );
+    await waitForState(ctx.url, autoFactoryRunId, "prompt_accepted");
+
+    expect(persistedSnapshots.map((snapshot) => snapshot.bootstrapState)).toEqual(
+      expect.arrayContaining(["start_sent", "prompt_sent", "prompt_accepted"]),
+    );
+    for (const snapshot of persistedSnapshots) {
+      if (snapshot.bootstrapState === "prompt_accepted") {
+        expect(snapshot.factoryState).toBe("waiting_for_human_input");
+      } else {
+        expect(snapshot.factoryState).toBe("bootstrapping");
+        expect(snapshot.factoryStateReason).toBe(`bootstrap_${snapshot.bootstrapState}`);
+      }
+    }
   });
 
   it("redelivers unfinished bootstrap commands on reconnect and never duplicates acknowledged work", async () => {
