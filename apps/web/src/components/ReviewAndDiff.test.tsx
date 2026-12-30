@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffPanel } from "./DiffPanel";
 import { ReviewTimeline } from "./ReviewTimeline";
 import { makeArtifact, makeProjection } from "./workflowTestFixtures";
@@ -198,5 +198,80 @@ describe("DiffPanel", () => {
     expect(screen.getByTestId("diff-empty-content").textContent).toContain(
       "No working tree changes",
     );
+  });
+
+  it("renders syntax-tinted unified diff lines as pure React text nodes with exact maxChars invariance", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const lines = [
+      "diff --git a/src/app.tsx b/src/app.tsx",
+      "index 1111111..2222222 100644",
+      "--- a/src/app.tsx",
+      "+++ b/src/app.tsx",
+      "@@ -1,4 +1,4 @@",
+      " const untouched = true;",
+      '-const oldVal = "<script>alert(1)</script>";',
+      '+const newVal = "<img src=x onerror=alert(1)>";',
+      "--- SQL comment removed",
+      "+++ count incremented",
+    ];
+    const diffText = lines.join("\n");
+    const diff = makeArtifact({
+      path: ".agent-actions-console/git-diff.patch",
+      kind: "diff",
+      synthetic: true,
+      content: diffText,
+      gitRef: { branch: "feature/aac-ui-workflow-inspector", commit: "d".repeat(40) },
+    });
+
+    const { container, rerender } = render(
+      <DiffPanel projection={makeProjection()} artifacts={{ [diff.path]: diff }} />,
+    );
+
+    const diffEl = screen.getByTestId("diff-content");
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+
+    const lineEls = Array.from(diffEl.querySelectorAll(".diff-line"));
+    expect(lineEls).toHaveLength(lines.length);
+    expect(lineEls.map((el) => el.getAttribute("data-diff-line"))).toEqual([
+      "header",
+      "header",
+      "header",
+      "header",
+      "hunk",
+      "context",
+      "del",
+      "add",
+      "del",
+      "add",
+    ]);
+    expect(lineEls[0]?.classList.contains("diff-line-header")).toBe(true);
+    expect(lineEls[4]?.classList.contains("diff-line-hunk")).toBe(true);
+    expect(lineEls[5]?.classList.contains("diff-line-context")).toBe(true);
+    expect(lineEls[6]?.classList.contains("diff-line-del")).toBe(true);
+    expect(lineEls[7]?.classList.contains("diff-line-add")).toBe(true);
+
+    // Zero extra characters injected inside diff-content
+    expect(diffEl.textContent).toBe(lines.join(""));
+
+    // Sibling path copy button works without mutating path text
+    const copyBtn = screen.getByTestId("diff-path-copy");
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(".agent-actions-console/git-diff.patch");
+    });
+
+    // Multi-line maxChars cap invariance: textContent never exceeds maxChars
+    rerender(
+      <DiffPanel projection={makeProjection()} artifacts={{ [diff.path]: diff }} maxChars={55} />,
+    );
+    expect(screen.getByTestId("diff-truncated")).toBeTruthy();
+    expect(screen.getByTestId("diff-content").textContent?.length).toBeLessThanOrEqual(55);
   });
 });
