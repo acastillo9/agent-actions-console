@@ -255,11 +255,6 @@ async function connectOperator(harness: Harness, runId: string): Promise<Operato
     `${harness.server.wsUrl}?runId=${encodeURIComponent(runId)}`,
     { headers: { Authorization: `Bearer ${harness.operatorToken}` } },
   );
-  await new Promise<void>((resolveOpen, reject) => {
-    ws.once("open", () => resolveOpen());
-    ws.once("error", reject);
-    ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
-  });
   const events: BridgeEvent[] = [];
   const rawFrames: string[] = [];
   const waiters = new Set<{
@@ -291,6 +286,11 @@ async function connectOperator(harness: Harness, runId: string): Promise<Operato
     }
   });
   const closed = new Promise<void>((resolveClose) => ws.once("close", () => resolveClose()));
+  await new Promise<void>((resolveOpen, reject) => {
+    ws.once("open", () => resolveOpen());
+    ws.once("error", reject);
+    ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+  });
   const client: OperatorEventClient = {
     events,
     rawFrames,
