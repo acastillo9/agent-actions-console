@@ -999,8 +999,8 @@ describe("Jira lifecycle synchronization and rollout", () => {
         jiraOverrides: {
           syncMaxAttempts: 3,
           syncIntervalMs: 50,
-          syncRetryBaseDelayMs: 250,
-          syncRetryMaxDelayMs: 500,
+          syncRetryBaseDelayMs: 600,
+          syncRetryMaxDelayMs: 1_200,
         },
       });
 
@@ -1008,8 +1008,12 @@ describe("Jira lifecycle synchronization and rollout", () => {
       const issueA = addIssue(harness, { key: "PROJ-401" });
       const issueB = addIssue(harness, { key: "PROJ-402" });
       harness.jira.failNextTransitionPosts(2, 500, { issueId: issueA.issueId });
-      expect((await sendReadyWebhook(harness, issueA, "delivery-retry-a")).status).toBe(202);
-      expect((await sendReadyWebhook(harness, issueB, "delivery-retry-b")).status).toBe(202);
+      const [webhookA, webhookB] = await Promise.all([
+        sendReadyWebhook(harness, issueA, "delivery-retry-a"),
+        sendReadyWebhook(harness, issueB, "delivery-retry-b"),
+      ]);
+      expect(webhookA.status).toBe(202);
+      expect(webhookB.status).toBe(202);
       const workA = await waitForWorkItem(harness, issueA.issueId, (row) => row.state === "dispatched");
       await waitForWorkItem(harness, issueB.issueId, (row) => row.state === "dispatched");
       await waitForIssueStatus(harness, issueB.issueId, "In Progress", 5_000);
