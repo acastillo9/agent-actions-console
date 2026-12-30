@@ -2,6 +2,8 @@ import type {
   WorkflowArtifactSnapshot,
   WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
+import { CopyButton } from "./CopyButton";
+import { classifyDiffLine } from "./FinishCard";
 
 export interface DiffPanelProps {
   projection: WorkflowProjectionSnapshot | null;
@@ -24,6 +26,7 @@ export function DiffPanel({ projection, artifacts = {}, maxChars = 14_000 }: Dif
       </section>
     );
   }
+  const diffPath = latest?.path ?? fallbackMeta?.path ?? ".agent-actions-console/git-diff.patch";
   const content = latest?.content ?? null;
   const cap = Math.max(1, Math.min(maxChars, 24_000));
   const truncatedByUi = content !== null && content.length > cap;
@@ -36,12 +39,30 @@ export function DiffPanel({ projection, artifacts = {}, maxChars = 14_000 }: Dif
   return (
     <section className="panel diff-panel" aria-label="Working tree diff" data-testid="diff-panel">
       <h2>Diff</h2>
-      <p className="muted">
-        <code>{latest?.path ?? fallbackMeta?.path ?? ".agent-actions-console/git-diff.patch"}</code>
-        {branch ? ` · branch ${branch}` : ""}
-        {commit ? ` · commit ${commit.slice(0, 12)}` : ""}
-        {latest?.synthetic ? " · observed (read-only Git)" : ""}
-      </p>
+      <div className="diff-meta">
+        <div className="diff-path-row">
+          <code className="diff-path" data-testid="diff-path">
+            {diffPath}
+          </code>
+          <CopyButton
+            value={diffPath}
+            label={`Copy diff path ${diffPath}`}
+            copiedLabel="Copied diff path"
+            testId="diff-path-copy"
+          />
+        </div>
+        {branch || commit || latest?.synthetic ? (
+          <div className="diff-meta-chips muted">
+            {branch ? <span className="diff-meta-chip">branch {branch}</span> : null}
+            {commit ? (
+              <span className="diff-meta-chip tabular-nums">commit {commit.slice(0, 12)}</span>
+            ) : null}
+            {latest?.synthetic ? (
+              <span className="evidence-badge evidence-observed">observed (read-only Git)</span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
       {binary ? (
         <p className="warning-banner" data-testid="diff-binary">
           Binary changes detected; diff text is shown as plain text only.
@@ -53,7 +74,20 @@ export function DiffPanel({ projection, artifacts = {}, maxChars = 14_000 }: Dif
         </p>
       ) : shown.length > 0 ? (
         <pre className="diff-content" data-testid="diff-content">
-          {shown}
+          <span className="diff-lines">
+            {shown.split(/\r?\n/).map((line, index) => {
+              const kind = classifyDiffLine(line);
+              return (
+                <span
+                  key={index}
+                  className={`diff-line diff-line-${kind}`}
+                  data-diff-line={kind}
+                >
+                  {line}
+                </span>
+              );
+            })}
+          </span>
         </pre>
       ) : (
         <p className="empty" data-testid="diff-empty-content">

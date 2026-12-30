@@ -94,4 +94,29 @@ describe("ArtifactPanel", () => {
     render(<ArtifactPanel projection={makeProjection()} artifacts={{ [binary.path]: binary }} />);
     expect(screen.getByTestId("markdown-unavailable").textContent).toContain("binary");
   });
+
+  it("applies color-coded artifact kind classes for all artifact kinds", () => {
+    const kinds = ["spec", "plan", "ledger", "review", "test", "diff", "other"] as const;
+    const snapshots = Object.fromEntries(
+      kinds.map((kind, index) => {
+        const artifact = makeArtifact({
+          path: `artifacts/${index}-${kind}.md`,
+          kind,
+          content: `# ${kind}\n`,
+        });
+        return [artifact.path, artifact];
+      }),
+    );
+
+    render(<ArtifactPanel projection={makeProjection()} artifacts={snapshots} />);
+
+    const badges = screen.getAllByTestId("artifact-kind");
+    expect(badges).toHaveLength(kinds.length);
+    for (const kind of kinds) {
+      const badge = badges.find((el) => el.textContent === kind);
+      expect(badge).toBeTruthy();
+      expect(badge?.classList.contains("artifact-kind-badge")).toBe(true);
+      expect(badge?.classList.contains(`artifact-kind-${kind}`)).toBe(true);
+    }
+  });
 });

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RunWorkspace } from "./RunWorkspace";
 import { RunStore } from "../state/run";
-import { makeDialog, makeProjection } from "./workflowTestFixtures";
+import { makeArtifact, makeDialog, makeProjection } from "./workflowTestFixtures";
 
 function createMockMatchMedia(matches: boolean): MediaQueryList {
   return {
@@ -349,5 +349,164 @@ describe("RunWorkspace dashboard layout", () => {
     } finally {
       globalThis.ResizeObserver = originalResizeObserver;
     }
+  });
+
+  it("renders live count pills, verification failure dot, and diff indicator across workflow tabs", () => {
+    const store = new RunStore();
+    const spec = makeArtifact({
+      path: "docs/superpowers/specs/design.md",
+      kind: "spec",
+      content: "# Design\n",
+    });
+    const reviewArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/review.diff",
+      kind: "review",
+      content: "review notes",
+    });
+    const testArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/tests.log",
+      kind: "test",
+      content: "all passed",
+    });
+    const diffArtifact = makeArtifact({
+      path: ".agent-actions-console/git-diff.patch",
+      kind: "diff",
+      synthetic: true,
+      content: "diff --git a/a.ts b/a.ts\n+const x = 1;\n",
+    });
+
+    const projection = makeProjection({
+      artifacts: [
+        {
+          // Overlaps with workflowArtifacts[spec.path] and must be deduplicated
+          path: spec.path,
+          kind: "spec",
+          revision: spec.revision,
+          sha256: spec.sha256,
+          bytes: spec.bytes,
+          truncated: false,
+          binary: false,
+        },
+        {
+          path: "docs/superpowers/plans/plan.md",
+          kind: "plan",
+          revision: "b".repeat(64),
+          sha256: "b".repeat(64),
+          bytes: 42,
+          truncated: false,
+          binary: false,
+        },
+      ],
+      tasks: [
+        { id: "t1", title: "Step 1", status: "completed", source: "inferred" },
+        { id: "t2", title: "Step 2", status: "completed", source: "reported" },
+        { id: "t3", title: "Step 3", status: "in_progress", source: "reported" },
+      ],
+      findings: [
+        { id: "f1", summary: "API ruled", status: "ruled", source: "inferred" },
+        { id: "f2", summary: "Minor nit", status: "parked", source: "inferred" },
+      ],
+      verifications: [
+        {
+          id: "v1",
+          command: "pnpm lint",
+          suite: null,
+          outcome: "passed",
+          evidence: "ok",
+          source: "observed",
+          independentlyVerified: true,
+          timestamp: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          id: "v2",
+          command: "pnpm test",
+          suite: null,
+          outcome: "failed",
+          evidence: "1 failure",
+          source: "observed",
+          independentlyVerified: true,
+          timestamp: "2026-12-20T00:01:00.000Z",
+        },
+      ],
+    });
+
+    const state = {
+      ...store.getSnapshot(),
+      runId: "run-tabs-1",
+      connection: { status: "connected" as const, clients: 1 },
+      workflowProjection: projection,
+      workflowArtifacts: {
+        [spec.path]: spec,
+        [reviewArtifact.path]: reviewArtifact,
+        [testArtifact.path]: testArtifact,
+        [diffArtifact.path]: diffArtifact,
+      },
+    };
+
+    const { rerender } = render(
+      <RunWorkspace
+        store={store}
+        state={state}
+        sendCommand={vi.fn(() => true)}
+        socketReady
+      />,
+    );
+
+    // 5 unique artifacts: spec (deduped), plan, review, test, diff
+    expect(screen.getByTestId("workflow-tab-count-artifacts").textContent).toBe("5");
+    expect(screen.getByTestId("workflow-tab-artifacts").textContent).toBe("Artifacts 5");
+    expect(screen.getByTestId("workflow-tab-count-tasks").textContent).toBe("2/3");
+    expect(screen.getByTestId("workflow-tab-tasks").textContent).toBe("Tasks 2/3");
+    // 2 findings + 2 review/test artifacts
+    expect(screen.getByTestId("workflow-tab-count-reviews").textContent).toBe("4");
+    expect(screen.getByTestId("workflow-tab-count-verification").textContent).toBe("2");
+    expect(screen.getByTestId("workflow-tab-verification-failed-dot")).toBeTruthy();
+    expect(screen.getByTestId("workflow-tab-diff-indicator")).toBeTruthy();
+
+    // All 5 role="tab" buttons preserve aria-selected and aria-controls
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(5);
+    expect(tabs[0]?.getAttribute("aria-controls")).toBe("workflow-panel-artifacts");
+    expect(tabs[3]?.getAttribute("aria-controls")).toBe("workflow-panel-verification");
+
+    // Passing-only verifications hide the failure dot, and an empty diff hides the diff dot
+    const emptyDiff = makeArtifact({
+      path: ".agent-actions-console/git-diff.patch",
+      kind: "diff",
+      synthetic: true,
+      content: "",
+    });
+    rerender(
+      <RunWorkspace
+        store={store}
+        state={{
+          ...state,
+          workflowProjection: makeProjection({
+            verifications: [
+              {
+                id: "v1",
+                command: "pnpm lint",
+                suite: null,
+                outcome: "passed",
+                evidence: "ok",
+                source: "observed",
+                independentlyVerified: true,
+                timestamp: "2026-12-20T00:00:00.000Z",
+              },
+            ],
+          }),
+          workflowArtifacts: { [emptyDiff.path]: emptyDiff },
+        }}
+        sendCommand={vi.fn(() => true)}
+        socketReady
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-tab-count-artifacts").textContent).toBe("1");
+    expect(screen.getByTestId("workflow-tab-count-tasks").textContent).toBe("0/0");
+    expect(screen.getByTestId("workflow-tab-count-reviews").textContent).toBe("0");
+    expect(screen.getByTestId("workflow-tab-count-verification").textContent).toBe("1");
+    expect(screen.queryByTestId("workflow-tab-verification-failed-dot")).toBeNull();
+    expect(screen.queryByTestId("workflow-tab-diff-indicator")).toBeNull();
   });
 });

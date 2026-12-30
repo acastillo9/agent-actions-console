@@ -76,14 +76,27 @@ export function ArtifactPanel({ projection, artifacts }: ArtifactPanelProps) {
                     aria-pressed={active}
                     onClick={() => setSelectedPath(entry.path)}
                   >
-                    <span className="badge" data-testid="artifact-kind">
-                      {entry.kind}
-                    </span>{" "}
-                    <code data-testid="artifact-path">{entry.path}</code>
-                    <span className="muted artifact-meta">
-                      {formatBytes(entry.bytes)} · rev {entry.revision.slice(0, 10)}
-                      {entry.truncated ? " · truncated" : ""}
-                      {entry.binary ? " · binary" : ""}
+                    <span className="artifact-item-main">
+                      <span
+                        className={`badge artifact-kind-badge artifact-kind-${entry.kind}`}
+                        data-testid="artifact-kind"
+                      >
+                        {entry.kind}
+                      </span>
+                      <code className="artifact-item-path" data-testid="artifact-path">
+                        {entry.path}
+                      </code>
+                    </span>
+                    <span className="muted artifact-meta tabular-nums">
+                      <span>{formatBytes(entry.bytes)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>rev {entry.revision.slice(0, 10)}</span>
+                      {entry.truncated ? (
+                        <span className="artifact-flag artifact-flag-warning">truncated</span>
+                      ) : null}
+                      {entry.binary ? (
+                        <span className="artifact-flag artifact-flag-danger">binary</span>
+                      ) : null}
                     </span>
                   </button>
                 </li>

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffPanel } from "./DiffPanel";
 import { ReviewTimeline } from "./ReviewTimeline";
 import { makeArtifact, makeProjection } from "./workflowTestFixtures";
@@ -72,6 +72,88 @@ describe("ReviewTimeline", () => {
     expect(screen.getByTestId("review-parked").textContent).toContain("Minor naming nit");
     expect(screen.getByTestId("review-deferred").textContent).toContain("Add more examples");
   });
+
+  it("applies status, severity, artifact kind, and summary box classes while rendering text safely", () => {
+    const reviewArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/review.diff",
+      kind: "review",
+      content: "review",
+    });
+    const testArtifact = makeArtifact({
+      path: ".superpowers/sdd/demo/tests.log",
+      kind: "test",
+      content: "log",
+    });
+    const projection = makeProjection({
+      findings: [
+        {
+          id: "f-crit",
+          summary: "<script>alert(1)</script> Critical API break",
+          status: "ruled",
+          severity: "critical",
+          source: "inferred",
+        },
+        {
+          id: "f-imp",
+          summary: "<img src=x onerror=alert(1)> Important concern",
+          status: "parked",
+          severity: "important",
+          source: "reported",
+        },
+        {
+          id: "f-min",
+          summary: "Minor style follow-up",
+          status: "deferred",
+          severity: "minor",
+          source: "inferred",
+        },
+        {
+          id: "f-open",
+          summary: "Open regression",
+          status: "open",
+          source: "observed",
+        },
+        {
+          id: "f-resolved",
+          summary: "Resolved edge case",
+          status: "resolved",
+          source: "observed",
+        },
+      ],
+      finish: {
+        ...makeProjection().finish,
+        parked: ["<img src=x onerror=alert(1)> Important concern"],
+        deferred: ["Minor style follow-up"],
+      },
+    });
+
+    const { container } = render(
+      <ReviewTimeline
+        projection={projection}
+        artifacts={{ [reviewArtifact.path]: reviewArtifact, [testArtifact.path]: testArtifact }}
+      />,
+    );
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+
+    const statusBadges = screen.getAllByTestId("review-finding-status");
+    expect(statusBadges[0]?.classList.contains("finding-status-ruled")).toBe(true);
+    expect(statusBadges[1]?.classList.contains("finding-status-parked")).toBe(true);
+    expect(statusBadges[2]?.classList.contains("finding-status-deferred")).toBe(true);
+    expect(statusBadges[3]?.classList.contains("finding-status-open")).toBe(true);
+    expect(statusBadges[4]?.classList.contains("finding-status-resolved")).toBe(true);
+
+    const severityBadges = screen.getAllByTestId("review-finding-severity");
+    expect(severityBadges[0]?.classList.contains("finding-severity-critical")).toBe(true);
+    expect(severityBadges[1]?.classList.contains("finding-severity-important")).toBe(true);
+    expect(severityBadges[2]?.classList.contains("finding-severity-minor")).toBe(true);
+
+    expect(container.querySelector(".artifact-kind-review")).not.toBeNull();
+    expect(container.querySelector(".artifact-kind-test")).not.toBeNull();
+    expect(screen.getByTestId("review-parked").classList.contains("review-summary-parked")).toBe(true);
+    expect(screen.getByTestId("review-deferred").classList.contains("review-summary-deferred")).toBe(true);
+  });
 });
 
 describe("DiffPanel", () => {
@@ -130,5 +212,80 @@ describe("DiffPanel", () => {
     expect(screen.getByTestId("diff-empty-content").textContent).toContain(
       "No working tree changes",
     );
+  });
+
+  it("renders syntax-tinted unified diff lines as pure React text nodes with exact maxChars invariance", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const lines = [
+      "diff --git a/src/app.tsx b/src/app.tsx",
+      "index 1111111..2222222 100644",
+      "--- a/src/app.tsx",
+      "+++ b/src/app.tsx",
+      "@@ -1,4 +1,4 @@",
+      " const untouched = true;",
+      '-const oldVal = "<script>alert(1)</script>";',
+      '+const newVal = "<img src=x onerror=alert(1)>";',
+      "--- SQL comment removed",
+      "+++ count incremented",
+    ];
+    const diffText = lines.join("\n");
+    const diff = makeArtifact({
+      path: ".agent-actions-console/git-diff.patch",
+      kind: "diff",
+      synthetic: true,
+      content: diffText,
+      gitRef: { branch: "feature/aac-ui-workflow-inspector", commit: "d".repeat(40) },
+    });
+
+    const { container, rerender } = render(
+      <DiffPanel projection={makeProjection()} artifacts={{ [diff.path]: diff }} />,
+    );
+
+    const diffEl = screen.getByTestId("diff-content");
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+
+    const lineEls = Array.from(diffEl.querySelectorAll(".diff-line"));
+    expect(lineEls).toHaveLength(lines.length);
+    expect(lineEls.map((el) => el.getAttribute("data-diff-line"))).toEqual([
+      "header",
+      "header",
+      "header",
+      "header",
+      "hunk",
+      "context",
+      "del",
+      "add",
+      "del",
+      "add",
+    ]);
+    expect(lineEls[0]?.classList.contains("diff-line-header")).toBe(true);
+    expect(lineEls[4]?.classList.contains("diff-line-hunk")).toBe(true);
+    expect(lineEls[5]?.classList.contains("diff-line-context")).toBe(true);
+    expect(lineEls[6]?.classList.contains("diff-line-del")).toBe(true);
+    expect(lineEls[7]?.classList.contains("diff-line-add")).toBe(true);
+
+    // Zero extra characters injected inside diff-content
+    expect(diffEl.textContent).toBe(lines.join(""));
+
+    // Sibling path copy button works without mutating path text
+    const copyBtn = screen.getByTestId("diff-path-copy");
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(".agent-actions-console/git-diff.patch");
+    });
+
+    // Multi-line maxChars cap invariance: textContent never exceeds maxChars
+    rerender(
+      <DiffPanel projection={makeProjection()} artifacts={{ [diff.path]: diff }} maxChars={55} />,
+    );
+    expect(screen.getByTestId("diff-truncated")).toBeTruthy();
+    expect(screen.getByTestId("diff-content").textContent?.length).toBeLessThanOrEqual(55);
   });
 });
