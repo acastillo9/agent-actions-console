@@ -660,7 +660,7 @@ describe("secure hosted publication service and publisher", () => {
     // GitHub reports pr.base.sha as the current tip of main rather than candidate.baseSha.
     const movedMain = await createHarness();
     const movedClone = join(movedMain.tempDir, "other-clone");
-    git(movedMain.tempDir, ["clone", "--quiet", movedMain.bareRemote, movedClone]);
+    git(movedMain.tempDir, ["clone", "--quiet", "--branch", "main", movedMain.bareRemote, movedClone]);
     writeFileSync(join(movedClone, "unrelated-main-commit.txt"), "merged while run executed\n");
     git(movedClone, ["add", "."]);
     git(movedClone, ["commit", "--quiet", "-m", "advance main"]);
