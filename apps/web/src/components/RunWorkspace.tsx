@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type {
   DialogResponse,
   PublicationSnapshot,
@@ -148,6 +148,46 @@ export function RunWorkspace({
     (approval) => approval.status === "pending",
   ).length;
   const needsAction = pendingDialogCount > 0 || pendingApprovalCount > 0;
+
+  const tabStats = useMemo(() => {
+    const artifactPaths = new Set<string>();
+    for (const artifact of projection?.artifacts ?? []) artifactPaths.add(artifact.path);
+    const snapshots = Object.values(state.workflowArtifacts);
+    for (const snapshot of snapshots) artifactPaths.add(snapshot.path);
+
+    const tasks = projection?.tasks ?? [];
+    const completedTasks = tasks.filter((task) => task.status === "completed").length;
+
+    const findingsCount = projection?.findings.length ?? 0;
+    const reviewArtifactCount = snapshots.filter(
+      (artifact) => artifact.kind === "review" || artifact.kind === "test",
+    ).length;
+
+    const verifications = projection?.verifications ?? [];
+    const hasFailedVerification = verifications.some((record) => record.outcome === "failed");
+
+    const diffSnapshots = snapshots.filter((artifact) => artifact.kind === "diff");
+    const latestDiff = [...diffSnapshots]
+      .sort((a, b) => a.observedAt.localeCompare(b.observedAt))
+      .at(-1);
+    const fallbackDiffMeta = projection?.artifacts.find((artifact) => artifact.kind === "diff");
+    const hasDiff =
+      latestDiff !== undefined
+        ? latestDiff.content !== null
+          ? latestDiff.content.trim().length > 0
+          : true
+        : fallbackDiffMeta !== undefined;
+
+    return {
+      artifactCount: artifactPaths.size,
+      completedTasks,
+      totalTasks: tasks.length,
+      reviewItemCount: findingsCount + reviewArtifactCount,
+      verificationCount: verifications.length,
+      hasFailedVerification,
+      hasDiff,
+    };
+  }, [projection, state.workflowArtifacts]);
 
   useEffect(() => {
     if (!needsAction) {
@@ -322,6 +362,18 @@ export function RunWorkspace({
               <div className="tab-list" role="tablist" aria-label="Workflow views">
                 {TABS.map((tab) => {
                   const selected = activeTab === tab.id;
+                  const countText =
+                    tab.id === "artifacts"
+                      ? String(tabStats.artifactCount)
+                      : tab.id === "tasks"
+                        ? `${tabStats.completedTasks}/${tabStats.totalTasks}`
+                        : tab.id === "reviews"
+                          ? String(tabStats.reviewItemCount)
+                          : tab.id === "verification"
+                            ? String(tabStats.verificationCount)
+                            : null;
+                  const hasFailure = tab.id === "verification" && tabStats.hasFailedVerification;
+                  const hasDiffIndicator = tab.id === "diff" && tabStats.hasDiff;
                   return (
                     <button
                       key={tab.id}
@@ -330,11 +382,41 @@ export function RunWorkspace({
                       id={`workflow-tab-${tab.id}`}
                       aria-selected={selected}
                       aria-controls={`workflow-panel-${tab.id}`}
-                      className={selected ? "tab tab-active" : "tab"}
+                      className={`tab${selected ? " tab-active" : ""}${hasFailure ? " tab-has-failure" : ""}`}
                       data-testid={`workflow-tab-${tab.id}`}
                       onClick={() => setActiveTab(tab.id)}
                     >
-                      {tab.label}
+                      <span className="tab-label">{tab.label}</span>
+                      {countText !== null ? (
+                        <span
+                          className="tab-count tabular-nums"
+                          data-testid={`workflow-tab-count-${tab.id}`}
+                        >
+                          {countText}
+                        </span>
+                      ) : null}
+                      {hasFailure ? (
+                        <>
+                          <span
+                            className="tab-failure-dot"
+                            data-testid="workflow-tab-verification-failed-dot"
+                            aria-hidden="true"
+                            title="One or more verifications failed"
+                          />
+                          <span className="sr-only"> (failed verification)</span>
+                        </>
+                      ) : null}
+                      {hasDiffIndicator ? (
+                        <>
+                          <span
+                            className="tab-diff-dot"
+                            data-testid="workflow-tab-diff-indicator"
+                            aria-hidden="true"
+                            title="Working tree diff available"
+                          />
+                          <span className="sr-only"> (diff available)</span>
+                        </>
+                      ) : null}
                     </button>
                   );
                 })}
