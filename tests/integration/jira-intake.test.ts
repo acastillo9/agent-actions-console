@@ -1475,14 +1475,14 @@ describe("Jira intake, scheduling, and reconciliation", () => {
          id, site_key, site_url, issue_id, issue_key, project_key,
          repository_owner, repository_name, repository_id,
          issue_revision, objective_hash, snapshot_hash, mapping_snapshot,
-         state, active, closed_at, created_at, updated_at
+         state, active, next_attempt_at, closed_at, created_at, updated_at
        ) VALUES
          ($1, 'primary', 'https://jira.example.com', 'old-issue', 'PROJ-801', 'PROJ',
           'acme', 'target', 42, '2020-01-01T00:00:00.000Z', $3, $3, '{}'::jsonb,
-          'completed', false, '2020-01-02T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z'),
+          'completed', false, '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z'),
          ($2, 'primary', 'https://jira.example.com', 'active-issue', 'PROJ-802', 'PROJ',
           'acme', 'target', 42, '2020-01-01T00:00:00.000Z', $3, $3, '{}'::jsonb,
-          'queued', true, NULL, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
+          'queued', true, '2099-01-01T00:00:00Z', NULL, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
       [randomUUID(), randomUUID(), "a".repeat(64)],
     );
     await harness.db.pool.query(
