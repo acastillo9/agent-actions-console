@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import type { RunFinalizedPayload } from "@agent-actions-console/protocol";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PublicationSnapshot, RunFinalizedPayload } from "@agent-actions-console/protocol";
 import { RunResult } from "./RunResult";
 
 afterEach(() => cleanup());
@@ -150,4 +150,167 @@ describe("RunResult", () => {
     expect(screen.queryByTestId("verified-publication-receipt")).toBeNull();
   });
 
+  it("renders semantic outcome banners for completed, failed, checkpointed, and cancelled runs and supports copyable branch/commit chips", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const fullSha = "a1b2c3d4".repeat(5);
+    const { rerender } = render(
+      <RunResult
+        status="completed"
+        errorSummary={null}
+        result={result({
+          status: "completed",
+          branch: "feature/aac-ui",
+          commit: fullSha,
+          artifacts: [
+            { name: "small.txt", path: "small.txt", bytes: 512, sha256: "1".repeat(64) },
+            { name: "med.json", path: "med.json", bytes: 4096, sha256: "2".repeat(64) },
+            { name: "big.log", path: "big.log", bytes: 2 * 1024 * 1024, sha256: "3".repeat(64) },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("result-outcome-banner").getAttribute("data-outcome")).toBe(
+      "completed",
+    );
+    expect(screen.getByTestId("result-status").textContent).toBe("completed");
+    expect(screen.getByTestId("result-commit").textContent).toContain(fullSha);
+
+    fireEvent.click(screen.getByTestId("copy-result-branch"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("feature/aac-ui"));
+    fireEvent.click(screen.getByTestId("copy-result-commit"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(fullSha));
+
+    const artifactRows = screen.getAllByTestId("result-artifact");
+    expect(artifactRows[0]?.textContent).toContain("512 B");
+    expect(artifactRows[1]?.textContent).toContain("4.0 KiB");
+    expect(artifactRows[2]?.textContent).toContain("2.0 MiB");
+
+    rerender(
+      <RunResult
+        status="checkpointed"
+        errorSummary={null}
+        result={result({ status: "checkpointed", reason: "checkpoint_deadline" })}
+      />,
+    );
+    expect(screen.getByTestId("result-outcome-banner").getAttribute("data-outcome")).toBe(
+      "checkpointed",
+    );
+    expect(screen.getByTestId("result-status").textContent).toBe("checkpointed");
+
+    rerender(
+      <RunResult
+        status="cancelled"
+        errorSummary={null}
+        result={result({ status: "cancelled", reason: "operator_cancelled" })}
+      />,
+    );
+    expect(screen.getByTestId("result-outcome-banner").getAttribute("data-outcome")).toBe(
+      "cancelled",
+    );
+
+    rerender(
+      <RunResult
+        status="failed"
+        errorSummary="workflow failed"
+        result={null}
+      />,
+    );
+    expect(screen.getByTestId("result-outcome-banner").getAttribute("data-outcome")).toBe(
+      "failed",
+    );
+    expect(screen.getByTestId("result-status").textContent).toBe("failed");
+    expect(screen.getByTestId("result-error").textContent).toBe("workflow failed");
+  });
+
+  it("blocks non-https and control-char URLs in verified publication receipts and renders hostile content as text", () => {
+    const unsafeReceipt = {
+      receiptId: "00000000-0000-4000-8000-000000000030",
+      requestId: "00000000-0000-4000-8000-000000000011",
+      runId: "00000000-0000-4000-8000-000000000002",
+      repository: { owner: "acme", name: "target", id: 42 },
+      baseRef: "refs/heads/main",
+      baseSha: "a".repeat(40),
+      branch: "feature/demo",
+      headSha: "b".repeat(40),
+      candidateHash: "d".repeat(64),
+      idempotencyKey: "e".repeat(64),
+      prNumber: 99,
+      prUrl: "javascript:alert(1)",
+      prState: "open" as const,
+      verificationSource: "github_api" as const,
+      verifiedAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    const pub: PublicationSnapshot = {
+      requestId: unsafeReceipt.requestId,
+      runId: unsafeReceipt.runId,
+      repository: unsafeReceipt.repository,
+      state: "failed",
+      publishable: false,
+      issues: [],
+      candidate: {
+        schemaVersion: 1,
+        runId: unsafeReceipt.runId,
+        repository: unsafeReceipt.repository,
+        baseRef: "refs/heads/main",
+        baseSha: "a".repeat(40),
+        branch: "feature/demo",
+        headSha: "b".repeat(40),
+        cleanTree: true,
+        protectedPaths: [],
+        diff: {
+          files: [],
+          fileCount: 0,
+          additions: 0,
+          deletions: 0,
+          preview: "",
+          previewTruncated: false,
+        },
+        capturedAt: "2026-12-21T00:00:00.000Z",
+      },
+      candidateHash: unsafeReceipt.candidateHash,
+      idempotencyKey: unsafeReceipt.idempotencyKey,
+      approval: null,
+      artifact: null,
+      receipt: unsafeReceipt,
+      failure: {
+        code: "pr_verification_failed",
+        message: "Verification failed <script>alert(1)</script>",
+        retryable: false,
+      },
+      externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    const { container } = render(
+      <RunResult
+        status="failed"
+        errorSummary={null}
+        result={result({
+          status: "failed",
+          summary: "<img src=x onerror=alert(1)> summary text",
+          pullRequest: { url: "https://github.com/acme/target/pull/1\nline2" },
+        })}
+        publication={pub}
+      />,
+    );
+
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByTestId("result-pr-url").tagName).toBe("SPAN");
+    expect(screen.getByTestId("verified-publication-pr").tagName).toBe("SPAN");
+    expect(screen.getByTestId("verified-publication-pr").textContent).toBe("javascript:alert(1)");
+    expect(screen.getByTestId("publication-candidate-summary").textContent).toContain("feature/demo");
+    expect(screen.getByTestId("publication-failure").textContent).toContain(
+      "pr_verification_failed",
+    );
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+  });
 });

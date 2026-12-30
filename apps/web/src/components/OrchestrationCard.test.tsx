@@ -122,4 +122,135 @@ describe("OrchestrationCard", () => {
     const { container } = render(<OrchestrationCard orchestration={null} />);
     expect(container.textContent).toBe("");
   });
+
+  it("maps every gate state in the 7-gate readiness matrix to semantic tones", () => {
+    const { rerender } = render(
+      <OrchestrationCard
+        orchestration={makeOrchestration({
+          factoryState: "completed",
+          gates: {
+            bootstrap: "satisfied",
+            designApproval: "approved",
+            planApproval: "pending",
+            execution: "completed",
+            review: "none",
+            verification: "exception",
+            finish: "not_approved",
+            finishOption: "push_pr",
+            publication: "verified",
+          },
+        })}
+      />,
+    );
+
+    const gatesList = screen.getByTestId("orchestration-gates");
+    expect(gatesList.classList.contains("orchestration-gate-matrix")).toBe(true);
+    expect(screen.getByTestId("orchestration-gate-bootstrap").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-gate-designApproval").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-gate-planApproval").getAttribute("data-tone")).toBe("warning");
+    expect(screen.getByTestId("orchestration-gate-execution").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-gate-review").getAttribute("data-tone")).toBe("muted");
+    expect(screen.getByTestId("orchestration-gate-verification").getAttribute("data-tone")).toBe("exception");
+    expect(screen.getByTestId("orchestration-gate-finish").getAttribute("data-tone")).toBe("danger");
+    expect(screen.getByTestId("orchestration-publication-state").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-factory-state").classList.contains("badge-success")).toBe(true);
+    expect(screen.getByTestId("copy-orchestration-objective-hash")).toBeTruthy();
+
+    rerender(
+      <OrchestrationCard
+        orchestration={makeOrchestration({
+          factoryState: "failed",
+          bootstrapState: "failed",
+          bootstrapError: "start command rejected <img src=x onerror=alert(1)>",
+          gates: {
+            bootstrap: "failed",
+            designApproval: "not_approved",
+            planApproval: "none",
+            execution: "pending",
+            review: "completed",
+            verification: "passed",
+            finish: "selected",
+            finishOption: "keep_branch",
+            publication: "failed",
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("orchestration-gate-bootstrap").getAttribute("data-tone")).toBe("danger");
+    expect(screen.getByTestId("orchestration-gate-designApproval").getAttribute("data-tone")).toBe("danger");
+    expect(screen.getByTestId("orchestration-gate-execution").getAttribute("data-tone")).toBe("warning");
+    expect(screen.getByTestId("orchestration-gate-verification").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-gate-finish").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByTestId("orchestration-publication-state").getAttribute("data-tone")).toBe("danger");
+    expect(screen.getByTestId("orchestration-factory-state").classList.contains("badge-danger")).toBe(true);
+    expect(screen.getByTestId("orchestration-bootstrap-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("orchestration-bootstrap-error").textContent).toContain(
+      "<img src=x onerror=alert(1)>",
+    );
+    expect(screen.getByTestId("orchestration-card").querySelector("img")).toBeNull();
+  });
+
+  it("renders non-approved durable decisions and hostile text safely without DOM injection", () => {
+    render(
+      <OrchestrationCard
+        orchestration={makeOrchestration({
+          factoryState: "checkpointed",
+          factoryStateReason: "<b>paused</b>",
+          objectiveHash: null,
+          gates: {
+            bootstrap: "skipped_resume",
+            designApproval: "none",
+            planApproval: "none",
+            execution: "none",
+            review: "none",
+            verification: "failed",
+            finish: "none",
+            finishOption: null,
+            publication: "pending",
+          },
+          verificationFailures: ["<script>alert(2)</script> pnpm test"],
+          approvals: [
+            {
+              id: "55555555-5555-4555-8555-555555555555",
+              runId: "11111111-1111-4111-8111-111111111111",
+              kind: "finish",
+              outcome: "declined",
+              approved: false,
+              selectedChoice: "Keep branch (no push)",
+              structuredApprovalId: "approval:tc-2",
+              dialogRequestId: "d-2",
+              toolCallId: "tc-2",
+              summary: "Finish",
+              artifactPath: null,
+              candidateRevision: "abc1234",
+              actorType: "operator",
+              actorId: "9",
+              actorLogin: "approver1",
+              actorRole: "approver",
+              timedOut: false,
+              recordedAt: "2026-12-20T00:01:00.000Z",
+            },
+          ],
+        })}
+      />,
+    );
+
+    const card = screen.getByTestId("orchestration-card");
+    expect(screen.getByTestId("orchestration-factory-state").classList.contains("badge-paused")).toBe(true);
+    expect(screen.getByTestId("orchestration-gate-bootstrap").getAttribute("data-tone")).toBe("muted");
+    expect(screen.getByTestId("orchestration-gate-verification").getAttribute("data-tone")).toBe("danger");
+    expect(screen.getByTestId("orchestration-publication-state").getAttribute("data-tone")).toBe("warning");
+    expect(screen.getByTestId("orchestration-finish-option").textContent).toContain("not selected");
+    expect(screen.queryByTestId("orchestration-objective-hash")).toBeNull();
+    const record = screen.getByTestId("orchestration-approval-record");
+    expect(record.getAttribute("data-kind")).toBe("finish");
+    expect(record.getAttribute("data-outcome")).toBe("declined");
+    expect(record.getAttribute("data-approved")).toBe("false");
+    expect(record.textContent).toContain("(not approval)");
+    expect(record.textContent).toContain("approver1 (approver)");
+    expect(card.querySelector("script")).toBeNull();
+    expect(card.querySelector("img")).toBeNull();
+    expect(card.querySelector("b")).toBeNull();
+  });
 });
