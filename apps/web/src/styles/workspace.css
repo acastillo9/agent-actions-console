@@ -1,5 +1,32 @@
 /* Run workspace layout, controls, run header, phase stepper, and workflow metadata */
 
+.copy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.copy-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.copy-button-copied,
+.copy-button-copied:hover:not(:disabled) {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
 .run-controls {
   min-width: min(100%, 520px);
   flex: 1 1 420px;
