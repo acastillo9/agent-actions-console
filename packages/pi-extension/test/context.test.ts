@@ -63,5 +63,8 @@ describe("companion context injection", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("successful automatic bootstrap");
     expect(COMPANION_INSTRUCTIONS).toContain("workflow_incomplete");
     expect(COMPANION_INSTRUCTIONS).toContain("Never auto-generate approval responses");
+    expect(COMPANION_INSTRUCTIONS).toContain(
+      "ALWAYS present the full design or implementation plan in a visible assistant chat message",
+    );
   });
 });
