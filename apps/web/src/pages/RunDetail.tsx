@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+} from "react";
 import { ConsoleSocket, type BrowserCommandInput } from "../api/socket";
 import {
   ApiError,
@@ -11,10 +18,12 @@ import {
   type RunDetail as RunDetailRecord,
 } from "../api/runs";
 import { CheckpointCard } from "../components/CheckpointCard";
+import { ArrowLeft, BrandMark, Pause, Ticket } from "../components/Icons";
 import { JiraSyncCard } from "../components/JiraSyncCard";
 import { RolloutBadge } from "../components/RolloutBadge";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { RunStore } from "../state/run";
 
 export interface RunDetailProps {
@@ -25,8 +34,25 @@ export interface RunDetailProps {
   onOpenRun?: (runId: string) => void;
 }
 
-function shortSha(sha: string): string {
-  return sha.length > 12 ? sha.slice(0, 12) : sha;
+function statusBadgeTone(status: string): string {
+  switch (status) {
+    case "completed":
+      return "badge-success";
+    case "failed":
+    case "disconnected":
+      return "badge-danger";
+    case "waiting_for_input":
+      return "badge-warning";
+    case "checkpointed":
+      return "badge-paused";
+    case "queued":
+    case "runner_connecting":
+    case "ready":
+    case "running":
+      return "badge-info";
+    default:
+      return "";
+  }
 }
 
 function newIdempotencyKey(prefix: string): string {
@@ -42,7 +68,7 @@ export function RunDetail({
   onUnauthorized,
   session,
   onOpenRun,
-}: RunDetailProps) {
+}: RunDetailProps): ReactElement {
   const storeRef = useRef<RunStore | null>(null);
   if (storeRef.current === null) storeRef.current = new RunStore();
   const store = storeRef.current;
@@ -215,6 +241,7 @@ export function RunDetail({
   );
 
   const displayStatus = state.runFinalized?.status ?? runRecord?.status ?? "queued";
+  const statusTone = statusBadgeTone(displayStatus);
   const result = state.runFinalized ?? runRecord?.result ?? null;
   const errorSummary = runRecord?.errorSummary ?? null;
   const canAdmin = session?.canDispatch === true;
@@ -224,101 +251,121 @@ export function RunDetail({
     displayStatus === "cancelled" ||
     displayStatus === "checkpointed";
 
-  const topbarExtra = (
+  const commandBarLeft = (
     <div className="run-detail-header" data-testid="run-detail-header">
-      <button type="button" data-testid="back-to-runs" onClick={onBack}>
-        ← Runs
+      <button
+        type="button"
+        className="btn-ghost workspace-back-btn"
+        data-testid="back-to-runs"
+        onClick={onBack}
+      >
+        <ArrowLeft size={14} />
+        <span>Runs</span>
       </button>
-      <RolloutBadge rollout={session?.rollout} />
+      <BrandMark size={24} className="workspace-brand-mark" />
       {runRecord ? (
         <>
-          <span className="badge" data-testid="run-status" data-status={displayStatus}>
-            {displayStatus}
-          </span>
-          <span data-testid="run-detail-repo">
+          <span className="workspace-repo-name" data-testid="run-detail-repo">
             {runRecord.repository.owner}/{runRecord.repository.name}
           </span>
-          <span className="muted">
-            {runRecord.githubRunId !== null
-              ? `run ${runRecord.githubRunId}.${runRecord.githubRunAttempt ?? 1}`
-              : "pending dispatch"}
-            {" · "}
-            {runRecord.ref} @ {shortSha(runRecord.sha)}
-            {runRecord.dispatchState ? ` · dispatch: ${runRecord.dispatchState}` : ""}
+          <span
+            className={`badge workspace-status-pill${statusTone ? ` ${statusTone}` : ""}`}
+            data-testid="run-status"
+            data-status={displayStatus}
+          >
+            {displayStatus}
           </span>
-          {runRecord.model ? (
-            <span className="muted">
-              Model: {runRecord.model}
-              {runRecord.thinkingLevel ? ` (${runRecord.thinkingLevel})` : ""}
-            </span>
-          ) : null}
           {runRecord.resumeFromRunId ? (
-            <span className="muted" data-testid="resumed-from">
+            <span className="workspace-meta-chip" data-testid="resumed-from">
               resumed from {runRecord.resumeFromRunId}
             </span>
           ) : null}
           {runRecord.source ? (
-            <span className="muted" data-testid="run-source">
-              Jira:{" "}
+            <span className="workspace-source-chip" data-testid="run-source">
+              <Ticket size={12} />
               {runRecord.source.issueUrl.startsWith("https://") ? (
-                <a href={runRecord.source.issueUrl} target="_blank" rel="noreferrer">
+                <a
+                  href={runRecord.source.issueUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
                   {runRecord.source.issueKey}
                 </a>
               ) : (
-                runRecord.source.issueKey
+                <span>{runRecord.source.issueKey}</span>
               )}
-              {" · "}
-              {runRecord.source.siteKey} · source state: {runRecord.source.state}
-            </span>
-          ) : null}
-          {canAdmin ? (
-            <>
-              <button
-                type="button"
-                data-testid="checkpoint-run-button"
-                disabled={actionBusy || !socketReady || terminalStatus}
-                title="Stop new work, wait for an agent_settled safe boundary, and checkpoint this run"
-                onClick={() => sendCommand({ type: "checkpoint" })}
-              >
-                Checkpoint run
-              </button>
-              <button
-                type="button"
-                data-testid="cancel-run-button"
-                disabled={actionBusy || terminalStatus}
-                title="Cancel the GitHub Actions workflow run (distinct from Stop agent and Finish run)"
-                onClick={() => void handleCancel()}
-              >
-                {actionBusy ? "Cancelling…" : "Cancel run"}
-              </button>
-            </>
-          ) : null}
-          {actionError ? (
-            <span className="error" role="alert" data-testid="run-action-error">
-              {actionError}
+              <span className="workspace-source-meta">
+                {runRecord.source.siteKey} · {runRecord.source.state}
+              </span>
             </span>
           ) : null}
         </>
       ) : (
-        <span className="badge" data-testid="run-status">
+        <span className="badge workspace-status-pill" data-testid="run-status">
           loading
         </span>
       )}
+      <RolloutBadge rollout={session?.rollout} />
     </div>
   );
 
+  const commandBarAdminActions =
+    runRecord && canAdmin ? (
+      <>
+        <button
+          type="button"
+          className="btn-secondary workspace-control-btn"
+          data-testid="checkpoint-run-button"
+          disabled={actionBusy || !socketReady || terminalStatus}
+          title="Stop new work, wait for an agent_settled safe boundary, and checkpoint this run"
+          onClick={() => sendCommand({ type: "checkpoint" })}
+        >
+          <Pause size={12} />
+          <span>Checkpoint run</span>
+        </button>
+        <button
+          type="button"
+          className="btn-danger-outline workspace-control-btn"
+          data-testid="cancel-run-button"
+          disabled={actionBusy || terminalStatus}
+          title="Cancel the GitHub Actions workflow run (distinct from Stop agent and Finish run)"
+          onClick={() => void handleCancel()}
+        >
+          {actionBusy ? "Cancelling…" : "Cancel run"}
+        </button>
+      </>
+    ) : null;
+
+  const commandBarAlert = actionError ? (
+    <span className="error workspace-inline-error" role="alert" data-testid="run-action-error">
+      {actionError}
+    </span>
+  ) : null;
+
   if (loadError && !runRecord) {
     return (
-      <div className="app run-detail-page" data-testid="run-detail-error">
-        <header className="topbar">
-          <div className="brand">
-            <h1>Agent Actions Console</h1>
+      <div className="app workspace-app run-detail-page" data-testid="run-detail-error">
+        <header className="workspace-command-bar">
+          <div className="workspace-command-bar-inner">
+            <div className="workspace-bar-left">
+              <button
+                type="button"
+                className="btn-ghost workspace-back-btn"
+                data-testid="back-to-runs"
+                onClick={onBack}
+              >
+                <ArrowLeft size={14} />
+                <span>Runs</span>
+              </button>
+              <BrandMark size={24} className="workspace-brand-mark" />
+              <span className="workspace-brand-title">Agent Actions Console</span>
+            </div>
+            <div className="workspace-bar-right">
+              <ThemeToggle className="theme-toggle-compact" />
+            </div>
           </div>
-          <button type="button" data-testid="back-to-runs" onClick={onBack}>
-            ← Runs
-          </button>
         </header>
-        <main className="run-list-main">
+        <main className="workspace-body">
           <p className="error-banner" role="alert">
             {loadError}
           </p>
@@ -333,7 +380,9 @@ export function RunDetail({
       state={state}
       sendCommand={sendCommand}
       socketReady={socketReady && hydrated}
-      topbarExtra={topbarExtra}
+      commandBarLeft={commandBarLeft}
+      commandBarAdminActions={commandBarAdminActions}
+      commandBarAlert={commandBarAlert}
       headerInfo={{
         runId,
         repository: runRecord?.repository ?? null,

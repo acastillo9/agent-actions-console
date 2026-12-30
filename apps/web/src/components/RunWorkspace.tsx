@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import type {
   DialogResponse,
   PublicationSnapshot,
@@ -14,12 +14,14 @@ import { DialogHost } from "./DialogHost";
 import { DiffPanel } from "./DiffPanel";
 import { ExecutionModeCard } from "./ExecutionModeCard";
 import { FinishCard } from "./FinishCard";
+import { BrandMark } from "./Icons";
 import { OrchestrationCard } from "./OrchestrationCard";
 import { PhaseStepper } from "./PhaseStepper";
 import { ReviewTimeline } from "./ReviewTimeline";
 import { RunControls } from "./RunControls";
 import { RunHeader, type RunHeaderInfo } from "./RunHeader";
 import { TaskBoard } from "./TaskBoard";
+import { ThemeToggle } from "./ThemeToggle";
 import { ToolActivity } from "./ToolActivity";
 import { VerificationPanel } from "./VerificationPanel";
 import type { RunStore, RunUiState } from "../state/run";
@@ -30,6 +32,9 @@ export interface RunWorkspaceProps {
   sendCommand: (input: BrowserCommandInput) => boolean;
   socketReady: boolean;
   topbarExtra?: ReactNode;
+  commandBarLeft?: ReactNode;
+  commandBarAdminActions?: ReactNode;
+  commandBarAlert?: ReactNode;
   resultPanel?: ReactNode;
   jiraSyncPanel?: ReactNode;
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
@@ -40,6 +45,8 @@ export interface RunWorkspaceProps {
 }
 
 type WorkflowTab = "artifacts" | "tasks" | "reviews" | "verification" | "diff";
+
+const ACTION_NEEDED_PREFIX = "Action needed · ";
 
 const TABS: Array<{ id: WorkflowTab; label: string }> = [
   { id: "artifacts", label: "Artifacts" },
@@ -55,6 +62,9 @@ export function RunWorkspace({
   sendCommand,
   socketReady,
   topbarExtra,
+  commandBarLeft,
+  commandBarAdminActions,
+  commandBarAlert,
   resultPanel,
   jiraSyncPanel,
   headerInfo,
@@ -62,7 +72,7 @@ export function RunWorkspace({
   publication,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
-}: RunWorkspaceProps) {
+}: RunWorkspaceProps): ReactElement {
   const connected = state.connection.status === "connected";
   const [activeTab, setActiveTab] = useState<WorkflowTab>("artifacts");
 
@@ -110,251 +120,310 @@ export function RunWorkspace({
     state.extensionEditorText !== null;
   const pendingDialogCount = state.dialogs.filter((dialog) => dialog.status === "pending").length;
   const projection = state.workflowProjection;
+  const pendingApprovalCount = (projection?.approvals ?? []).filter(
+    (approval) => approval.status === "pending",
+  ).length;
+  const needsAction = pendingDialogCount > 0 || pendingApprovalCount > 0;
+
+  useEffect(() => {
+    if (!needsAction) {
+      if (document.title.startsWith(ACTION_NEEDED_PREFIX)) {
+        document.title = document.title.slice(ACTION_NEEDED_PREFIX.length);
+      }
+      return;
+    }
+
+    if (!document.title.startsWith(ACTION_NEEDED_PREFIX)) {
+      const baseTitle = document.title.trim();
+      document.title =
+        baseTitle.length > 0
+          ? `${ACTION_NEEDED_PREFIX}${baseTitle}`
+          : `${ACTION_NEEDED_PREFIX}Agent Actions Console`;
+    }
+
+    return () => {
+      if (document.title.startsWith(ACTION_NEEDED_PREFIX)) {
+        document.title = document.title.slice(ACTION_NEEDED_PREFIX.length);
+      }
+    };
+  }, [needsAction]);
+
   const publicationBindingRequired =
     orchestration !== undefined
       ? orchestration?.supervisionPolicy === "factory_v1"
       : publication !== undefined;
 
   return (
-    <div className="app" data-testid="app" data-socket-ready={socketReady ? "true" : "false"}>
-      <header className="topbar">
-        <div className="brand">
-          <h1>Agent Actions Console</h1>
-          <p className="subtitle">Pi RPC operator console · Superpowers dashboard</p>
+    <div
+      className="app workspace-app"
+      data-testid="app"
+      data-socket-ready={socketReady ? "true" : "false"}
+    >
+      <header className="workspace-command-bar">
+        <div className="workspace-command-bar-inner">
+          <div className="workspace-bar-left">
+            {commandBarLeft ? (
+              commandBarLeft
+            ) : (
+              <div className="workspace-brand-inline">
+                <BrandMark size={24} className="workspace-brand-mark" />
+                <span className="workspace-brand-title">Agent Actions Console</span>
+              </div>
+            )}
+            {topbarExtra ? <div className="topbar-extra">{topbarExtra}</div> : null}
+            <ThemeToggle className="theme-toggle-compact" />
+          </div>
+
+          <div className="workspace-bar-right">
+            <RunControls
+              connectionStatus={state.connection.status}
+              clients={state.connection.clients}
+              run={state.run}
+              lastSettled={state.lastSettled}
+              connectionLabel={connectionLabel}
+              shutdownLabel={shutdownLabel}
+              onStart={() => sendCommand({ type: "start" })}
+              onAbort={(clearQueue) =>
+                sendCommand({ type: "abort", ...(clearQueue ? { clearQueue: true } : {}) })
+              }
+              onShutdown={() => sendCommand({ type: "shutdown" })}
+            />
+            {commandBarAdminActions ? (
+              <>
+                <span className="workspace-bar-divider" aria-hidden="true" />
+                <div className="workspace-admin-actions">{commandBarAdminActions}</div>
+              </>
+            ) : null}
+          </div>
         </div>
-        {topbarExtra ? <div className="topbar-extra">{topbarExtra}</div> : null}
-        <RunControls
-          connectionStatus={state.connection.status}
-          clients={state.connection.clients}
-          run={state.run}
-          lastSettled={state.lastSettled}
-          connectionLabel={connectionLabel}
-          shutdownLabel={shutdownLabel}
-          onStart={() => sendCommand({ type: "start" })}
-          onAbort={(clearQueue) =>
-            sendCommand({ type: "abort", ...(clearQueue ? { clearQueue: true } : {}) })
-          }
-          onShutdown={() => sendCommand({ type: "shutdown" })}
-        />
+        {commandBarAlert ? (
+          <div className="workspace-command-bar-alert">{commandBarAlert}</div>
+        ) : null}
       </header>
 
-      <RunHeader
-        runId={headerInfo?.runId ?? state.runId}
-        repository={headerInfo?.repository ?? null}
-        refName={headerInfo?.refName ?? null}
-        sha={headerInfo?.sha ?? null}
-        createdAt={headerInfo?.createdAt ?? null}
-        startedAt={headerInfo?.startedAt ?? null}
-        endedAt={headerInfo?.endedAt ?? null}
-        status={headerInfo?.status ?? state.run.status}
-        model={headerInfo?.model ?? state.run.model}
-        executionMode={headerInfo?.executionMode ?? null}
-        costUsd={headerInfo?.costUsd ?? state.run.costUsd ?? null}
-        connectionStatus={state.connection.status}
-        connectionLabel={connectionLabel}
-        runnerConnected={headerInfo?.runnerConnected ?? null}
-        projection={projection}
-        nowMs={headerInfo?.nowMs}
-      />
+      <div className="workspace-body">
+        <RunHeader
+          runId={headerInfo?.runId ?? state.runId}
+          repository={headerInfo?.repository ?? null}
+          refName={headerInfo?.refName ?? null}
+          sha={headerInfo?.sha ?? null}
+          createdAt={headerInfo?.createdAt ?? null}
+          startedAt={headerInfo?.startedAt ?? null}
+          endedAt={headerInfo?.endedAt ?? null}
+          status={headerInfo?.status ?? state.run.status}
+          model={headerInfo?.model ?? state.run.model}
+          executionMode={headerInfo?.executionMode ?? null}
+          costUsd={headerInfo?.costUsd ?? state.run.costUsd ?? null}
+          connectionStatus={state.connection.status}
+          connectionLabel={connectionLabel}
+          runnerConnected={headerInfo?.runnerConnected ?? null}
+          projection={projection}
+          nowMs={headerInfo?.nowMs}
+        />
 
-      <div className="banner-area">
-        {state.lastReplayGap ? (
-          <div className="warning-banner" data-testid="replay-gap-notice">
-            Replay history was truncated or reset ({state.lastReplayGap.reason}). Earlier
-            messages may be missing.
-          </div>
-        ) : null}
-        {state.commandErrors.length > 0 ? (
-          <div className="error-banner" data-testid="command-errors">
-            {state.commandErrors.map((error, index) => (
-              <div key={`${error.timestamp}-${index}`} role="alert" data-testid="command-error">
-                <strong>{error.code}</strong>: {error.message}
-              </div>
-            ))}
-            <button type="button" onClick={() => store.clearCommandErrors()}>
-              Dismiss
-            </button>
-          </div>
-        ) : null}
-        {state.lastSettled?.aborted ? (
-          <div className="info-banner" data-testid="agent-stopped-notice">
-            Agent stopped by operator. The bridge and Pi process remain available for new work.
-          </div>
-        ) : null}
-      </div>
-
-      <main className="layout layout-phase3">
-        <aside className="workflow-nav" aria-label="Workflow navigation">
-          <PhaseStepper projection={projection} />
-          <ExecutionModeCard projection={projection} />
-        </aside>
-
-        <div className="main-column">
-          <DialogHost
-            dialogs={state.dialogs}
-            connected={connected}
-            onRespond={handleDialogResponse}
-          />
-          {pendingDialogCount > 0 ? (
-            <p className="muted" data-testid="pending-dialog-count">
-              {pendingDialogCount} dialog{pendingDialogCount === 1 ? "" : "s"} waiting for operator
-              input
-            </p>
+        <div className="banner-area">
+          {state.lastReplayGap ? (
+            <div className="warning-banner" data-testid="replay-gap-notice">
+              Replay history was truncated or reset ({state.lastReplayGap.reason}). Earlier
+              messages may be missing.
+            </div>
           ) : null}
-          <ApprovalCard
-            projection={projection}
-            dialogs={state.dialogs}
-            connected={connected}
-            onRespondDialog={handleDialogResponse}
-          />
-          <FinishCard
-            projection={projection}
-            dialogs={state.dialogs}
-            connected={connected}
-            onRespondDialog={handleDialogResponse}
-            onSendPrompt={handlePrompt}
-            publication={publication}
-            publicationBindingRequired={publicationBindingRequired}
-          />
-          <Conversation messages={state.messages} />
-          <ToolActivity tools={state.tools} />
+          {state.commandErrors.length > 0 ? (
+            <div className="error-banner" data-testid="command-errors">
+              {state.commandErrors.map((error, index) => (
+                <div key={`${error.timestamp}-${index}`} role="alert" data-testid="command-error">
+                  <strong>{error.code}</strong>: {error.message}
+                </div>
+              ))}
+              <button type="button" onClick={() => store.clearCommandErrors()}>
+                Dismiss
+              </button>
+            </div>
+          ) : null}
+          {state.lastSettled?.aborted ? (
+            <div className="info-banner" data-testid="agent-stopped-notice">
+              Agent stopped by operator. The bridge and Pi process remain available for new work.
+            </div>
+          ) : null}
         </div>
 
-        <aside className="side-column">
-          {resultPanel}
-          {jiraSyncPanel}
-          <OrchestrationCard orchestration={orchestration} />
+        <main className="layout layout-phase3">
+          <aside className="workflow-nav" aria-label="Workflow navigation">
+            <PhaseStepper projection={projection} />
+            <ExecutionModeCard projection={projection} />
+          </aside>
 
-          <section className="panel workflow-tabs" aria-label="Artifacts and review views" data-testid="workflow-tabs">
-            <div className="tab-list" role="tablist" aria-label="Workflow views">
-              {TABS.map((tab) => {
-                const selected = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    id={`workflow-tab-${tab.id}`}
-                    aria-selected={selected}
-                    aria-controls={`workflow-panel-${tab.id}`}
-                    className={selected ? "tab tab-active" : "tab"}
-                    data-testid={`workflow-tab-${tab.id}`}
-                    onClick={() => setActiveTab(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-            <div
-              role="tabpanel"
-              id={`workflow-panel-${activeTab}`}
-              aria-labelledby={`workflow-tab-${activeTab}`}
-              data-testid={`workflow-panel-${activeTab}`}
+          <div className="main-column">
+            <DialogHost
+              dialogs={state.dialogs}
+              connected={connected}
+              onRespond={handleDialogResponse}
+            />
+            {pendingDialogCount > 0 ? (
+              <p className="muted" data-testid="pending-dialog-count">
+                {pendingDialogCount} dialog{pendingDialogCount === 1 ? "" : "s"} waiting for
+                operator input
+              </p>
+            ) : null}
+            <ApprovalCard
+              projection={projection}
+              dialogs={state.dialogs}
+              connected={connected}
+              onRespondDialog={handleDialogResponse}
+            />
+            <FinishCard
+              projection={projection}
+              dialogs={state.dialogs}
+              connected={connected}
+              onRespondDialog={handleDialogResponse}
+              onSendPrompt={handlePrompt}
+              publication={publication}
+              publicationBindingRequired={publicationBindingRequired}
+            />
+            <Conversation messages={state.messages} />
+            <ToolActivity tools={state.tools} />
+          </div>
+
+          <aside className="side-column">
+            {resultPanel}
+            {jiraSyncPanel}
+            <OrchestrationCard orchestration={orchestration} />
+
+            <section
+              className="panel workflow-tabs"
+              aria-label="Artifacts and review views"
+              data-testid="workflow-tabs"
             >
-              {activeTab === "artifacts" ? (
-                <ArtifactPanel projection={projection} artifacts={state.workflowArtifacts} />
-              ) : null}
-              {activeTab === "tasks" ? <TaskBoard projection={projection} /> : null}
-              {activeTab === "reviews" ? (
-                <ReviewTimeline projection={projection} artifacts={state.workflowArtifacts} />
-              ) : null}
-              {activeTab === "verification" ? (
-                <VerificationPanel projection={projection} />
-              ) : null}
-              {activeTab === "diff" ? (
-                <DiffPanel projection={projection} artifacts={state.workflowArtifacts} />
-              ) : null}
-            </div>
-          </section>
-
-          {state.notifications.length > 0 ? (
-            <section className="panel" aria-label="Notifications" data-testid="notifications">
-              <h2>Notifications</h2>
-              <ul>
-                {state.notifications.map((notification) => (
-                  <li key={notification.id} className={`notice notice-${notification.level}`}>
-                    {notification.message}
-                  </li>
-                ))}
-              </ul>
+              <div className="tab-list" role="tablist" aria-label="Workflow views">
+                {TABS.map((tab) => {
+                  const selected = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      id={`workflow-tab-${tab.id}`}
+                      aria-selected={selected}
+                      aria-controls={`workflow-panel-${tab.id}`}
+                      className={selected ? "tab tab-active" : "tab"}
+                      data-testid={`workflow-tab-${tab.id}`}
+                      onClick={() => setActiveTab(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div
+                role="tabpanel"
+                id={`workflow-panel-${activeTab}`}
+                aria-labelledby={`workflow-tab-${activeTab}`}
+                data-testid={`workflow-panel-${activeTab}`}
+              >
+                {activeTab === "artifacts" ? (
+                  <ArtifactPanel projection={projection} artifacts={state.workflowArtifacts} />
+                ) : null}
+                {activeTab === "tasks" ? <TaskBoard projection={projection} /> : null}
+                {activeTab === "reviews" ? (
+                  <ReviewTimeline projection={projection} artifacts={state.workflowArtifacts} />
+                ) : null}
+                {activeTab === "verification" ? (
+                  <VerificationPanel projection={projection} />
+                ) : null}
+                {activeTab === "diff" ? (
+                  <DiffPanel projection={projection} artifacts={state.workflowArtifacts} />
+                ) : null}
+              </div>
             </section>
-          ) : null}
 
-          {hasExtensionInfo ? (
-            <section className="panel" aria-label="Extension state" data-testid="extension-state">
-              <h2>Extension state</h2>
-              {state.extensionTitle ? <p>Title: {state.extensionTitle}</p> : null}
-              {extensionStatusEntries.length > 0 ? (
+            {state.notifications.length > 0 ? (
+              <section className="panel" aria-label="Notifications" data-testid="notifications">
+                <h2>Notifications</h2>
                 <ul>
-                  {extensionStatusEntries.map(([key, value]) => (
-                    <li key={key}>
-                      {key}: {value}
+                  {state.notifications.map((notification) => (
+                    <li key={notification.id} className={`notice notice-${notification.level}`}>
+                      {notification.message}
                     </li>
                   ))}
                 </ul>
-              ) : null}
-              {extensionWidgetEntries.map(([key, lines]) => (
-                <pre key={key} data-testid={`extension-widget-${key}`}>
-                  {lines.join("\n")}
-                </pre>
-              ))}
-              {state.extensionEditorText ? (
-                <p>Editor suggestion available: {state.extensionEditorText}</p>
-              ) : null}
-            </section>
-          ) : null}
+              </section>
+            ) : null}
 
-          {state.retry || state.compaction || state.processExit ? (
-            <section className="panel" aria-label="Lifecycle" data-testid="lifecycle-state">
-              <h2>Lifecycle</h2>
-              {state.retry ? (
-                <p>
-                  Retry ({state.retry.phase}): attempt {state.retry.attempt ?? "?"}/
-                  {state.retry.maxAttempts ?? "?"}
-                  {state.retry.errorMessage ? ` — ${state.retry.errorMessage}` : ""}
-                  {state.retry.finalError ? ` — ${state.retry.finalError}` : ""}
-                </p>
-              ) : null}
-              {state.compaction ? (
-                <p>
-                  Compaction ({state.compaction.phase})
-                  {state.compaction.reason ? `: ${state.compaction.reason}` : ""}
-                  {state.compaction.errorMessage ? ` — ${state.compaction.errorMessage}` : ""}
-                </p>
-              ) : null}
-              {state.processExit ? (
-                <p data-testid="process-exit">
-                  Pi exit: code {state.processExit.code ?? "null"}, signal{" "}
-                  {state.processExit.signal ?? "null"} (
-                  {state.processExit.expected ? "expected" : "unexpected"})
-                  {state.processExit.error ? ` — ${state.processExit.error}` : ""}
-                </p>
-              ) : null}
-            </section>
-          ) : null}
-
-          {state.diagnostics.length > 0 ? (
-            <details className="panel diagnostics" data-testid="diagnostics">
-              <summary>Diagnostics ({state.diagnostics.length})</summary>
-              <ul>
-                {state.diagnostics.slice(-20).map((diagnostic, index) => (
-                  <li key={`${diagnostic.timestamp}-${index}`}>
-                    <strong>
-                      [{diagnostic.source}/{diagnostic.level}]
-                    </strong>{" "}
-                    {diagnostic.message}
-                  </li>
+            {hasExtensionInfo ? (
+              <section className="panel" aria-label="Extension state" data-testid="extension-state">
+                <h2>Extension state</h2>
+                {state.extensionTitle ? <p>Title: {state.extensionTitle}</p> : null}
+                {extensionStatusEntries.length > 0 ? (
+                  <ul>
+                    {extensionStatusEntries.map(([key, value]) => (
+                      <li key={key}>
+                        {key}: {value}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {extensionWidgetEntries.map(([key, lines]) => (
+                  <pre key={key} data-testid={`extension-widget-${key}`}>
+                    {lines.join("\n")}
+                  </pre>
                 ))}
-              </ul>
-            </details>
-          ) : null}
-        </aside>
-      </main>
+                {state.extensionEditorText ? (
+                  <p>Editor suggestion available: {state.extensionEditorText}</p>
+                ) : null}
+              </section>
+            ) : null}
 
-      <footer className="composer-area">
-        <Composer connected={connected} runStatus={state.run.status} onSend={handleSend} />
-      </footer>
+            {state.retry || state.compaction || state.processExit ? (
+              <section className="panel" aria-label="Lifecycle" data-testid="lifecycle-state">
+                <h2>Lifecycle</h2>
+                {state.retry ? (
+                  <p>
+                    Retry ({state.retry.phase}): attempt {state.retry.attempt ?? "?"}/
+                    {state.retry.maxAttempts ?? "?"}
+                    {state.retry.errorMessage ? ` — ${state.retry.errorMessage}` : ""}
+                    {state.retry.finalError ? ` — ${state.retry.finalError}` : ""}
+                  </p>
+                ) : null}
+                {state.compaction ? (
+                  <p>
+                    Compaction ({state.compaction.phase})
+                    {state.compaction.reason ? `: ${state.compaction.reason}` : ""}
+                    {state.compaction.errorMessage ? ` — ${state.compaction.errorMessage}` : ""}
+                  </p>
+                ) : null}
+                {state.processExit ? (
+                  <p data-testid="process-exit">
+                    Pi exit: code {state.processExit.code ?? "null"}, signal{" "}
+                    {state.processExit.signal ?? "null"} (
+                    {state.processExit.expected ? "expected" : "unexpected"})
+                    {state.processExit.error ? ` — ${state.processExit.error}` : ""}
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
+
+            {state.diagnostics.length > 0 ? (
+              <details className="panel diagnostics" data-testid="diagnostics">
+                <summary>Diagnostics ({state.diagnostics.length})</summary>
+                <ul>
+                  {state.diagnostics.slice(-20).map((diagnostic, index) => (
+                    <li key={`${diagnostic.timestamp}-${index}`}>
+                      <strong>
+                        [{diagnostic.source}/{diagnostic.level}]
+                      </strong>{" "}
+                      {diagnostic.message}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
+          </aside>
+        </main>
+
+        <footer className="composer-area">
+          <Composer connected={connected} runStatus={state.run.status} onSend={handleSend} />
+        </footer>
+      </div>
     </div>
   );
 }
