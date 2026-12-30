@@ -126,7 +126,7 @@ export class OrchestrationService {
 
   async sendPolicyToRunner(runId: string): Promise<boolean> {
     const connection = this.deps.registry.getRunner(runId);
-    if (!connection || connection.readyForCommands === false) return false;
+    if (!connection) return false;
     const policy = await this.runnerPolicyFor(runId);
     return connection.send({
       protocolVersion: PROTOCOL_VERSION,
