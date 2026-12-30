@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactElement } from "react";
 import {
   detectConsoleMode,
   getSession,
   logoutOperator,
   type OperatorSessionInfo,
 } from "./api/runs";
+import { BrandMark } from "./components/Icons";
 import { Login } from "./components/Login";
 import { LocalConsole } from "./pages/LocalConsole";
 import { RunDetail } from "./pages/RunDetail";
@@ -13,6 +14,20 @@ import { RunList } from "./pages/RunList";
 type Mode = "loading" | "local" | "auth" | "ready";
 
 const RUN_PATH = /^\/runs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const APP_TITLE = "Agent Actions Console";
+
+function getDocumentTitle(mode: Mode, runId: string | undefined): string {
+  switch (mode) {
+    case "auth":
+      return `Sign in · ${APP_TITLE}`;
+    case "local":
+      return `Local Bridge · ${APP_TITLE}`;
+    case "ready":
+      return runId !== undefined ? `Run · ${APP_TITLE}` : `Runs · ${APP_TITLE}`;
+    case "loading":
+      return APP_TITLE;
+  }
+}
 
 function usePathname(): [string, (path: string) => void] {
   const [pathname, setPathname] = useState(() => window.location.pathname);
@@ -28,10 +43,18 @@ function usePathname(): [string, (path: string) => void] {
   return [pathname, navigate];
 }
 
-export function App() {
+export function App(): ReactElement {
   const [mode, setMode] = useState<Mode>("loading");
   const [session, setSession] = useState<OperatorSessionInfo | null>(null);
   const [pathname, navigate] = usePathname();
+
+  const runMatch = RUN_PATH.exec(pathname);
+  const runId = runMatch?.[1];
+  const pageTitle = getDocumentTitle(mode, runId);
+
+  useEffect(() => {
+    document.title = pageTitle;
+  }, [pageTitle]);
 
   useEffect(() => {
     let cancelled = false;
@@ -51,8 +74,15 @@ export function App() {
 
   if (mode === "loading") {
     return (
-      <div className="app loading-page" data-testid="console-loading">
-        Loading console…
+      <div className="loading-page auth-wash" data-testid="console-loading">
+        <div className="loading-card" role="status" aria-live="polite">
+          <BrandMark size={44} className="loading-brand-mark" />
+          <p className="loading-title">Agent Actions Console</p>
+          <div className="loading-progress" aria-hidden="true">
+            <div className="loading-progress-bar" />
+          </div>
+          <p className="loading-status">Loading console…</p>
+        </div>
       </div>
     );
   }
@@ -72,8 +102,6 @@ export function App() {
     );
   }
 
-  const runMatch = RUN_PATH.exec(pathname);
-  const runId = runMatch?.[1];
   if (runId !== undefined) {
     return (
       <RunDetail
