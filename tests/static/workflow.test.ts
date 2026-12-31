@@ -113,11 +113,31 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toMatch(/RUN_WORKFLOW_SHA/);
   });
 
+  it("offers and validates every production model in the dispatch workflow", () => {
+    const example = readFileSync(resolve(ROOT, "deploy/env.production.example"), "utf8");
+    const models = /^ALLOWED_MODELS=(.+)$/m.exec(example)?.[1]?.split(",") ?? [];
+    expect(models).toContain("github-copilot/gpt-6.3-astra");
+
+    const choices = workflow.slice(
+      workflow.indexOf("      model:"),
+      workflow.indexOf("      thinking_level:"),
+    );
+    const validator = workflow.slice(
+      workflow.indexOf("const allowedModels ="),
+      workflow.indexOf("const allowedThinkingLevels ="),
+    );
+    for (const model of models) {
+      expect(choices).toContain(`- ${model}\n`);
+      expect(validator).toContain(`"${model}"`);
+    }
+  });
+
   it("uses a pinned fail-fast installer and uploads only bounded artifacts", () => {
     expect(existsSync(installScriptPath)).toBe(true);
     expect(statSync(installScriptPath).mode & 0o111).not.toBe(0);
     expect(installScript.startsWith("#!/usr/bin/env bash\nset -euo pipefail")).toBe(true);
-    expect(installScript).toContain('PI_VERSION="1.10.0"');
+    expect(installScript).toContain('PI_VERSION="1.12.0"');
+    expect(workflow).toContain("RUN_PI_VERSION: 1.12.0");
     expect(installScript).toContain('PI_SUBAGENTS_VERSION="0.91.0"');
     expect(installScript).toContain('"pi-subagents": "${PI_SUBAGENTS_VERSION}"');
     expect(installScript).toContain(

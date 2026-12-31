@@ -31,7 +31,7 @@ extension, and the documentation site.
 - Node.js 22.23.1 from `.nvmrc` (at least 22.19 required; avoid Node 25 for Vitest 5).
 - pnpm 11.5.3.
 - PostgreSQL 18.7 for control-plane and integration tests.
-- Pi CLI 1.10.0 and Superpowers 7.1.0 at commit
+- Pi CLI 1.12.0 and Superpowers 7.1.0 at commit
   `522986dabe61efd8bee711a6ffe30df679cf6195` for live checks and the companion contract test.
 
 ## Start developing

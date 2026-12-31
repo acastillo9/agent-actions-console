@@ -51,7 +51,7 @@ required security control is missing or unsafe.
 | `GITHUB_WORKFLOW_REPOSITORY` | Required in production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source. Non-production defaults to the first allowlisted target with an ID. |
 | `ALLOWED_REPOSITORIES` | Required in production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards or duplicates. Targets need no workflow/runner files. |
 | `ALLOWED_WORKFLOW_REFS` | Required in production | Exact `refs/heads/<branch>` entries for the central trusted workflow; file is fixed. |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Must be non-empty in production; bounded validated identifiers exposed through `/api/session` for dispatch/resume (for example `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon`). Use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers. |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Non-empty list of exact model IDs for dispatch, resume, and Jira, exposed through `/api/session`. Example: `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon,github-copilot/gpt-6.3-astra`. Use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers. |
 | `RUNNER_SESSION_TTL_MS` / `RUNNER_SESSION_RECONNECT_GRACE_MS` | 15m / 60s | Bound runner sessions and revocation grace. |
 
 ### Artifact store, retention, and dispatch limits
@@ -147,7 +147,7 @@ Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
 
 | Name | Kind | Required | Purpose |
 |---|---|---|---|
-| `PI_AUTH_JSON` | Secret | Yes | Pi provider auth JSON written to an ephemeral file with mode `0600`; owns credentials for configured models including `deepseek-v4.1-flash` when available from the provider. |
+| `PI_AUTH_JSON` | Secret | Yes | Pi provider auth JSON written to an ephemeral file with mode `0600`. Each configured model requires access through its provider, including the GitHub Copilot subscription for GPT-6.3 Astra. |
 | `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS URL. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Variable | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
 | `INACTIVITY_TIMEOUT_MS` | Variable | No | Default 30 minutes. |

@@ -12,7 +12,7 @@ const PI_BIN = process.env.PI_BIN ?? "pi";
 
 const versionProbe = spawnSync(PI_BIN, ["--version"], { encoding: "utf8" });
 const PI_VERSION = versionProbe.status === 0 ? versionProbe.stdout.trim() : null;
-const hasPinnedPi = PI_VERSION === "1.10.0";
+const hasPinnedPi = PI_VERSION === "1.12.0";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -120,13 +120,20 @@ async function stopPi(child: ChildProcessWithoutNullStreams): Promise<void> {
 
 describe("pinned Pi companion extension contract", () => {
   it.skipIf(!hasPinnedPi)(
-    "loads alongside pinned Superpowers in RPC mode and exposes companion tools in rpc hasUI mode",
+    "resolves Copilot Astra offline and exposes companion tools alongside Superpowers in RPC mode",
     async () => {
       const tempDir = mkdtempSync(join(tmpdir(), "aac-pi-contract-"));
       cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
       const args = [
+        "--offline",
+        "--agent-dir",
+        join(tempDir, "agent"),
         "--mode",
         "rpc",
+        "--model",
+        "github-copilot/gpt-6.3-astra",
+        "--thinking",
+        "max",
         "--session-dir",
         join(tempDir, "sessions"),
         "--extension",
@@ -143,6 +150,11 @@ describe("pinned Pi companion extension contract", () => {
         (record) => record.type === "response" && record.id === "state-1",
       );
       expect(state.success).toBe(true);
+      // Pi also accepts unknown custom IDs. The catalog name distinguishes a native match.
+      expect(state.data).toMatchObject({
+        model: { provider: "github-copilot", id: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+        thinkingLevel: "max",
+      });
 
       pi.send({ id: "commands-1", type: "get_commands" });
       const commands = await pi.waitFor(
@@ -193,7 +205,7 @@ describe("pinned Pi companion extension contract", () => {
   );
 
   it.skipIf(hasPinnedPi)(
-    "skips the pinned Pi contract test when Pi 1.10.0 is not installed",
+    "skips the pinned Pi contract test when Pi 1.12.0 is not installed",
     () => {
       expect(hasPinnedPi).toBe(false);
     },

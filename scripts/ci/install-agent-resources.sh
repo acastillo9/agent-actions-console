@@ -5,7 +5,7 @@ set -euo pipefail
 # Never touches global package managers, prints environment values, or runs
 # unpinned branches/tags.
 
-PI_VERSION="1.10.0"
+PI_VERSION="1.12.0"
 PI_SUBAGENTS_VERSION="0.91.0"
 SUPERPOWERS_VERSION="7.1.0"
 SUPERPOWERS_COMMIT="522986dabe61efd8bee711a6ffe30df679cf6195"

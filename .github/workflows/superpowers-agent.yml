@@ -35,6 +35,7 @@ on:
           - opencode-go/kimi-k3.1-pro
           - opencode-go/deepseek-v4.1-flash
           - github-copilot/gemini-4-neon
+          - github-copilot/gpt-6.3-astra
       thinking_level:
         description: Optional Pi reasoning effort / thinking level
         required: false
@@ -151,6 +152,7 @@ jobs:
             "opencode-go/kimi-k3.1-pro",
             "opencode-go/deepseek-v4.1-flash",
             "github-copilot/gemini-4-neon",
+            "github-copilot/gpt-6.3-astra",
           ]);
           const allowedThinkingLevels = new Set([
             "",
@@ -439,7 +441,7 @@ jobs:
           INPUT_INACTIVITY_TIMEOUT_MS: ${{ inputs.inactivity_timeout_ms }}
           RUN_WORKFLOW_REF: ${{ github.ref }}
           RUN_WORKFLOW_SHA: ${{ github.sha }}
-          RUN_PI_VERSION: 1.10.0
+          RUN_PI_VERSION: 1.12.0
           RUN_SUPERPOWERS_COMMIT: 522986dabe61efd8bee711a6ffe30df679cf6195
           RUN_REPOSITORY_OWNER: ${{ inputs.target_repository_owner }}
           RUN_REPOSITORY_NAME: ${{ inputs.target_repository_name }}

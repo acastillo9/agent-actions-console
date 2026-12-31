@@ -17,7 +17,7 @@ GitHub configuration; the reference production stack runs with Docker Compose.
 | Node.js | 22.23.1 (`.nvmrc`; at least 22.19) | Always. Use Node 22.23.1 for the verification gate; odd-numbered Node 25 is outside Vitest 5's supported engines. |
 | pnpm | 11.5.3 | Always. The version is pinned in `packageManager`. |
 | Git | Current release | Cloning, Superpowers preparation, repository views, and checkpoints. |
-| Pi CLI | 1.10.0 | Real local or remote runs. The trusted workflow installs this pinned version automatically. |
+| Pi CLI | 1.12.0 | Real local or remote runs. The trusted workflow installs this pinned version automatically. |
 | Superpowers | 7.1.0, commit `522986dabe61efd8bee711a6ffe30df679cf6195` | Superpowers-aware workflows. Prepare it with the provided script or the CI installer. |
 | PostgreSQL | 18.7 | Control plane, integration tests, and production. |
 | Docker Engine + Compose v2 | Current release | Reference single-node production deployment. |
@@ -70,7 +70,7 @@ and verifies both versions before continuing.
 
 ## 4. Install Pi for real local runs
 
-The bridge invokes Pi as a child process. It does not install Pi for you. Install Pi 1.10.0 using
+The bridge invokes Pi as a child process. It does not install Pi for you. Install Pi 1.12.0 using
 your normal package-management workflow and make it available as `pi` on `PATH`, pass `--pi-bin`,
 or set `PI_BIN`. Configure your model provider through Pi's normal configuration and authentication;
 never commit provider credentials to this repository.

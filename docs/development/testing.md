@@ -100,8 +100,8 @@ pnpm --filter @agent-actions-console/web exec playwright test -g "pattern"
   collector/Git status, checkpoint capture/restore, unsafe boundaries, deadlines, resume
   verification and once-only answer delivery.
 - **Pi extension:** tool validation, all dialog types, no auto-approval, timeout/cancel
-  non-approval, context injection/compaction, safety guard, pinned Pi contract (skips cleanly if Pi
-  1.10.0 is unavailable).
+  non-approval, context injection/compaction, safety guard, and an offline contract test that checks
+  the pinned Pi catalog resolves `github-copilot/gpt-6.3-astra` at `max` effort.
 - **Control plane:** config/auth/migrations/repositories/relay, production fail-closed config,
   OIDC signature/claims/replay/session revocation, OAuth/session/state/rotation/permission cache,
   encrypted artifact store/key rotation, central redaction, append-only audit, retention;
@@ -161,7 +161,7 @@ sensitive content.
 - Playwright requires ports `4317`, `4318`, `4319`, and `4320` free for application e2e; docs use `4322`.
 - Control-plane tests use short heartbeat intervals; keep them generous enough for event-loop
   pauses when spawning fake Pi/git processes.
-- The pinned-Pi companion contract test skips cleanly when Pi 1.10.0 is not installed.
+- The pinned-Pi companion contract test skips cleanly when Pi 1.12.0 is not installed.
 - `pnpm dev`, `live:smoke`, and `live:phase3` are not automated gates.
 
 See [Verification evidence](/verification/) for recorded Phase 1–5, Plan 1–4, and production

@@ -59,16 +59,32 @@ describe("NewRun", () => {
     expect(onCreated).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111");
   });
 
-  it("keeps manual/legacy as defaults and allows admin-selected automatic factory dispatch", async () => {
+  it("keeps manual/legacy defaults and lets admins dispatch an automatic factory run with Astra", async () => {
     mocks.dispatchRun.mockResolvedValue({
       run: { id: "22222222-2222-4222-8222-222222222222" },
       dispatch: { id: "d2", state: "dispatched", idempotentReplay: false },
     });
     render(
-      <NewRun repositories={[{ owner: "acastillo9", name: "demo", role: "admin" }]} />,
+      <NewRun
+        repositories={[{ owner: "acastillo9", name: "demo", role: "admin" }]}
+        allowedModels={["opencode-go/kimi-k3.1-pro", "github-copilot/gpt-6.3-astra"]}
+      />,
     );
     expect((screen.getByTestId("new-run-start-mode") as HTMLSelectElement).value).toBe("manual");
     expect((screen.getByTestId("new-run-policy") as HTMLSelectElement).value).toBe("legacy");
+    const model = screen.getByTestId("new-run-model") as HTMLSelectElement;
+    expect(model.value).toBe("opencode-go/kimi-k3.1-pro");
+    fireEvent.change(model, { target: { value: "github-copilot/gpt-6.3-astra" } });
+    const effort = screen.getByTestId("new-run-effort") as HTMLSelectElement;
+    expect([...effort.options].map((option) => option.value)).toEqual([
+      "",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    fireEvent.change(effort, { target: { value: "max" } });
     fireEvent.change(screen.getByTestId("new-run-objective"), {
       target: { value: "Automatic factory objective" },
     });
@@ -85,7 +101,8 @@ describe("NewRun", () => {
         repository: "acastillo9/demo",
         targetRef: "main",
         objective: "Automatic factory objective",
-        model: "kimi-k3.1-pro",
+        model: "github-copilot/gpt-6.3-astra",
+        thinkingLevel: "max",
         executionMode: "inline",
         startMode: "automatic",
         supervisionPolicy: "factory_v1",

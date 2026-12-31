@@ -58,7 +58,7 @@ GITHUB_APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY--
 GITHUB_WORKFLOW_REPOSITORY=your-org/agent-actions-console=999999999
 ALLOWED_REPOSITORIES=your-org/your-target=123456789
 ALLOWED_WORKFLOW_REFS=refs/heads/main
-ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash
+ALLOWED_MODELS=opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon,github-copilot/gpt-6.3-astra
 ARTIFACT_ENCRYPTION_KEY=<32-byte base64 or 64-hex key>
 ```
 

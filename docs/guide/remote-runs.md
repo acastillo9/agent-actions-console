@@ -111,7 +111,7 @@ Only one active runner writer is allowed per run attempt. There is no implicit t
 The reviewed workflow lives at `.github/workflows/superpowers-agent.yml` in the central
 `GITHUB_WORKFLOW_REPOSITORY`. It is `workflow_dispatch`-only on an allowed central ref with:
 
-- Pinned actions, Node, pnpm, Pi `1.10.0`, and Superpowers `7.1.0`.
+- Pinned actions, Node, pnpm, Pi `1.12.0`, and Superpowers `7.1.0`.
 - `contents: read` and `id-token: write`; no static runner token secret and no App private key.
 - Separate central source and target checkouts; target access comes only from the one-time
   brokered `contents:read` token returned to the pre-Pi step and is never persisted.
