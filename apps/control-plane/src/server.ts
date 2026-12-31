@@ -38,6 +38,7 @@ import {
   OidcReplayRepository,
 } from "./auth/github-oidc.js";
 import {
+  OperatorSessionExpiredError,
   OperatorSessionStore,
   OPERATOR_SESSION_COOKIE,
   OAUTH_STATE_COOKIE,
@@ -610,6 +611,27 @@ export class ControlPlaneServer {
     return this.permissions.getRole(actor, repository);
   }
 
+  private async handleSessionExpired(
+    reply: FastifyReply,
+    actor: OperatorActor,
+    target: string,
+    runId?: string | null,
+  ): Promise<void> {
+    reply.header(
+      "set-cookie",
+      buildClearOperatorSessionCookie({ secure: this.config.cookieSecure }),
+    );
+    await this.audit.recordBestEffort({
+      actor: { type: actor.type, id: actor.userId, login: actor.login },
+      runId: runId ?? null,
+      action: "auth_session_expired",
+      target,
+      result: "success",
+      details: { reason: "github_oauth_token_invalid_or_expired", outcome: "revoked" },
+    });
+    reply.code(401).send({ error: "SESSION_EXPIRED" });
+  }
+
   private async requireRole(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -618,7 +640,16 @@ export class ControlPlaneServer {
     runId?: string | null,
   ): Promise<Role | null> {
     const actor = this.actorOf(request);
-    const role = await this.roleFor(actor, repository);
+    let role: Role | null;
+    try {
+      role = await this.roleFor(actor, repository);
+    } catch (error) {
+      if (error instanceof OperatorSessionExpiredError) {
+        await this.handleSessionExpired(reply, actor, action, runId);
+        return null;
+      }
+      throw error;
+    }
     if (!isAuthorizedForAction(role, action)) {
       await this.audit.recordBestEffort({
         actor: { type: actor.type, id: actor.userId, login: actor.login },
@@ -675,9 +706,17 @@ export class ControlPlaneServer {
   ): Promise<boolean> {
     const actor = this.actorOf(request);
     if (actor.type === "dev-token" && !this.config.production) return true;
-    for (const repo of this.config.allowedRepositories) {
-      const role = await this.roleFor(actor, repo);
-      if (role === "admin") return true;
+    try {
+      for (const repo of this.config.allowedRepositories) {
+        const role = await this.roleFor(actor, repo);
+        if (role === "admin") return true;
+      }
+    } catch (error) {
+      if (error instanceof OperatorSessionExpiredError) {
+        await this.handleSessionExpired(reply, actor, "admin");
+        return false;
+      }
+      throw error;
     }
     reply.code(403).send({ error: "FORBIDDEN" });
     return false;
@@ -810,7 +849,33 @@ export class ControlPlaneServer {
             : {}),
         };
       }
-      const repositories = await this.viewRepositoriesFor(actor);
+      let repositories;
+      try {
+        repositories = await this.viewRepositoriesFor(actor);
+      } catch (error) {
+        if (error instanceof OperatorSessionExpiredError) {
+          reply.header(
+            "set-cookie",
+            buildClearOperatorSessionCookie({ secure: this.config.cookieSecure }),
+          );
+          await this.audit.recordBestEffort({
+            actor: { type: actor.type, id: actor.userId, login: actor.login },
+            action: "auth_session_expired",
+            target: "session",
+            result: "success",
+            details: { reason: "github_oauth_token_invalid_or_expired", outcome: "revoked" },
+          });
+          return {
+            authenticated: false,
+            authMode,
+            rollout: this.rolloutInfo(),
+            ...(this.config.githubOAuth !== undefined
+              ? { loginUrl: "/api/auth/github/start" }
+              : {}),
+          };
+        }
+        throw error;
+      }
       return {
         authenticated: true,
         authMode,
@@ -980,9 +1045,13 @@ export class ControlPlaneServer {
       }
       let user;
       let accessToken: string;
+      let refreshToken: string | null = null;
+      let expiresInSeconds: number | null = null;
       try {
         const tokens = await this.githubClient.exchangeOAuthCode(query.code);
         accessToken = tokens.accessToken;
+        refreshToken = tokens.refreshToken;
+        expiresInSeconds = tokens.expiresInSeconds;
         user = await this.githubClient.getAuthenticatedUser(accessToken);
       } catch {
         reply.header("set-cookie", clearState);
@@ -1041,10 +1110,16 @@ export class ControlPlaneServer {
         githubUserId: user.id,
         githubLogin: user.login,
         oauthAccessToken: accessToken,
+        oauthRefreshToken: refreshToken,
+        oauthExpiresInSeconds: expiresInSeconds,
         rotatedFrom,
+        nowMs: this.now(),
       });
       this.permissions.clearCache();
-      const maxAgeSeconds = Math.floor(this.config.sessionTtlMs / 1000);
+      const maxAgeSeconds = Math.max(
+        1,
+        Math.floor((Date.parse(session.expiresAt) - this.now()) / 1000),
+      );
       const sessionCookie = buildOperatorSessionCookie(session.token, {
         secure: this.config.cookieSecure,
         maxAgeSeconds,
@@ -1171,7 +1246,16 @@ export class ControlPlaneServer {
         const runs = await this.runs.listSummaries(limit, jiraFilter);
         return { runs: enrich(runs) };
       }
-      const accessible = await this.viewRepositoriesFor(actor);
+      let accessible;
+      try {
+        accessible = await this.viewRepositoriesFor(actor);
+      } catch (error) {
+        if (error instanceof OperatorSessionExpiredError) {
+          await this.handleSessionExpired(reply, actor, "list_runs");
+          return;
+        }
+        throw error;
+      }
       const runs = await this.runs.listSummaries(limit, {
         repositories: accessible.map((repo) => ({ owner: repo.owner, name: repo.name })),
         ...jiraFilter,
@@ -1961,11 +2045,20 @@ export class ControlPlaneServer {
             reply.code(404).send({ error: "RUN_NOT_FOUND" });
             return;
           }
-          const role = await this.roleFor(actor, {
-            owner: run.repositoryOwner,
-            name: run.repositoryName,
-            id: run.repositoryId,
-          });
+          let role: Role | null;
+          try {
+            role = await this.roleFor(actor, {
+              owner: run.repositoryOwner,
+              name: run.repositoryName,
+              id: run.repositoryId,
+            });
+          } catch (error) {
+            if (error instanceof OperatorSessionExpiredError) {
+              await this.handleSessionExpired(reply, actor, "websocket_connect", run.id);
+              return;
+            }
+            throw error;
+          }
           if (!isAuthorizedForAction(role, "view")) {
             await this.audit.recordBestEffort({
               actor: { type: actor.type, id: actor.userId, login: actor.login },

@@ -6,6 +6,7 @@ import {
   GitHubOidcError,
   GitHubOidcVerifier,
   OidcReplayRepository,
+  OperatorSessionExpiredError,
   OperatorSessionStore,
   PermissionService,
   RunnerSessionStore,
@@ -392,7 +393,9 @@ describe("runner and operator session storage", () => {
     });
     let nowMs = 2_000_000;
     let calls = 0;
-    let behavior: "ok" | "transient-once" | "transient-always" | "unauthorized" = "ok";
+    let revokedSessionId: string | null = null;
+    let behavior: "ok" | "transient-once" | "transient-always" | "forbidden" | "unauthorized" =
+      "ok";
     const fakeGithub = {
       async getRepositoryAccess() {
         calls += 1;
@@ -404,6 +407,9 @@ describe("runner and operator session storage", () => {
         if (behavior === "transient-always") {
           throw new GitHubApiError("GitHub API request failed", 0);
         }
+        if (behavior === "forbidden") {
+          throw new GitHubApiError("GitHub repository lookup failed with HTTP 403", 403);
+        }
         if (behavior === "unauthorized") {
           throw new GitHubApiError("GitHub repository lookup failed with HTTP 401", 401);
         }
@@ -412,15 +418,21 @@ describe("runner and operator session storage", () => {
     } as unknown as GitHubClient;
     const fakeSessions = {
       async findValidById() {
+        if (revokedSessionId !== null) return null;
         return {
           id: "session-1",
           githubUserId: 1,
           githubLogin: "alice",
           oauthAccessToken: "token",
+          oauthRefreshToken: null,
+          oauthExpiresAt: null,
           createdAt: "",
           expiresAt: "",
           revokedAt: null,
         };
+      },
+      async revokeById(id: string) {
+        revokedSessionId = id;
       },
     };
     const permissions = new PermissionService(
@@ -461,12 +473,13 @@ describe("runner and operator session storage", () => {
     expect(await permissions.getRole(actor, repo)).toBe("admin");
     expect(calls).toBe(3);
 
-    // Definitive 401 fails closed immediately with no retry and IS negative-cached.
+    // Definitive 403 fails closed immediately with no retry and IS negative-cached.
     nowMs += 65_000;
     calls = 0;
-    behavior = "unauthorized";
+    behavior = "forbidden";
     expect(await permissions.getRole(actor, repo)).toBeNull();
     expect(calls).toBe(1);
+    expect(revokedSessionId).toBeNull();
     behavior = "ok";
     nowMs += 100;
     expect(await permissions.getRole(actor, repo)).toBeNull();
@@ -474,5 +487,15 @@ describe("runner and operator session storage", () => {
     nowMs += 10_500;
     expect(await permissions.getRole(actor, repo)).toBe("admin");
     expect(calls).toBe(2);
+
+    // Definitive 401 without refresh token revokes the session immediately without retry.
+    nowMs += 65_000;
+    calls = 0;
+    behavior = "unauthorized";
+    await expect(permissions.getRole(actor, repo)).rejects.toBeInstanceOf(
+      OperatorSessionExpiredError,
+    );
+    expect(calls).toBe(1);
+    expect(revokedSessionId).toBe("session-1");
   });
 });

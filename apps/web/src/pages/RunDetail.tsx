@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
   type ReactElement,
 } from "react";
+import { isTerminalRunStatus } from "@agent-actions-console/protocol";
 import { ConsoleSocket, type BrowserCommandInput } from "../api/socket";
 import {
   ApiError,
@@ -82,18 +83,29 @@ export function RunDetail({
   const [actionError, setActionError] = useState<string | null>(null);
   const [jiraSyncBusy, setJiraSyncBusy] = useState(false);
   const [jiraSyncError, setJiraSyncError] = useState<string | null>(null);
+  const [pollingStopped, setPollingStopped] = useState(false);
+  const terminalRef = useRef(false);
+
+  const displayStatus = state.runFinalized?.status ?? runRecord?.status ?? "queued";
+  const terminalStatus = isTerminalRunStatus(displayStatus);
+  terminalRef.current = terminalStatus;
 
   const handleError = useCallback(
     (caught: unknown, fallback: string): void => {
       if (caught instanceof ApiError && caught.status === 401) {
+        setPollingStopped(true);
+        socketRef.current?.close();
         onUnauthorized();
         return;
       }
       if (caught instanceof ApiError && caught.status === 403) {
+        setPollingStopped(true);
+        socketRef.current?.close();
         setLoadError("You are not authorized to view this run.");
         return;
       }
       if (caught instanceof ApiError && caught.status === 404) {
+        setPollingStopped(true);
         setLoadError("Run not found.");
         return;
       }
@@ -111,12 +123,16 @@ export function RunDetail({
     setSocketReady(false);
     setActionError(null);
     setJiraSyncError(null);
+    setPollingStopped(false);
 
     const load = async (): Promise<void> => {
       try {
         const detail = await getRun(runId);
         if (cancelled) return;
         setRunRecord(detail);
+        if (isTerminalRunStatus(detail.status)) {
+          terminalRef.current = true;
+        }
         const history = await hydrateRunEvents(runId, {
           isCancelled: () => cancelled,
           onBatch: (events) => {
@@ -133,7 +149,15 @@ export function RunDetail({
           initialCursor: resumeCursor,
           onEvent: (event) => store.applyEvent(event),
           onConnectionChange: (status) => store.setConnectionStatus(status),
+          onUnauthorized: () => {
+            setPollingStopped(true);
+            onUnauthorized();
+          },
+          isTerminal: () => terminalRef.current,
         });
+        if (isTerminalRunStatus(detail.status)) {
+          socket.markTerminal();
+        }
         socketRef.current = socket;
         setSocketReady(true);
         setHydrated(true);
@@ -144,29 +168,84 @@ export function RunDetail({
     };
     void load();
 
-    const poll = setInterval(() => {
-      void getRun(runId)
-        .then((detail) => {
-          if (!cancelled) setRunRecord(detail);
-        })
-        .catch((caught: unknown) => {
-          if (cancelled) return;
-          if (caught instanceof ApiError && caught.status === 401) {
-            onUnauthorized();
-          } else if (caught instanceof ApiError && caught.status === 403) {
-            setLoadError("You are not authorized to view this run.");
-          }
-        });
-    }, 1_000);
-
     return () => {
       cancelled = true;
-      clearInterval(poll);
       socketRef.current = null;
       if (socket) socket.close();
       setSocketReady(false);
     };
   }, [runId, store, handleError, onUnauthorized]);
+
+  useEffect(() => {
+    if (terminalStatus) {
+      socketRef.current?.markTerminal();
+    }
+  }, [terminalStatus]);
+
+  useEffect(() => {
+    if (terminalStatus || pollingStopped) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const pollOnce = (): void => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      void getRun(runId)
+        .then((detail) => {
+          if (cancelled) return;
+          setRunRecord(detail);
+          if (isTerminalRunStatus(detail.status)) {
+            terminalRef.current = true;
+            socketRef.current?.markTerminal();
+            if (timer !== null) {
+              clearInterval(timer);
+              timer = null;
+            }
+          }
+        })
+        .catch((caught: unknown) => {
+          if (cancelled) return;
+          if (caught instanceof ApiError && caught.status === 401) {
+            setPollingStopped(true);
+            socketRef.current?.close();
+            onUnauthorized();
+          } else if (caught instanceof ApiError && caught.status === 403) {
+            setPollingStopped(true);
+            socketRef.current?.close();
+            setLoadError("You are not authorized to view this run.");
+          }
+        });
+    };
+
+    const startPolling = (): void => {
+      if (timer !== null || cancelled || document.visibilityState === "hidden") return;
+      timer = setInterval(pollOnce, 1_000);
+    };
+
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibilityChange = (): void => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        pollOnce();
+        startPolling();
+      }
+    };
+
+    startPolling();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [runId, terminalStatus, pollingStopped, onUnauthorized]);
 
   useEffect(() => {
     if (!state.runFinalized) return;
@@ -240,16 +319,10 @@ export function RunDetail({
     [onOpenRun, runRecord],
   );
 
-  const displayStatus = state.runFinalized?.status ?? runRecord?.status ?? "queued";
   const statusTone = statusBadgeTone(displayStatus);
   const result = state.runFinalized ?? runRecord?.result ?? null;
   const errorSummary = runRecord?.errorSummary ?? null;
   const canAdmin = session?.canDispatch === true;
-  const terminalStatus =
-    displayStatus === "completed" ||
-    displayStatus === "failed" ||
-    displayStatus === "cancelled" ||
-    displayStatus === "checkpointed";
 
   const commandBarLeft = (
     <div className="run-detail-header" data-testid="run-detail-header">
@@ -336,9 +409,10 @@ export function RunDetail({
       </>
     ) : null;
 
-  const commandBarAlert = actionError ? (
+  const inlineAlert = actionError ?? loadError;
+  const commandBarAlert = inlineAlert ? (
     <span className="error workspace-inline-error" role="alert" data-testid="run-action-error">
-      {actionError}
+      {inlineAlert}
     </span>
   ) : null;
 

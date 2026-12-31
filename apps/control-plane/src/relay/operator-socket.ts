@@ -15,7 +15,11 @@ import type { AuditRepository } from "../audit.js";
 import type { CommandsRepository } from "../commands/repository.js";
 import { stableJson, type EventsRepository } from "../events/repository.js";
 import type { MetricsRegistry } from "../metrics.js";
-import type { OperatorActor, PermissionService } from "../auth/operator-session.js";
+import {
+  OperatorSessionExpiredError,
+  type OperatorActor,
+  type PermissionService,
+} from "../auth/operator-session.js";
 import {
   commandAction,
   isAuthorizedForAction,
@@ -389,11 +393,29 @@ export class OperatorSocketManager {
     // Re-check the current repository role with the bounded permission cache on
     // every message so access removal is denied within the cache bound even for
     // an already-open WebSocket.
-    const role = await this.deps.permissions.getRole(record.actor, {
-      owner: run.repositoryOwner,
-      name: run.repositoryName,
-      id: run.repositoryId,
-    });
+    let role: Role | null;
+    try {
+      role = await this.deps.permissions.getRole(record.actor, {
+        owner: run.repositoryOwner,
+        name: run.repositoryName,
+        id: run.repositoryId,
+      });
+    } catch (error) {
+      if (error instanceof OperatorSessionExpiredError) {
+        await this.deps.audit.recordBestEffort({
+          actor: { type: record.actor.type, id: record.actor.userId, login: record.actor.login },
+          runId: record.runId,
+          action: "auth_session_expired",
+          target: command.type,
+          result: "success",
+          correlationId: command.commandId,
+          details: { reason: "github_oauth_token_invalid_or_expired", outcome: "revoked" },
+        });
+        this.closeWithError(record, 4401, "session expired");
+        return;
+      }
+      throw error;
+    }
     if (!isAuthorizedForAction(role, "view")) {
       this.deps.metrics.inc("operator_commands_denied_total");
       await this.deps.audit.recordBestEffort({
