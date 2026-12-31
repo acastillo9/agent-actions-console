@@ -14,7 +14,7 @@ Pi's JSONL protocol, and maintains a bounded in-memory event log.
 flowchart LR
   Browser["Browser at 127.0.0.1"] -->|"HTTP static UI"| Bridge["Runner bridge"]
   Browser -->|"WSS commands/events"| Bridge
-  Bridge -->|"JSONL stdin/stdout"| Pi["Pi 1.10.0"]
+  Bridge -->|"JSONL stdin/stdout"| Pi["Pi 1.12.0"]
   Pi --> SP["Pinned Superpowers"]
   Pi --> Companion["Companion extension"]
   Pi --> Target["Disposable target repo"]

@@ -93,6 +93,7 @@ node packages/runner-bridge/dist/cli.js --remote \
 | `--target` | `RUN_TARGET` | None | Bounded target checkout path metadata supplied by the trusted workflow. |
 | `--objective` | `RUN_OBJECTIVE` | None | Bounded initial objective metadata. |
 | `--model` | `RUN_MODEL` | None | Allowlisted model passed to Pi. |
+| `--thinking` | `RUN_THINKING_LEVEL` | Model default | Optional Pi effort. For `github-copilot/gpt-6.3-astra`, use `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `--execution-mode` | `RUN_EXECUTION_MODE` | None | `inline` or `subagent` metadata. |
 | `--start-mode` | `RUN_START_MODE` | `manual` | `manual` or `automatic` host bootstrap metadata. |
 | `--supervision-policy` | `RUN_SUPERVISION_POLICY` | `legacy` | `legacy` or `factory_v1` host completion policy metadata. |
@@ -145,7 +146,7 @@ See [Configuration](/reference/configuration) for every environment variable.
 | Script | Purpose |
 |---|---|
 | `scripts/prepare-superpowers.sh` | Clone/check out pinned Superpowers into `.local/checkouts/superpowers`. |
-| `scripts/ci/install-agent-resources.sh` | Install pinned Pi 1.10.0 and Superpowers 7.1.0 into a local prefix with verification. |
+| `scripts/ci/install-agent-resources.sh` | Install pinned Pi 1.12.0 and Superpowers 7.1.0 into a local prefix with verification. |
 | `scripts/ops/backup.sh [dir]` | Atomically create and verify one paired PostgreSQL + encrypted artifact generation (`pg_dump`/artifact archive/manifest with hashes/counts). |
 | `scripts/ops/verify-backup.sh <dir>` | Check private modes, manifest hashes, `pg_restore` dump readability, and artifact archive readability. |
 | `scripts/ops/scheduled-backup.sh` | Single scheduled backup job: create/verify, optional encrypted off-host copy, local prune, state, failure alert. |

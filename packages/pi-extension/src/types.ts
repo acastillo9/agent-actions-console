@@ -1,5 +1,5 @@
 /**
- * Minimal structural types for the pinned Pi 1.10.0 extension API surface used
+ * Minimal structural types for the pinned Pi 1.12.0 extension API surface used
  * by this companion extension. Keeping them local lets the extension load via
  * Pi's jiti loader without requiring host packages in its own node_modules.
  */

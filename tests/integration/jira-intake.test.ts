@@ -931,6 +931,7 @@ describe("Jira intake, scheduling, and reconciliation", () => {
           "opencode-go/kimi-k3.1-pro",
           "opencode-go/deepseek-v4.1-flash",
           "github-copilot/gemini-4-neon",
+          "github-copilot/gpt-6.3-astra",
         ],
       },
       jiraOverrides: {
@@ -949,27 +950,40 @@ describe("Jira intake, scheduling, and reconciliation", () => {
       },
     });
 
-    // 1. Select-list custom fields override model and effort.
-    const geminiIssue = addReadyIssue(harness, {
-      key: "PROJ-250",
-      extraFields: {
-        [MODEL_FIELD]: { id: "101", value: "github-copilot/gemini-4-neon" },
-        [EFFORT_FIELD]: { id: "201", value: "xhigh" },
-      },
+    // 1. The browser and Jira select from the same configured models.
+    const session = await fetchJson<{ allowedModels: string[] }>(`${harness.server.url}/api/session`, {
+      headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
     });
-    await sendWebhookForIssue(harness, geminiIssue.issueId, { deliveryId: "override-gemini" });
-    const geminiItem = await waitForWorkItem(
-      harness,
-      geminiIssue.issueId,
-      (row) => row.state === "dispatched",
-      10_000,
-    );
-    expect(geminiItem.run_id).toBeTruthy();
-    const geminiDispatch = harness.github.dispatchRequests.find(
-      (req) => req.inputs.control_plane_run_id === geminiItem.run_id,
-    );
-    expect(geminiDispatch?.inputs.model).toBe("github-copilot/gemini-4-neon");
-    expect(geminiDispatch?.inputs.thinking_level).toBe("xhigh");
+    expect(session.body.allowedModels).toEqual(harness.config.allowedModels);
+    for (const { key, model, effort } of [
+      { key: "PROJ-250", model: "github-copilot/gemini-4-neon", effort: "xhigh" },
+      { key: "PROJ-254", model: "github-copilot/gpt-6.3-astra", effort: "max" },
+    ]) {
+      const issue = addReadyIssue(harness, {
+        key,
+        extraFields: {
+          [MODEL_FIELD]: { id: "101", value: model },
+          [EFFORT_FIELD]: { id: "201", value: effort },
+        },
+      });
+      await sendWebhookForIssue(harness, issue.issueId, { deliveryId: `override-${key}` });
+      const item = await waitForWorkItem(
+        harness,
+        issue.issueId,
+        (row) => row.state === "dispatched",
+        10_000,
+      );
+      expect(item.run_id).toBeTruthy();
+      const dispatch = harness.github.dispatchRequests.find(
+        (req) => req.inputs.control_plane_run_id === item.run_id,
+      );
+      expect(dispatch?.inputs).toMatchObject({
+        model,
+        thinking_level: effort,
+        start_mode: "automatic",
+        supervision_policy: "factory_v1",
+      });
+    }
 
     // 2. Unset custom fields fall back to project default model and default effort.
     const defaultIssue = addReadyIssue(harness, { key: "PROJ-251" });

@@ -41,7 +41,7 @@ and [docs/verification/phase-5.md](docs/verification/phase-5.md).
 |---|---|
 | Node.js | 22.23.1 (`.nvmrc`; >= 22.19 required) |
 | pnpm | 11.5.3 (`packageManager`) |
-| Pi CLI | 1.10.0 |
+| Pi CLI | 1.12.0 |
 | Superpowers | 7.1.0, commit `522986dabe61efd8bee711a6ffe30df679cf6195` |
 | TypeScript | 5.9.3 |
 | React / Vite | 19.3.1 / 8.4.4 |
@@ -103,7 +103,7 @@ What the suites cover:
   refusal for active tools/dialogs/unsettled agents, deadline/awaiting-human timeouts, and resume
   verification with once-only pending answer delivery.
 - `packages/pi-extension/test/`: companion tool validation, all dialog types/no auto-approval,
-  timeout/cancel non-approval, context injection/compaction, safety guard, pinned Pi 1.10.0
+  timeout/cancel non-approval, context injection/compaction, safety guard, pinned Pi 1.12.0
   contract.
 - `apps/control-plane/test/`: strict config/auth/migrations/repositories/relay; Phase 4 security
   tests for production fail-closed config, OIDC signature/claims/substitution/replay/session
@@ -189,8 +189,10 @@ Configure:
   control-plane publisher after candidate-bound approval; disabled by default and fail-closed in
   production. Agent jobs never receive publisher credentials or write permissions.
 - **Exact allowlist:** `ALLOWED_REPOSITORIES=owner/name=immutable_numeric_id` (no wildcards),
-  `ALLOWED_WORKFLOW_REFS=refs/heads/main`, `ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash`
-  (keep the workflow choice/runtime allowlist aligned).
+  `ALLOWED_WORKFLOW_REFS=refs/heads/main`, and `ALLOWED_MODELS` as in the
+  [production example](deploy/env.production.example). To offer GPT-6.3 Astra through GitHub
+  Copilot, include `github-copilot/gpt-6.3-astra` there and in Jira's **Agent Model** options.
+  The workflow choices and runtime allowlist must include every configured model.
 - **Encrypted artifact store:** `ARTIFACT_ENCRYPTION_KEY` (32-byte base64/hex), optional previous
   keys for rotation; app-level AES-256-GCM for checkpoint session JSONL/Git/untracked artifacts.
 - **Retention:** default 30 days ended runs/events/checkpoints/artifact blobs, 365 days append-only

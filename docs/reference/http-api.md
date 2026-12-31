@@ -106,7 +106,8 @@ Returns the detected auth mode and, when authenticated, the operator and accessi
   "allowedModels": [
     "opencode-go/kimi-k3.1-pro",
     "opencode-go/deepseek-v4.1-flash",
-    "github-copilot/gemini-4-neon"
+    "github-copilot/gemini-4-neon",
+    "github-copilot/gpt-6.3-astra"
   ],
   "thinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
   "rollout": {
@@ -228,8 +229,8 @@ New dispatch body:
   "repository": "your-org/your-repo",
   "targetRef": "main",
   "objective": "Implement the requested change and report verification evidence.",
-  "model": "github-copilot/gemini-4-neon",
-  "thinkingLevel": "xhigh",
+  "model": "github-copilot/gpt-6.3-astra",
+  "thinkingLevel": "max",
   "executionMode": "inline",
   "startMode": "manual",
   "supervisionPolicy": "legacy"

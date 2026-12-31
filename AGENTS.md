@@ -349,7 +349,7 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   pauses when spawning fake Pi/git processes.
 - `pnpm live:smoke` and `pnpm live:phase3` are opt-in and make paid model calls (Phase 3 requires a
   disposable private repo checkout via `LIVE3_TARGET_DIR` / optional `LIVE3_GH_REPO`; see
-  `docs/verification/phase-3.md`). They require Pi CLI 1.10.0, local Pi provider auth, network, and
+  `docs/verification/phase-3.md`). They require Pi CLI 1.12.0, local Pi provider auth, network, and
   the pinned Superpowers checkout; they write git-ignored `.local/live-evidence.{json,png}`
   (override with `LIVE_EVIDENCE_PATH`, `LIVE_SCREENSHOT_PATH`, `PI_BIN`). Never add either to the
   automated gate.

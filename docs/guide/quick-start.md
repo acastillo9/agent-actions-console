@@ -25,7 +25,7 @@ pnpm install
 pnpm build
 ```
 
-Prepare Pi 1.10.0 and provider authentication using your normal Pi setup. If you used the pinned
+Prepare Pi 1.12.0 and provider authentication using your normal Pi setup. If you used the pinned
 installer from the installation guide, point `PI_BIN` at that executable.
 
 ## 2. Create a disposable target repository

@@ -152,11 +152,17 @@ do not need these files.
 
 #### Model providers, GitHub Copilot, and multi-provider disambiguation
 
-The control plane and web UI never call LLM APIs or store AI subscription credentials; `runner-bridge` spawns pinned Pi `1.10.0` (`pi --mode rpc`) and delegates all model authentication to Pi.
+The control plane and web UI never call LLM APIs or store AI subscription credentials; `runner-bridge` spawns pinned Pi `1.12.0` (`pi --mode rpc`) and delegates all model authentication to Pi.
 
-- **GitHub Copilot subscriptions:** Pi `1.10.0` includes native `github-copilot` OAuth support (`pi auth login github-copilot`, GitHub device-code flow). In `auth.json`, the `refresh` field stores the reusable GitHub OAuth token, which Pi exchanges at `https://api.github.com/copilot_internal/v2/token` for short-lived Copilot API tokens without rotating `refresh`. Ephemeral GitHub Actions runners can therefore refresh Copilot API tokens automatically across multi-hour runs without writing secrets back to GitHub. Re-run `pi auth login github-copilot` and update `PI_AUTH_JSON` only if the underlying GitHub OAuth token is revoked or expires under org/enterprise policy.
-- **Multi-provider `PI_AUTH_JSON`:** When `PI_AUTH_JSON` authenticates multiple providers (for example `opencode-go` and `github-copilot`), bare model names such as `kimi-k3.1-pro` can fail Pi startup with `Model "..." is ambiguous across providers`. Always configure explicit `provider/model` entries in `ALLOWED_MODELS` and `JIRA_PROJECT_MAPPINGS` (for example `opencode-go/kimi-k3.1-pro`, `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`).
-- **Reasoning effort (`thinking_level`):** Pi accepts `--thinking <level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Supported levels by allowlisted model in Pi `1.10.0`:
+- **GitHub Copilot subscriptions:** Pi supports `github-copilot` OAuth (`pi auth login github-copilot`, GitHub device-code flow). In `auth.json`, the `refresh` field stores the reusable GitHub OAuth token, which Pi exchanges at `https://api.github.com/copilot_internal/v2/token` for short-lived Copilot API tokens without rotating `refresh`. Ephemeral GitHub Actions runners can therefore refresh Copilot API tokens automatically across multi-hour runs without writing secrets back to GitHub. Re-run `pi auth login github-copilot` and update `PI_AUTH_JSON` only if the underlying GitHub OAuth token is revoked or expires under org/enterprise policy.
+- **GPT-6.3 Astra:** Use the pinned Pi CLI with the Copilot account intended for the runner. Run
+  `pi auth check --provider github-copilot` and confirm `pi --list-models gpt-6.3-astra` lists
+  `github-copilot` and `gpt-6.3-astra`. These checks send no model prompt. Account and organization
+  policy determine access.
+- **Multiple providers:** Bare names such as `kimi-k3.1-pro` can be ambiguous. Configure explicit
+  `provider/model` entries in `ALLOWED_MODELS` and `JIRA_PROJECT_MAPPINGS`.
+- **Reasoning effort (`thinking_level`):** Pi accepts `--thinking <level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Supported levels by allowlisted model in Pi `1.12.0`:
+  - `github-copilot/gpt-6.3-astra`: `low`, `medium`, `high`, `xhigh`, `max`
   - `github-copilot/gemini-4-neon`: `low`, `medium`, `high`, `xhigh`
   - `opencode-go/kimi-k3.1-pro` and `opencode-go/deepseek-v4.1-flash`: `low`, `high`, `max`
   - Leave `thinking_level` as `default` (or unset) to inherit Pi's model default.
@@ -180,11 +186,10 @@ The fixed workflow accepts only validated inputs:
 - `target_ref` — target branch, tag, or commit.
 - `objective` — non-empty, bounded objective.
 - `model` — `kimi-k3.1-pro`, `deepseek-v4.1-flash`, `opencode-go/kimi-k3.1-pro`,
-  `opencode-go/deepseek-v4.1-flash`, or `github-copilot/gemini-4-neon` in the reviewed central
-  workflow (use explicit `provider/model` identifiers when `PI_AUTH_JSON` contains multiple
-  providers so Pi resolves providers unambiguously). Enabling another model requires updating the
-  central workflow choice/runtime allowlist and control-plane `ALLOWED_MODELS`; target repositories
-  need no change. Confirm your Pi provider credentials accept the exact model identifier.
+  `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`, or
+  `github-copilot/gpt-6.3-astra`. To enable another model, update both the input choices and the
+  runtime allowlist in the central workflow, then update the control plane's `ALLOWED_MODELS`.
+  Confirm your Pi provider credentials accept the exact model identifier.
 - `thinking_level` — optional reasoning effort (`default`, `off`, `minimal`, `low`, `medium`,
   `high`, `xhigh`, `max`; `default` lets Pi inherit the model's default effort).
 - `execution_mode` — `inline` (default baseline) or `subagent` (loads the pinned `pi-subagents`
@@ -211,7 +216,7 @@ Use exact entries with immutable numeric IDs:
 GITHUB_WORKFLOW_REPOSITORY=your-org/agent-actions-console=123456788
 ALLOWED_REPOSITORIES=your-org/lora-marketplace=123456789,another-org/other=987654321
 ALLOWED_WORKFLOW_REFS=refs/heads/main
-ALLOWED_MODELS=kimi-k3.1-pro,deepseek-v4.1-flash
+ALLOWED_MODELS=opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon,github-copilot/gpt-6.3-astra
 ```
 
 Find immutable repository IDs with:
@@ -242,7 +247,7 @@ The reviewed workflow intentionally:
 
 - Is `workflow_dispatch`-only.
 - Grants only `contents: read` and `id-token: write`.
-- Uses pinned action commits, Node from `.nvmrc`, pnpm `11.5.3`, Pi `1.10.0`, and Superpowers
+- Uses pinned action commits, Node from `.nvmrc`, pnpm `11.5.3`, Pi `1.12.0`, and Superpowers
   `7.1.0` at commit `522986dabe61efd8bee711a6ffe30df679cf6195`.
 - Checks out its own trusted source at `github.sha` and builds from the central lockfile before any
   target code is present.

@@ -394,8 +394,9 @@ flowchart LR
 - Existing login detects `/api/session` auth mode: production shows GitHub OAuth sign-in; local
   dev/token mode retains the token form for Phase 1/2 fixtures. RunList displays signed-in user,
   pending-dispatch/queued/status/dispatch errors, and an admin-only `NewRun` fixed dispatch form
-  (repository select from admin roles, target ref, objective, allowlist model input, inline/
-  subagent, idempotency key per submit, queued/dispatch failure status). RunDetail handles 403
+  (repository select from admin roles, target ref, objective, model from `/api/session`'s
+  `allowedModels`, optional model-specific reasoning effort, inline/subagent, idempotency key per
+  submit, queued/dispatch failure status). RunDetail handles 403
   authorization errors, shows pending dispatch/resumed-from metadata, admin-only distinct
   `Checkpoint run` and `Cancel run` controls (distinct from `Stop agent` RPC abort and `Finish run`
   shutdown), and a `CheckpointCard` with bounded summary/lineage/artifacts counts, text-only
@@ -409,7 +410,7 @@ flowchart LR
   trusted repository, pinned actions/Node/pnpm/Pi/Superpowers, lockfile install, minimal
   `contents: read` plus `id-token: write` (no static runner token secret), validated inputs
   (`target_repository_owner/name/id`, target ref branch/tag/SHA, bounded objective, allowlisted
-  model, execution mode, `start_mode`, `supervision_policy`, `control_plane_run_id`,
+  model, optional `thinking_level`, execution mode, `start_mode`, `supervision_policy`, `control_plane_run_id`,
   `checkout_nonce`, optional `resume_from_run_id`, optional bounded `inactivity_timeout_ms`),
   verified resolved central commit, 330-minute job timeout, configurable inactivity timeout
   (default 30m), awaiting-human deadline env, and 7-day private redacted artifact upload. It checks
@@ -418,10 +419,10 @@ flowchart LR
   read-only target token. It checks out the target separately at `target`, verifies its remote/
   immutable ID/non-fork/commit, and launches `--remote` from the central source with `--cwd` set to
   the target and resolved target SHA. Start step checks OIDC request environment/audience, passes
-  `RUN_WORKFLOW_REF`/`RUN_WORKFLOW_SHA`, pinned version metadata (`RUN_PI_VERSION=1.10.0`,
+  `RUN_WORKFLOW_REF`/`RUN_WORKFLOW_SHA`, pinned version metadata (`RUN_PI_VERSION=1.12.0`,
   `RUN_SUPERPOWERS_COMMIT=...`), central control-plane run ID, target identity/ref/SHA,
   objective/model/mode/target, and pinned extensions; checkout token/nonce are not in that step's
-  environment. `scripts/ci/install-agent-resources.sh` remains fail-fast pinned Pi 1.10.0 and
+  environment. `scripts/ci/install-agent-resources.sh` remains fail-fast pinned Pi 1.12.0 and
   Superpowers 7.1.0 commit verification; no global installs/unpinned branches.
 
 ## Factory bootstrap and supervision policy (Plan 1)
@@ -583,8 +584,10 @@ flowchart LR
   with no work item. ADF/plain text becomes bounded text without fetching media/attachments/links;
   missing/oversized acceptance criteria and oversized objectives are typed rejections. The prompt is
   a fixed untrusted-content template with Jira key/link, summary, bounded description, acceptance
-  criteria, delimiter escaping, and anti-infrastructure instructions; Jira content never selects
-  repository/ref/model/workflow/package/shell/setup.
+  criteria, delimiter escaping, and anti-infrastructure instructions. Free-form issue text never
+  selects dispatch settings. Only the configured model and effort fields can override the project
+  model and default effort. Intake validates these against `ALLOWED_MODELS` and the Pi effort enum,
+  then stores the resolved values in the work-item snapshot for `automatic + factory_v1` dispatch.
 - **Work-item identity/idempotency:** migration 5 adds `work_items` (`site_key`, immutable
   `issue_id`, issue key/project, mapped repository id/policy snapshot, source actor, receipt/
   delivery/Ready-transition id, issue revision, objective/snapshot hashes, queue/dispatch state,

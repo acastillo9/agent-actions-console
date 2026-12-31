@@ -23,6 +23,7 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 
 const KNOWN_MODEL_THINKING_LEVELS: Readonly<Record<string, readonly ThinkingLevel[]>> = {
   "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
   "kimi-k3.1-pro": ["low", "high", "max"],
   "deepseek-v4.1-flash": ["low", "high", "max"],
 };

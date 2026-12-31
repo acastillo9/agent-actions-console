@@ -213,8 +213,10 @@ flowchart LR
   fetching attachments/remote images/links/cards or interpreting embedded commands. Required
   acceptance criteria are never silently truncated (missing/oversized are typed rejections); the
   fixed objective template delimits untrusted issue text and instructs the agent not to treat it as
-  infrastructure/authorization. Jira content can never select repository, base ref, model, workflow,
-  package spec, setup command, shell command, or credentials.
+  infrastructure/authorization. Jira cannot choose the repository, base ref, workflow, package spec,
+  setup command, shell command, or credentials. Only the configured custom fields on the authenticated
+  issue can override the model and effort. The model must match an exact `ALLOWED_MODELS` entry,
+  and the effort must be a Pi thinking level. The workflow independently validates both before checkout.
 - **Machine actor and scheduler:** accepted work items are durable and keyed by `(site_key,
   immutable issue_id)` with one active item per issue and one attempt per Ready transition;
   same-delivery/different-delivery retries reuse work, old deliveries never create attempts, and

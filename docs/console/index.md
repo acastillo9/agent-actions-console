@@ -44,12 +44,12 @@ workflow** form. It accepts only:
   workflow or runner files.
 - Target ref — a branch, tag, or commit in the selected target repository.
 - Objective — bounded text.
-- Model — selected from `ALLOWED_MODELS` exposed by `/api/session` (for example
-  `opencode-go/kimi-k3.1-pro`, `opencode-go/deepseek-v4.1-flash`, and
-  `github-copilot/gemini-4-neon` when configured).
-- Effort — optional Pi reasoning effort (`thinkingLevel`), defaulting to `default (model default)`
-  and scoped to the levels supported by the selected model (for example `low/medium/high/xhigh` for
-  `gemini-4-neon`, `low/high/max` for `kimi-k3.1-pro` and `deepseek-v4.1-flash`).
+- Model — selected from `ALLOWED_MODELS` exposed by `/api/session`. For GPT-6.3 Astra via GitHub
+  Copilot, choose `github-copilot/gpt-6.3-astra`.
+- Effort — optional Pi reasoning effort (`thinkingLevel`), initially `default (model default)`.
+  Astra supports `low`, `medium`, `high`, `xhigh`, and `max`. `github-copilot/gemini-4-neon`
+  supports `low` through `xhigh`; `opencode-go/kimi-k3.1-pro` and `opencode-go/deepseek-v4.1-flash`
+  support `low`, `high`, and `max`.
 - Execution mode — `inline` or `subagent` metadata.
 - Start mode — `manual` (default) or `automatic`; automatic runs are bootstrapped once by the
   control plane after runner registration.

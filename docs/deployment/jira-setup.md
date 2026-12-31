@@ -50,7 +50,7 @@ explicit operator-only runbook in
 See the [configuration reference](/reference/configuration#jira-cloud-intake-and-lifecycle-sync-disabled-by-default)
 for the complete variable table. Minimal intake example:
 
-```bash
+```dotenv
 JIRA_ENABLED=true
 JIRA_SITE_KEY=primary
 JIRA_SITE_URL=https://your-site.atlassian.net
@@ -64,8 +64,9 @@ JIRA_ALLOWED_ISSUE_TYPES=Task,Story,Bug
 # Optional explicit actor allowlist; empty relies on Jira workflow group restriction.
 # JIRA_ALLOWED_READY_ACTOR_ACCOUNT_IDS=account-id-1,account-id-2
 
+ALLOWED_MODELS=opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon,github-copilot/gpt-6.3-astra
 # PROJECT=owner/name|baseRef|model|executionMode|acceptanceCriteriaFieldId
-JIRA_PROJECT_MAPPINGS=PROJ=acme/target|refs/heads/main|kimi-k3.1-pro|inline|customfield_10042
+JIRA_PROJECT_MAPPINGS=PROJ=acme/target|refs/heads/main|opencode-go/kimi-k3.1-pro|inline|customfield_10042
 # Optional Jira custom fields for per-ticket model and reasoning effort overrides (Select List or text; validated against ALLOWED_MODELS and Pi thinking levels):
 # JIRA_MODEL_FIELD_ID=customfield_10050
 # JIRA_EFFORT_FIELD_ID=customfield_10051
@@ -130,11 +131,18 @@ trusting free-form issue text:
    ```
 2. In Jira Cloud (**Settings → Issues → Custom fields**), add dropdown options matching your exact
    `ALLOWED_MODELS` entries (for example `opencode-go/kimi-k3.1-pro`,
-   `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`) and Pi effort levels (`low`,
-   `medium`, `high`, `xhigh`, `max`), leaving both default values as **None**, and associate both
-   fields to the mapped project's screens/issue layout.
+   `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`, `github-copilot/gpt-6.3-astra`)
+   and Pi effort levels (`low`, `medium`, `high`, `xhigh`, `max`), leaving both default values as
+   **None**, and associate both fields to the mapped project's screens/issue layout.
 3. Configure `JIRA_MODEL_FIELD_ID=customfield_<id>` and `JIRA_EFFORT_FIELD_ID=customfield_<id>` on
    the control plane.
+
+For an existing **Agent Model** field, first deploy the updated workflow and confirm the model is
+available in the console. A Jira administrator can then open **Contexts and default value → Edit
+options** for the mapped projects and add `github-copilot/gpt-6.3-astra` as a single option. Jira
+manages its options separately from `ALLOWED_MODELS`. Keep the existing defaults. Select the option
+before moving a ticket to **Ready for Agent**; **Agent Effort** can be blank or any of the five
+levels above for Astra.
 
 Validation is strictly fail-closed:
 

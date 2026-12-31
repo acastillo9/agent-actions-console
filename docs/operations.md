@@ -39,7 +39,7 @@ The owner decisions and threat model are in [threat-model.md](threat-model.md).
   `postgres://127.0.0.1:5432/postgres` (override `TEST_DATABASE_URL`) and need permission to
   create/drop temporary databases. Backup-drill tests also use `pg_dump`/`pg_restore` from the
   PostgreSQL client tools.
-- Pi CLI 1.10.0 for live use (`PI_BIN` or `pi` on `PATH`); the Actions workflow installs it into a
+- Pi CLI 1.12.0 for live use (`PI_BIN` or `pi` on `PATH`); the Actions workflow installs it into a
   pinned local prefix.
 - A local model provider configured in Pi's normal config/auth for opt-in live calls. No secrets
   belong in this repository or committed files.
@@ -83,7 +83,7 @@ tests and static workflow security checks. Integration tests run with real Postg
 (`tests/fixtures/fake-pi.ts` + disposable target copies); Phase 4 security tests use generated
 OIDC/App RSA keys and a local fake GitHub API server, never real credentials or paid model calls.
 Playwright e2e requires ports 4317, 4318, 4319, and 4320 free. The pinned-Pi companion contract test in
-`pnpm --filter pi-extension test` runs when Pi 1.10.0 is available and skips cleanly when absent.
+`pnpm --filter pi-extension test` runs when Pi 1.12.0 is available and skips cleanly when absent.
 `pnpm audit --prod` and production-equivalent empty-database migrations are part of the Phase 4
 evidence in [verification/phase-4.md](verification/phase-4.md).
 
@@ -225,7 +225,7 @@ tokens, keys, and database URLs.
 | `GITHUB_WORKFLOW_REPOSITORY` | required production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source; non-production falls back to the first allowlisted repository with an id |
 | `ALLOWED_REPOSITORIES` | required production | Exact comma-separated target `owner/name=immutable_numeric_id`; no wildcards/duplicates; fail-closed empty; targets need no workflow/runner source |
 | `ALLOWED_WORKFLOW_REFS` | required production | Exact `refs/heads/<branch>` entries for the central workflow; only its `.github/workflows/superpowers-agent.yml` may dispatch |
-| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Validated model identifiers accepted by dispatch/resume and supplied to the UI (for example `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon`; use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers) |
+| `ALLOWED_MODELS` | `kimi-k3.1-pro` | Exact model identifiers for dispatch, resume, and Jira, supplied to the UI (for example `opencode-go/kimi-k3.1-pro,opencode-go/deepseek-v4.1-flash,github-copilot/gemini-4-neon,github-copilot/gpt-6.3-astra`; use explicit `provider/model` entries when `PI_AUTH_JSON` holds multiple providers) |
 | `APPROVER_GITHUB_LOGINS` / `ADMIN_GITHUB_LOGINS` | empty | Optional comma-separated logins elevated to approver/admin only while repository access remains current |
 | `ARTIFACT_STORE_DIR` | required production | Private encrypted local artifact directory (Compose `/var/lib/aac/artifacts`) |
 | `ARTIFACT_ENCRYPTION_KEY` | required production | 32-byte base64 or 64-hex AES-256-GCM active key |
@@ -619,6 +619,7 @@ or URLs).
 | `RUN_SHA` / `--run-sha` | required | Resolved lowercase hex commit |
 | `RUN_OBJECTIVE` / `--objective` | none | Bounded 16,000-char initial objective metadata |
 | `RUN_MODEL` / `--model` | none | Allowlisted model passed to Pi |
+| `RUN_THINKING_LEVEL` / `--thinking` | model default | Optional reasoning effort; `default` leaves selection to Pi |
 | `RUN_EXECUTION_MODE` / `--execution-mode` | none | `inline` (default baseline) or `subagent`; in the central workflow, `subagent` loads the pinned `pi-subagents` extension (`0.91.0`) alongside Superpowers and the companion extension |
 | `RUN_START_MODE` / `--start-mode` | `manual` | `manual` or `automatic` host bootstrap mode metadata |
 | `RUN_SUPERVISION_POLICY` / `--supervision-policy` | `legacy` | `legacy` or `factory_v1` host completion policy metadata |
@@ -837,8 +838,8 @@ conflict handling, recovery, and live acceptance runbook.
 `GITHUB_WORKFLOW_REPOSITORY`. Target repositories need no workflow or runner source. Inputs are
 validated: exact target `target_repository_owner`, `target_repository_name`,
 `target_repository_id` (immutable numeric ID), target `target_ref` (branch/tag/commit SHA),
-bounded non-empty `objective`, allowlisted `model` (`kimi-k3.1-pro` or
-`deepseek-v4.1-flash` by default in the reviewed workflow), optional `execution_mode` (`inline` or
+bounded non-empty `objective`, allowlisted `model` (`kimi-k3.1-pro` by default in the workflow),
+optional `thinking_level` (model default when omitted), optional `execution_mode` (`inline` or
 `subagent`), validated `start_mode` (`manual`/`automatic`, default `manual`) and
 `supervision_policy` (`legacy`/`factory_v1`, default `legacy`), required UUID
 `control_plane_run_id`, and required base64url `checkout_nonce` generated deterministically by the
@@ -894,7 +895,7 @@ Repository configuration (central workflow repository):
   `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0), and
   `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (v4.6.2), with Node from
   `.nvmrc`, pnpm `11.5.3`, and `pnpm install --frozen-lockfile`.
-- `scripts/ci/install-agent-resources.sh` installs Pi `1.10.0` into a local prefix and checks out
+- `scripts/ci/install-agent-resources.sh` installs Pi `1.12.0` into a local prefix and checks out
   Superpowers `7.1.0` at commit `522986dabe61efd8bee711a6ffe30df679cf6195`, verifying both
   versions/commits and failing fast. No global install or unpinned branch is used.
 - Job timeout is 330 minutes (below GitHub's 6-hour limit); runner deadline defaults to 325
@@ -903,6 +904,17 @@ Repository configuration (central workflow repository):
   uploaded with `retention-days: 7`, `if-no-files-found: ignore`, and a unique run/attempt name.
   Raw Pi session files are not uploaded as Actions artifacts; checkpoint session JSONL goes only
   into the control-plane encrypted private artifact store.
+
+### Enable GPT-6.3 Astra for factory runs
+
+1. Check [Copilot access](/deployment/github-setup#model-providers-github-copilot-and-multi-provider-disambiguation)
+   for the runner account. Finish active runs and resolve any checkpoints you need to resume before
+   upgrading Pi: restore requires the exact version recorded at capture.
+2. Deploy the central workflow with Pi `1.12.0` and the matching dashboard. Append
+   `github-copilot/gpt-6.3-astra` to `ALLOWED_MODELS` in the control plane's private environment and
+   recreate the control-plane container. Confirm the new option in **Dispatch trusted workflow**.
+3. Add that exact ID to Jira's [Agent Model field](/deployment/jira-setup#per-ticket-model-and-reasoning-effort-custom-fields-optional).
+   Keep the first allowlist entry and the models in `JIRA_PROJECT_MAPPINGS` unchanged to preserve defaults.
 
 ### Connecting a target repository without adding console files
 
