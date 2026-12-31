@@ -274,6 +274,28 @@ export class FakeJiraServer {
     }
   }
 
+  addComment(
+    issueIdOrKey: string,
+    body: unknown,
+    author: FakeJiraActor = {
+      accountId: "user-1",
+      displayName: "Jira User",
+      emailAddress: "jira-user@example.com",
+    },
+    created: string = new Date().toISOString(),
+  ): StoredComment {
+    const issue = this.getIssue(issueIdOrKey);
+    if (!issue) throw new Error("Unknown fake Jira issue");
+    const comment: StoredComment = {
+      id: `comment-${this.nextCommentId++}`,
+      body,
+      author,
+      created,
+    };
+    issue.comments.push(comment);
+    return comment;
+  }
+
   transitionIssue(
     issueIdOrKey: string,
     toStatus: FakeJiraStatus,

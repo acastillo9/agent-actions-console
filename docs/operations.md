@@ -211,6 +211,8 @@ tokens, keys, and database URLs.
 | `JIRA_MODEL_FIELD_ID` / `JIRA_EFFORT_FIELD_ID` | optional | Optional Jira custom field IDs (Select List or text) for per-ticket model/effort overrides, strictly validated fail-closed against `ALLOWED_MODELS` and Pi thinking levels; unset falls back to project mapping default |
 | `JIRA_MAX_WEBHOOK_BYTES` / `JIRA_REQUEST_TIMEOUT_MS` / `JIRA_MAX_RESPONSE_BYTES` | `262144` / `10000` / `1048576` | Bounded raw webhook body, Jira API timeout, and response size |
 | `JIRA_MAX_SUMMARY_CHARS` / `JIRA_MAX_DESCRIPTION_CHARS` / `JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS` | `2000` / `6000` / `4000` | Bounded content conversion; missing/oversized acceptance criteria or oversized objective reject with typed outcomes |
+| `JIRA_INCLUDE_COMMENTS` / `JIRA_INCLUDE_PARENT_EPIC` | `false` / `false` | Opt-in inclusion of recent human Jira comments (excluding `aac-sync-*` automation and service-account comments) and parent Epic key+summary inside untrusted objective framing |
+| `JIRA_MAX_COMMENTS_COUNT` / `JIRA_MAX_COMMENT_CHARS` / `JIRA_MAX_TOTAL_COMMENTS_CHARS` / `JIRA_MAX_PARENT_SUMMARY_CHARS` | `5` / `600` / `2000` / `300` | Strict count and character bounds for opt-in Jira comment and parent Epic intake context |
 | `JIRA_MAX_QUEUE_DEPTH` / `JIRA_MAX_QUEUED_PER_PROJECT` / `JIRA_MAX_QUEUED_PER_REPOSITORY` | `100` / `25` / `25` | Bounded work-item queue limits |
 | `JIRA_MAX_DISPATCHES_PER_HOUR` | `20` | Separate Jira machine-actor (`jira:<site_key>`) dispatch quota |
 | `JIRA_SCHEDULER_CONCURRENCY` / `JIRA_SCHEDULER_LEASE_MS` / `JIRA_SCHEDULER_INTERVAL_MS` | `2` / `30000` / `1000` | Bounded scheduler worker concurrency, DB lease, poll interval |

@@ -44,77 +44,87 @@ export function validateJiraDeliveryId(
   return value;
 }
 
+function nullishToUndefined<T extends z.ZodTypeAny>(schema: T) {
+  return schema
+    .nullish()
+    .transform((value): z.output<T> | undefined => (value === null ? undefined : (value as z.output<T> | undefined)));
+}
+
 const statusRefSchema = z
   .object({
-    id: z.union([z.string().max(64), z.number()]).optional(),
-    name: z.string().min(1).max(100).optional(),
+    id: nullishToUndefined(z.union([z.string().max(64), z.number()])),
+    name: nullishToUndefined(z.string().min(1).max(100)),
   })
   .passthrough();
 
 const projectRefSchema = z
   .object({
-    id: z.union([z.string().max(64), z.number()]).optional(),
-    key: z.string().min(1).max(100).optional(),
-    name: z.string().max(200).optional(),
-    self: z.string().max(2_048).optional(),
+    id: nullishToUndefined(z.union([z.string().max(64), z.number()])),
+    key: nullishToUndefined(z.string().min(1).max(100)),
+    name: nullishToUndefined(z.string().max(200)),
+    self: nullishToUndefined(z.string().max(2_048)),
   })
   .passthrough();
 
 const issueTypeSchema = z
   .object({
-    id: z.union([z.string().max(64), z.number()]).optional(),
-    name: z.string().max(100).optional(),
+    id: nullishToUndefined(z.union([z.string().max(64), z.number()])),
+    name: nullishToUndefined(z.string().max(100)),
   })
   .passthrough();
 
 const changelogItemSchema = z
   .object({
-    field: z.string().max(100).optional(),
-    fieldtype: z.string().max(100).optional(),
-    from: z.union([z.string().max(100), z.number()]).optional(),
-    fromString: z.string().max(200).optional(),
-    to: z.union([z.string().max(100), z.number()]).optional(),
-    toString: z.string().max(200).optional(),
+    field: nullishToUndefined(z.string().max(100)),
+    fieldtype: nullishToUndefined(z.string().max(100)),
+    from: nullishToUndefined(z.union([z.string().max(200), z.number()])),
+    fromString: nullishToUndefined(z.string().max(20_000)),
+    to: nullishToUndefined(z.union([z.string().max(200), z.number()])),
+    toString: nullishToUndefined(z.string().max(20_000)),
   })
   .passthrough();
 
 const jiraWebhookPayloadSchema = z
   .object({
     webhookEvent: z.string().min(1).max(100),
-    timestamp: z.number().int().nonnegative().optional(),
-    user: z
-      .object({
-        accountId: z.string().max(128).optional(),
-        name: z.string().max(200).optional(),
-        displayName: z.string().max(200).optional(),
-        emailAddress: z.string().max(320).optional(),
-      })
-      .passthrough()
-      .optional(),
-    issue: z
-      .object({
-        id: z.string().min(1).max(100),
-        key: z.string().min(1).max(100),
-        self: z.string().max(2_048).optional(),
-        fields: z
-          .object({
-            status: statusRefSchema.optional(),
-            project: projectRefSchema.optional(),
-            issuetype: issueTypeSchema.optional(),
-            updated: z.string().max(64).optional(),
-          })
-          .passthrough()
-          .optional(),
-      })
-      .passthrough()
-      .optional(),
-    changelog: z
-      .object({
-        id: z.string().max(200).optional(),
-        items: z.array(changelogItemSchema).max(500).optional(),
-      })
-      .passthrough()
-      .optional(),
+    timestamp: nullishToUndefined(z.number().int().nonnegative()),
+    user: nullishToUndefined(
+      z
+        .object({
+          accountId: nullishToUndefined(z.string().max(128)),
+          name: nullishToUndefined(z.string().max(200)),
+          displayName: nullishToUndefined(z.string().max(200)),
+          emailAddress: nullishToUndefined(z.string().max(320)),
+        })
+        .passthrough(),
+    ),
+    issue: nullishToUndefined(
+      z
+        .object({
+          id: z.string().min(1).max(100),
+          key: z.string().min(1).max(100),
+          self: nullishToUndefined(z.string().max(2_048)),
+          fields: nullishToUndefined(
+            z
+              .object({
+                status: nullishToUndefined(statusRefSchema),
+                project: nullishToUndefined(projectRefSchema),
+                issuetype: nullishToUndefined(issueTypeSchema),
+                updated: nullishToUndefined(z.string().max(64)),
+              })
+              .passthrough(),
+          ),
+        })
+        .passthrough(),
+    ),
+    changelog: nullishToUndefined(
+      z
+        .object({
+          id: nullishToUndefined(z.string().max(200)),
+          items: nullishToUndefined(z.array(changelogItemSchema).max(500)),
+        })
+        .passthrough(),
+    ),
   })
   .passthrough();
 
@@ -264,12 +274,12 @@ export function parseJiraWebhook(
     return { ok: false, status: 400, code: "INVALID_JIRA_PAYLOAD" };
   }
   const issue = payload.issue;
-  const fields = issue.fields ?? {};
+  const fields = issue.fields;
   if (issue.self !== undefined && !urlWithinSite(issue.self, config.site.baseUrl)) {
     return { ok: false, status: 422, code: "SITE_MISMATCH" };
   }
   if (
-    fields.project?.self !== undefined &&
+    fields?.project?.self !== undefined &&
     !urlWithinSite(fields.project.self, config.site.baseUrl)
   ) {
     return { ok: false, status: 422, code: "SITE_MISMATCH" };
@@ -281,7 +291,7 @@ export function parseJiraWebhook(
   if (statusItem !== undefined) {
     const from = { id: statusItem.from, name: statusItem.fromString };
     const to = { id: statusItem.to, name: statusItem.toString };
-    const projectKey = fields.project?.key ?? null;
+    const projectKey = fields?.project?.key ?? null;
     const fromReady = statusMatchesReady(from, config);
     const toReady = statusMatchesReady(to, config);
     const fromSync = statusMatchesConfiguredSyncTarget(from, config, projectKey);
@@ -299,7 +309,7 @@ export function parseJiraWebhook(
             .update(
               JSON.stringify({
                 issueId: issue.id,
-                updated: fields.updated ?? null,
+                updated: fields?.updated ?? null,
                 statusItem: statusItem ?? null,
               }),
             )
@@ -312,13 +322,13 @@ export function parseJiraWebhook(
       transitionKind,
       issueId: issue.id,
       issueKey: issue.key,
-      projectKey: fields.project?.key ?? null,
+      projectKey: fields?.project?.key ?? null,
       transitionId,
-      issueRevision: fields.updated ?? null,
+      issueRevision: fields?.updated ?? null,
       actor,
       payloadHash,
-      webhookIssueStatusPresent: fields.status !== undefined,
-      webhookIssueStatusMatchesReady: statusMatchesReady(fields.status, config),
+      webhookIssueStatusPresent: fields?.status !== undefined,
+      webhookIssueStatusMatchesReady: statusMatchesReady(fields?.status, config),
       webhookTransitionTimestamp:
         payload.timestamp !== undefined
           ? new Date(payload.timestamp).toISOString()

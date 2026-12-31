@@ -96,6 +96,14 @@ export interface JiraConfig {
   maxSummaryChars: number;
   maxDescriptionChars: number;
   maxAcceptanceCriteriaChars: number;
+  /** Opt-in inclusion of recent human Jira comments in the untrusted objective template. */
+  includeComments: boolean;
+  /** Opt-in inclusion of parent Epic key and summary in the untrusted objective template. */
+  includeParentEpic: boolean;
+  maxCommentsCount: number;
+  maxCommentChars: number;
+  maxTotalCommentsChars: number;
+  maxParentSummaryChars: number;
   maxQueueDepth: number;
   maxQueuedPerProject: number;
   maxQueuedPerRepository: number;
@@ -152,6 +160,12 @@ export interface JiraConfigInput {
   maxSummaryChars?: number;
   maxDescriptionChars?: number;
   maxAcceptanceCriteriaChars?: number;
+  includeComments?: boolean;
+  includeParentEpic?: boolean;
+  maxCommentsCount?: number;
+  maxCommentChars?: number;
+  maxTotalCommentsChars?: number;
+  maxParentSummaryChars?: number;
   maxQueueDepth?: number;
   maxQueuedPerProject?: number;
   maxQueuedPerRepository?: number;
@@ -339,6 +353,12 @@ const DEFAULTS = {
     maxSummaryChars: 2_000,
     maxDescriptionChars: 6_000,
     maxAcceptanceCriteriaChars: 4_000,
+    includeComments: false,
+    includeParentEpic: false,
+    maxCommentsCount: 5,
+    maxCommentChars: 600,
+    maxTotalCommentsChars: 2_000,
+    maxParentSummaryChars: 300,
     maxQueueDepth: 100,
     maxQueuedPerProject: 25,
     maxQueuedPerRepository: 25,
@@ -1086,6 +1106,32 @@ function normalizeJiraConfig(
     100,
     8_000,
   );
+  const includeComments = inputJira.includeComments === true;
+  const includeParentEpic = inputJira.includeParentEpic === true;
+  const maxCommentsCount = requireInteger(
+    "jira.maxCommentsCount",
+    inputJira.maxCommentsCount ?? jiraDefaults.maxCommentsCount,
+    1,
+    20,
+  );
+  const maxCommentChars = requireInteger(
+    "jira.maxCommentChars",
+    inputJira.maxCommentChars ?? jiraDefaults.maxCommentChars,
+    50,
+    4_000,
+  );
+  const maxTotalCommentsChars = requireInteger(
+    "jira.maxTotalCommentsChars",
+    inputJira.maxTotalCommentsChars ?? jiraDefaults.maxTotalCommentsChars,
+    100,
+    8_000,
+  );
+  const maxParentSummaryChars = requireInteger(
+    "jira.maxParentSummaryChars",
+    inputJira.maxParentSummaryChars ?? jiraDefaults.maxParentSummaryChars,
+    50,
+    1_000,
+  );
   const maxQueueDepth = requireInteger(
     "jira.maxQueueDepth",
     inputJira.maxQueueDepth ?? jiraDefaults.maxQueueDepth,
@@ -1273,6 +1319,12 @@ function normalizeJiraConfig(
     maxSummaryChars,
     maxDescriptionChars,
     maxAcceptanceCriteriaChars,
+    includeComments,
+    includeParentEpic,
+    maxCommentsCount,
+    maxCommentChars,
+    maxTotalCommentsChars,
+    maxParentSummaryChars,
     maxQueueDepth,
     maxQueuedPerProject,
     maxQueuedPerRepository,
@@ -2124,6 +2176,32 @@ export function loadControlPlaneConfigFromEnv(
           "JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS",
           env.JIRA_MAX_ACCEPTANCE_CRITERIA_CHARS,
           jiraDefaults.maxAcceptanceCriteriaChars,
+        ),
+        ...(env.JIRA_INCLUDE_COMMENTS !== undefined && env.JIRA_INCLUDE_COMMENTS !== ""
+          ? { includeComments: parseBoolean("JIRA_INCLUDE_COMMENTS", env.JIRA_INCLUDE_COMMENTS, false) }
+          : {}),
+        ...(env.JIRA_INCLUDE_PARENT_EPIC !== undefined && env.JIRA_INCLUDE_PARENT_EPIC !== ""
+          ? { includeParentEpic: parseBoolean("JIRA_INCLUDE_PARENT_EPIC", env.JIRA_INCLUDE_PARENT_EPIC, false) }
+          : {}),
+        maxCommentsCount: parseIntegerEnv(
+          "JIRA_MAX_COMMENTS_COUNT",
+          env.JIRA_MAX_COMMENTS_COUNT,
+          jiraDefaults.maxCommentsCount,
+        ),
+        maxCommentChars: parseIntegerEnv(
+          "JIRA_MAX_COMMENT_CHARS",
+          env.JIRA_MAX_COMMENT_CHARS,
+          jiraDefaults.maxCommentChars,
+        ),
+        maxTotalCommentsChars: parseIntegerEnv(
+          "JIRA_MAX_TOTAL_COMMENTS_CHARS",
+          env.JIRA_MAX_TOTAL_COMMENTS_CHARS,
+          jiraDefaults.maxTotalCommentsChars,
+        ),
+        maxParentSummaryChars: parseIntegerEnv(
+          "JIRA_MAX_PARENT_SUMMARY_CHARS",
+          env.JIRA_MAX_PARENT_SUMMARY_CHARS,
+          jiraDefaults.maxParentSummaryChars,
         ),
         maxQueueDepth: parseIntegerEnv(
           "JIRA_MAX_QUEUE_DEPTH",
