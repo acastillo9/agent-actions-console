@@ -657,4 +657,52 @@ describe("RunList", () => {
     );
     await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
   });
+
+  it("pauses 1.5s polling when document is hidden and refreshes immediately on focus", async () => {
+    vi.useFakeTimers();
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      mocks.listRuns.mockResolvedValue([makeRun()]);
+      render(
+        <RunList
+          onOpen={vi.fn()}
+          onLogout={vi.fn()}
+          onUnauthorized={vi.fn()}
+          session={ADMIN_SESSION}
+        />,
+      );
+      await Promise.resolve();
+      expect(mocks.listRuns).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(mocks.listRuns).toHaveBeenCalledTimes(2);
+
+      // Hide tab -> polling pauses
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(mocks.listRuns).toHaveBeenCalledTimes(2);
+
+      // Focus tab -> refreshes immediately and resumes 1.5s polling
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+      expect(mocks.listRuns).toHaveBeenCalledTimes(3);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(mocks.listRuns).toHaveBeenCalledTimes(4);
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1,5 +1,6 @@
 import {
   PROTOCOL_VERSION,
+  isTerminalRunStatus,
   validateBridgeEvent,
   type BridgeEvent,
   type BrowserCommand,
@@ -20,10 +21,29 @@ export interface ConsoleSocketOptions {
   initialCursor?: number;
   onEvent: (event: BridgeEvent) => void;
   onConnectionChange: (status: ConnectionStatus) => void;
+  onUnauthorized?: () => void;
+  isTerminal?: () => boolean;
+  probeSession?: () => Promise<boolean>;
+  authProbeThreshold?: number;
+  random?: () => number;
   createCommandId?: () => string;
   heartbeatIntervalMs?: number;
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+}
+
+async function defaultProbeSession(): Promise<boolean> {
+  if (typeof fetch !== "function") return true;
+  try {
+    const response = await fetch("/api/session", { credentials: "same-origin" });
+    if (response.status === 401) return false;
+    if (!response.ok) return true;
+    const body = (await response.json()) as { authenticated?: unknown };
+    return body.authenticated !== false;
+  } catch {
+    // Transient network outage should back off rather than force logout.
+    return true;
+  }
 }
 
 function defaultCommandId(): string {
@@ -44,8 +64,14 @@ export class ConsoleSocket {
   private readonly heartbeatIntervalMs: number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly authProbeThreshold: number;
   private ws: WebSocket | null = null;
   private closedByUser = false;
+  private halted = false;
+  private terminal = false;
+  private openedCurrentConnection = false;
+  private consecutiveFailedOpens = 0;
+  private probingAuth = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -61,16 +87,28 @@ export class ConsoleSocket {
     this.sequencer = new EventSequencer(this.cursor);
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 300;
-    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 3_000;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000;
+    this.authProbeThreshold = Math.max(1, options.authProbeThreshold ?? 2);
   }
 
   connect(): void {
     this.closedByUser = false;
+    this.halted = false;
+    this.consecutiveFailedOpens = 0;
     this.open();
+  }
+
+  markTerminal(): void {
+    this.terminal = true;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 
   close(): void {
     this.closedByUser = true;
+    this.halted = true;
     this.clearTimers();
     const ws = this.ws;
     this.ws = null;
@@ -114,9 +152,10 @@ export class ConsoleSocket {
   }
 
   private open(): void {
-    if (this.closedByUser) return;
+    if (this.closedByUser || this.halted) return;
     this.options.onConnectionChange("connecting");
     const url = this.options.url ?? defaultSocketUrl(this.options.runId);
+    this.openedCurrentConnection = false;
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
@@ -129,6 +168,8 @@ export class ConsoleSocket {
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      this.openedCurrentConnection = true;
+      this.consecutiveFailedOpens = 0;
       this.reconnectAttempt = 0;
       this.options.onConnectionChange("connected");
       this.startHeartbeat();
@@ -141,17 +182,73 @@ export class ConsoleSocket {
       this.handleRawMessage(messageEvent.data);
     };
 
-    ws.onclose = () => {
+    ws.onclose = (closeEvent: CloseEvent) => {
       if (this.ws !== ws) return;
+      const opened = this.openedCurrentConnection;
+      this.openedCurrentConnection = false;
       this.ws = null;
       this.stopHeartbeat();
       this.options.onConnectionChange("disconnected");
+      if (this.closedByUser || this.halted) return;
+      const code = typeof closeEvent?.code === "number" ? closeEvent.code : 1006;
+      if (code === 4401) {
+        this.halted = true;
+        this.clearTimers();
+        this.options.onUnauthorized?.();
+        return;
+      }
+      if (code === 1008 || code === 4403) {
+        this.halted = true;
+        this.clearTimers();
+        return;
+      }
+      if (this.isRunTerminal()) {
+        this.halted = true;
+        this.clearTimers();
+        return;
+      }
+      if (!opened) {
+        this.consecutiveFailedOpens += 1;
+        if (this.shouldProbeAuth()) {
+          void this.probeAuthAndMaybeReconnect();
+          return;
+        }
+      }
       this.scheduleReconnect();
     };
 
     ws.onerror = () => {
       // The browser follows with a close event; reconnect handling lives there.
     };
+  }
+
+  private isRunTerminal(): boolean {
+    return this.terminal || this.options.isTerminal?.() === true;
+  }
+
+  private shouldProbeAuth(): boolean {
+    if (this.probingAuth) return false;
+    const hasProbe = this.options.probeSession !== undefined || this.options.runId !== undefined;
+    return hasProbe && this.consecutiveFailedOpens >= this.authProbeThreshold;
+  }
+
+  private async probeAuthAndMaybeReconnect(): Promise<void> {
+    if (this.probingAuth || this.closedByUser || this.halted) return;
+    this.probingAuth = true;
+    const probe = this.options.probeSession ?? defaultProbeSession;
+    try {
+      const authenticated = await probe();
+      if (this.closedByUser || this.halted) return;
+      if (!authenticated) {
+        this.halted = true;
+        this.clearTimers();
+        this.options.onUnauthorized?.();
+        return;
+      }
+    } finally {
+      this.probingAuth = false;
+    }
+    this.scheduleReconnect();
   }
 
   private sendResume(): void {
@@ -213,6 +310,12 @@ export class ConsoleSocket {
       this.cursor = Math.max(this.cursor, deliveredEvent.sequence);
       this.runId = deliveredEvent.runId;
       if (
+        deliveredEvent.type === "run_finalized" &&
+        isTerminalRunStatus(deliveredEvent.payload.status)
+      ) {
+        this.markTerminal();
+      }
+      if (
         this.pendingPingId !== null &&
         deliveredEvent.type === "command_ack" &&
         deliveredEvent.payload.commandId === this.pendingPingId
@@ -260,12 +363,24 @@ export class ConsoleSocket {
   }
 
   private scheduleReconnect(): void {
-    if (this.closedByUser || this.reconnectTimer !== null) return;
-    const delay = Math.min(
+    if (
+      this.closedByUser ||
+      this.halted ||
+      this.isRunTerminal() ||
+      this.reconnectTimer !== null
+    ) {
+      return;
+    }
+    const expDelay = Math.min(
       this.reconnectBaseDelayMs * 2 ** this.reconnectAttempt,
       this.reconnectMaxDelayMs,
     );
-    this.reconnectAttempt += 1;
+    const rand = Math.min(1, Math.max(0, (this.options.random ?? Math.random)()));
+    const delay = Math.min(
+      this.reconnectMaxDelayMs,
+      Math.round(expDelay * (0.5 + 0.5 * rand)),
+    );
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 20);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.open();
