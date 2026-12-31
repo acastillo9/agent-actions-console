@@ -238,6 +238,7 @@ tokens, keys, and database URLs.
 | `MAX_RUNS_PER_REPOSITORY` / `MAX_DISPATCHES_PER_USER_PER_HOUR` | `3` / `10` | Dispatch concurrency/rate limits |
 | `MAX_OPERATOR_MESSAGES_PER_WINDOW` / `MAX_RUNNER_FRAMES_PER_WINDOW` / `RATE_LIMIT_WINDOW_MS` | `120` / `300` / `1000` | Per-connection flood protection |
 | `MAX_EVENTS_PER_RUN` | `100000` | Persisted event limit; overflow closes runner with `OVERLOADED` |
+| `RUN_PROJECTION_COMPACTION_ENABLED` | `false` production, `true` local/test | Write one-hop projection patches; readers always expand them. See rollout below. |
 | `HEARTBEAT_INTERVAL_MS` / `RUNNER_OFFLINE_TIMEOUT_MS` | `15000` / `300000` | Relay heartbeat/half-open/offline finalization |
 | `MAX_EVENT_BYTES` | `2097152` | Persisted event validation byte bound |
 | `DEFAULT_PAGE_LIMIT` / `MAX_PAGE_LIMIT` | `200` / `500` | Bounded history pagination |
@@ -526,7 +527,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
 
 ## Durable data, audit, and recovery behavior
 
-- PostgreSQL migrations 1–7 are applied automatically under an advisory lock and are idempotent:
+- PostgreSQL migrations 1–10 are applied automatically under an advisory lock and are idempotent:
   migration 1 creates baseline run/event/command tables; migration 2 adds Phase 4 auth/dispatch/
   checkpoint/audit tables (`operator_sessions`, `oauth_states`, `runner_sessions`, `oidc_replays`,
   `dispatch_requests`, `checkpoints`/`checkpoint_artifacts`, append-only `audit_log`), workflow/run
@@ -538,8 +539,21 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   migration 6 adds `jira_work_item_sync_states`, `jira_outbox_operations`, mapping SQL/triggers;
   migration 7 adds central workflow repository identity (`runs.workflow_repository_*`),
   `runs.checkout_binding_hash`, central-repo workflow-run uniqueness, and
-  `runner_checkout_grants`. Publication bundle bytes/session/checkpoint artifacts live only in the
-  encrypted artifact store with metadata/references in PostgreSQL.
+  `runner_checkout_grants`. Migrations 8–9 add thinking level and OAuth refresh columns.
+  Publication bundle bytes/session/checkpoint artifacts live only in the encrypted artifact store
+  with metadata/references in PostgreSQL.
+- **History rollout:** migration 10 indexes previews and projection anchors, backfills the latest
+  projection per run, and installs the `run_event_history` replay view and projection trigger. No
+  old events are rewritten. Allow for index creation and backfill during the deployment window.
+  First deploy with `RUN_PROJECTION_COMPACTION_ENABLED=false`. Enable only after both the running
+  and rollback images read `run_event_history`. Disabling stops new patches but does **not** expand
+  existing rows on disk: do not roll back to a pre-migration-10 reader once patches exist.
+  Sampling, finalization compaction and single-request hydration are independent of this switch.
+- **Measurement:** `run_events.size_bytes` tracks the stored event representation; `hash` is still
+  the original redacted event hash. Use the history API or `run_event_history` for full projections.
+  `sum(pg_column_size(e))` over live `run_events e` measures row values, not indexes, WAL or space
+  already allocated. Superseded previews in the newest 4,096 updates are cleared at finalization;
+  normal vacuum and retention still govern space reuse. There is no automatic historical purge.
 - Runner events are bounded/validated, centrally redacted deterministically, persisted
   transactionally with run/command state updates, acknowledged, then broadcast. Duplicate
   sequence same-hash retry is idempotent; conflicting/gap/oversized/over-limit events are rejected
@@ -553,6 +567,10 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   cancellation was requested, in which case it finalizes `cancelled/cancelled` after a short 5s
   post-cancel grace window (and stale disconnected runs are swept across restarts); browser dispatch
   timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
+- The browser requests `/api/runs/:id/snapshot` first. A snapshot over 100,000 events, 32 MiB of
+  expanded event JSON or 16 MiB of response JSON returns 413, not truncated evidence. The browser
+  can fall back to detail and paginated history; a sequence gap that persists there is a load error.
+  401/403 never trigger fallback.
 - Operator reconnect with `resume` replays durable history after the cursor, buffers live
   broadcasts until replay completes, deduplicates overlaps, and closes slow/non-resuming clients
   with 1013 at configured bounds. Closing an operator never aborts Pi. Control-plane restart

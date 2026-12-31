@@ -106,6 +106,7 @@ Production fails closed on incomplete/insecure values. See the
 |---|---|---|
 | `MAX_OPERATOR_MESSAGES_PER_WINDOW` / `MAX_RUNNER_FRAMES_PER_WINDOW` / `RATE_LIMIT_WINDOW_MS` | `120` / `300` / `1000` | Per-connection flood protection. |
 | `MAX_EVENTS_PER_RUN` | `100000` | Persisted event limit; overflow closes the runner with `OVERLOADED`. |
+| `RUN_PROJECTION_COMPACTION_ENABLED` | `false` production, `true` local/test | Write compact workflow projections only once the rollback image supports migration 10. Disabling does not undo patches. See [operations](/operations#durable-data-audit-and-recovery-behavior). |
 | `HEARTBEAT_INTERVAL_MS` / `RUNNER_OFFLINE_TIMEOUT_MS` | `15000` / `300000` | Relay heartbeat and offline finalization. |
 | `MAX_EVENT_BYTES` | `2097152` | Persisted event validation byte bound. |
 | `DEFAULT_PAGE_LIMIT` / `MAX_PAGE_LIMIT` | `200` / `500` | Bounded history/run pagination. |

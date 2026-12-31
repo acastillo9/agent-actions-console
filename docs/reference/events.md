@@ -37,7 +37,7 @@ in [Protocol model](/reference/protocol#events) and a strict payload schema from
 | `message_block_completed` | Completed text or thinking block for a message/content index. |
 | `message_completed` | Message ID, role (`user` or `assistant`), text, optional thinking, stop reason, error, truncation flag. |
 | `tool_start` | Tool call ID, tool name, arguments. |
-| `tool_update` | Tool call ID, tool name, partial result. |
+| `tool_update` | Tool call ID, tool name and a sampled `partialResult` tail; superseded previews may be `null` after finalization. |
 | `tool_end` | Tool call ID, tool name, result, error flag, optional duration. |
 | `extension_ui_request` | Dialog request ID, method, bounded title/message/options/placeholder/timeout and UI display fields. |
 | `dialog_resolved` | Request ID and resolution (`answered`, `cancelled`, `expired`). |
@@ -259,6 +259,13 @@ persistence, acknowledgement, and broadcast. The control plane persists `(run_id
 uniquely; a same-sequence retry is idempotent only when the redacted payload hash matches.
 Conflicting content, sequence gaps, oversized events, and events beyond `MAX_EVENTS_PER_RUN` are
 rejected with typed errors.
+
+`tool_update` is a preview, not a stream of deltas to concatenate. The bridge samples per call
+at most once per 500 ms, redacts before tail truncation, and caps the serialized preview at 1,024
+bytes. The UI keeps only the newest. Finalization may clear earlier preview contents but preserves
+sequence positions, the latest preview, `tool_start`, and the authoritative `tool_end` result.
+The retry hash refers to the originally ingested event. Workflow projections always arrive as full
+snapshots over HTTP and WebSocket, even when stored as one-hop patches.
 
 Connection-scoped events (`sequence: 0`) and transient pre-delivery command outcomes are never
 persisted and never advance replay cursors.

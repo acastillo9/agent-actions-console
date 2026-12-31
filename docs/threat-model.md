@@ -352,6 +352,14 @@ flowchart LR
   verified-publication linkage retained during that period), and audit rows after 365 days by
   default via an authenticated/maintenance cleanup path. Backups cover PostgreSQL and the encrypted
   artifact volume; restore and key rotation are documented/drilled.
+- Run snapshots require the same repository viewer permission as history. The server rechecks the
+  repository binding inside the read transaction and returns only public detail and reduced,
+  centrally redacted events with `Cache-Control: no-store`, not session contents or private run
+  columns. A snapshot is display state, never authorization, approval evidence or a checkpoint.
+  Repeated requests still consume database/CPU time; event count, expanded input and response
+  limits bound each reduction. Projection references are same-run and one-hop. Only intermediate
+  previews are lossy; the original redacted hash still rejects conflicting retries. Neither
+  truncation nor redaction is a security boundary.
 - Host operations (Phase 5): console-owned systemd user oneshot services/timers run one paired
   backup (`03:30` UTC), one retention cleanup (`04:30` UTC), and a 15-minute content-free monitor.
   Host-side `ops.env` (`0600`, outside the repository) holds non-secret thresholds and private

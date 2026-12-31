@@ -234,6 +234,30 @@ describe("RunStore reducer", () => {
     expect(JSON.stringify(restored.getSnapshot())).toBe(JSON.stringify(full.getSnapshot()));
   });
 
+  it("serializes nested JSON identically from differently ordered JSONB and live objects", () => {
+    const fromStorage = new RunStore();
+    const fromSocket = new RunStore();
+    const tool = { toolCallId: "t", toolName: "build" };
+    const events = [
+      ev("tool_start", { ...tool, args: { b: 2, a: 1 } }),
+      ev("tool_update", { ...tool, partialResult: { progress: 0.5, lines: ["b", "a"] } }),
+      ev("tool_end", { ...tool, result: { text: "ok", count: 2 }, isError: false }),
+      ev("command_ack", {
+        commandId: "shutdown", commandType: "shutdown", data: { status: "stopped", exit: { signal: null, code: 0 } },
+      }),
+    ];
+    for (const original of events) {
+      fromSocket.applyEvent(original);
+      const reversed = JSON.stringify(original, (_, value: unknown) =>
+        value && typeof value === "object" && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).reverse()) : value,
+      );
+      fromStorage.applyEvent(JSON.parse(reversed) as BridgeEvent);
+    }
+    expect(fromSocket.getSnapshot().tools[0]?.updates[0]).toEqual({ progress: 0.5, lines: ["b", "a"] });
+    expect(JSON.stringify(fromSocket.getSnapshot())).toBe(JSON.stringify(fromStorage.getSnapshot()));
+  });
+
   it("models every dialog shape, cancellation, resolution, and fire-and-forget UI method", () => {
     const store = new RunStore();
     readyRun(store);

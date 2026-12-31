@@ -171,6 +171,17 @@ function initialState(): RunUiState {
   };
 }
 
+// JSONB and the live relay can emit the same object in different key orders.
+// Only normalize payloads retained as objects, never the event or array order.
+function orderedJson<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(orderedJson) as T;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record).sort().map((key) => [key, orderedJson(record[key])]),
+  ) as T;
+}
+
 function cloneQueue(queue: QueueSnapshot): QueueSnapshot {
   return { steering: [...queue.steering], followUp: [...queue.followUp] };
 }
@@ -304,11 +315,7 @@ export class RunStore {
 
     switch (event.type) {
       case "run_state": {
-        const run: RunStatePayload = {
-          ...event.payload,
-          queue: cloneQueue(event.payload.queue),
-          pendingDialogIds: [...event.payload.pendingDialogIds],
-        };
+        const run = orderedJson(event.payload);
         const clearedStreaming =
           !run.agentActive && run.status !== "streaming"
             ? settleStreamingMessages(this.state.messages)
@@ -430,7 +437,7 @@ export class RunStore {
         return;
       }
       case "tool_start": {
-        const payload = event.payload;
+        const payload = orderedJson(event.payload);
         const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
         const updated: UiTool = existing
           ? { ...existing, name: payload.toolName, args: payload.args }
@@ -446,7 +453,7 @@ export class RunStore {
       case "tool_update": {
         const payload = event.payload;
         const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
-        const updates = [payload.partialResult];
+        const updates = [orderedJson(payload.partialResult)];
         const updated: UiTool = existing
           ? { ...existing, name: payload.toolName, updates }
           : { ...toolBase(payload.toolCallId, payload.toolName, null, event.timestamp), updates };
@@ -459,7 +466,7 @@ export class RunStore {
         return;
       }
       case "tool_end": {
-        const payload = event.payload;
+        const payload = orderedJson(event.payload);
         const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
         const updated: UiTool = existing
           ? {
@@ -577,7 +584,7 @@ export class RunStore {
           commandId: event.payload.commandId,
           commandType: event.payload.commandType,
           ...(event.payload.duplicate === true ? { duplicate: true } : {}),
-          ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
+          ...(event.payload.data !== undefined ? { data: orderedJson(event.payload.data) } : {}),
           timestamp: event.timestamp,
         };
         this.commit({
@@ -599,7 +606,7 @@ export class RunStore {
             : {}),
           code: event.payload.code,
           message: event.payload.message,
-          ...(event.payload.details !== undefined ? { details: event.payload.details } : {}),
+          ...(event.payload.details !== undefined ? { details: orderedJson(event.payload.details) } : {}),
           timestamp: event.timestamp,
         };
         this.commit({
@@ -644,11 +651,11 @@ export class RunStore {
         return;
       }
       case "retry": {
-        this.commit({ ...base, retry: event.payload });
+        this.commit({ ...base, retry: orderedJson(event.payload) });
         return;
       }
       case "compaction": {
-        this.commit({ ...base, compaction: event.payload });
+        this.commit({ ...base, compaction: orderedJson(event.payload) });
         return;
       }
       case "diagnostic": {
@@ -696,7 +703,7 @@ export class RunStore {
           event.payload.status === "failed" ? "failed" : "stopped";
         this.commit({
           ...base,
-          runFinalized: { ...event.payload, timestamp: event.timestamp },
+          runFinalized: { ...orderedJson(event.payload), timestamp: event.timestamp },
           messages: settleStreamingMessages(this.state.messages),
           run: {
             ...this.state.run,
@@ -716,13 +723,13 @@ export class RunStore {
         return;
       }
       case "workflow_projection": {
-        this.commit({ ...base, workflowProjection: event.payload });
+        this.commit({ ...base, workflowProjection: orderedJson(event.payload) });
         return;
       }
       case "workflow_artifact": {
         const artifacts = {
           ...this.state.workflowArtifacts,
-          [event.payload.path]: event.payload,
+          [event.payload.path]: orderedJson(event.payload),
         };
         const keys = Object.keys(artifacts);
         if (keys.length > 64) {

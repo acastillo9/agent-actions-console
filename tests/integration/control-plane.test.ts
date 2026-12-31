@@ -6,6 +6,9 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
+  RunSnapshotStateSchema,
+  RunStore,
+  type RunUiState,
   validateBridgeEvent,
   type BridgeEvent,
   type BrowserCommand,
@@ -13,6 +16,8 @@ import {
 import {
   ControlPlaneServer,
   createControlPlaneConfig,
+  eventHash,
+  withTransaction,
   type ControlPlaneConfig,
 } from "@agent-actions-console/control-plane";
 import {
@@ -250,7 +255,7 @@ function nextCmdId(): string {
   return `int-cmd-${cmdCounter}`;
 }
 
-async function connectOperator(harness: Harness, runId: string): Promise<OperatorEventClient> {
+async function connectOperator(harness: Harness, runId: string, afterSequence = 0): Promise<OperatorEventClient> {
   const ws = new WebSocket(
     `${harness.server.wsUrl}?runId=${encodeURIComponent(runId)}`,
     { headers: { Authorization: `Bearer ${harness.operatorToken}` } },
@@ -330,7 +335,7 @@ async function connectOperator(harness: Harness, runId: string): Promise<Operato
     },
   };
   await client.waitForEvent((event) => event.type === "connection_state");
-  const resumeId = client.send({ type: "resume", afterSequence: 0 });
+  const resumeId = client.send({ type: "resume", runId, afterSequence });
   await client.waitForEvent(
     (event) => event.type === "command_ack" && event.payload.commandId === resumeId,
   );
@@ -359,7 +364,106 @@ async function commandAck(
   return event;
 }
 
+// Materialize the pre-compaction stream in the same PostgreSQL row format.
+// Keep every non-preview event, including final results, in both measurements.
+async function compareStreamingBytes(harness: Harness, runId: string, events: BridgeEvent[]) {
+  const end = events.find((event) => event.type === "tool_end" && event.payload.toolCallId === "tc-stream");
+  if (end?.type !== "tool_end" || typeof end.payload.result !== "string") throw new Error("missing stream result");
+  const output = end.payload.result;
+  expect(output).toHaveLength(140 * 80);
+  expect(output).toContain("line 140:");
+  const baseline: BridgeEvent[] = [];
+  for (const event of events) {
+    if (event.type === "tool_update" && event.payload.toolCallId === "tc-stream") continue;
+    baseline.push({ ...event, sequence: baseline.length + 1 });
+    if (event.type !== "tool_start" || event.payload.toolCallId !== "tc-stream") continue;
+    const { toolCallId, toolName } = event.payload;
+    for (let length = 80; length <= output.length; length += 80) {
+      baseline.push({
+        ...event, type: "tool_update", sequence: baseline.length + 1,
+        payload: { toolCallId, toolName, partialResult: output.slice(0, length) },
+      });
+    }
+  }
+  const [legacy, compact] = await withTransaction(harness.db.pool, async (client) => {
+    await client.query("CREATE TEMP TABLE legacy_events (LIKE run_events INCLUDING DEFAULTS) ON COMMIT DROP");
+    await client.query(
+      `INSERT INTO legacy_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, sequence, type, timestamp, payload, size_bytes, hash
+       FROM jsonb_to_recordset($2::jsonb)
+         AS e(sequence int, type text, timestamp text, payload jsonb, size_bytes int, hash text)`,
+      [runId, JSON.stringify(baseline.map((event) => ({
+        ...event, size_bytes: Buffer.byteLength(JSON.stringify(event)), hash: eventHash(event),
+      })))],
+    );
+    const measure = async (table: "legacy_events" | "run_events") => {
+      const result = await client.query<{ rows: number; stored: number; logical: number }>(
+        `SELECT count(*)::int AS rows, sum(pg_column_size(e))::int AS stored, sum(size_bytes)::int AS logical
+         FROM ${table} e WHERE run_id = $1`, [runId],
+      );
+      return result.rows[0]!;
+    };
+    return [await measure("legacy_events"), await measure("run_events")] as const;
+  });
+  console.info("AAC-14 streaming event bytes", { legacy, compact });
+  expect(legacy.rows).toBe(baseline.length);
+  expect(compact.rows).toBe(events.length);
+  expect(compact.stored * 4).toBeLessThanOrEqual(legacy.stored);
+  expect(compact.logical * 4).toBeLessThanOrEqual(legacy.logical);
+}
+
 describe("control plane + remote runner integration", () => {
+  it("saves at least 75% of streaming event bytes with byte-identical snapshot and WS hydration", async () => {
+    const harness = await createHarness();
+    const runner = new RemoteRunner({
+      bridgeConfig: harness.bridgeConfig, remoteConfig: runnerRemoteConfig(harness), env: {},
+    });
+    cleanups.push(async () => { await runner.cancel("test-cleanup").catch(() => undefined); });
+    runner.start();
+    const id = await waitForRunByGithubId(harness, 1000);
+    const operator = await connectOperator(harness, id);
+    cleanups.push(() => operator.close());
+    await commandAck(operator, { type: "start" });
+    await operator.waitForEvent((event) => event.type === "run_state" && event.payload.status === "ready");
+    const snapshot = () => fetchJson<{ state: RunUiState; atSequence: number }>(
+      `${harness.server.url}/api/runs/${id}/snapshot`, harness.operatorToken,
+    );
+    const initial = await snapshot();
+    const restored = new RunStore();
+    restored.hydrate(initial.state);
+    const replayed = new RunStore();
+    for (const event of await harness.server.events.allEvents(id, initial.atSequence)) replayed.applyEvent(event);
+    expect(JSON.stringify(initial.state)).toBe(JSON.stringify(replayed.getSnapshot()));
+
+    // Work committed after HTTP but before resume must be replayed, then the
+    // same socket must receive the live finalization with no duplicates.
+    await commandAck(operator, { type: "prompt", message: "cumulative-tool-stream" });
+    await operator.waitForEvent((event) => event.type === "agent_settled");
+    const tail = await connectOperator(harness, id, initial.atSequence);
+    cleanups.push(() => tail.close());
+    await commandAck(operator, { type: "shutdown" });
+    const final = await tail.waitForEvent((event) => event.type === "run_finalized");
+    expect((await runner.stopped).exitCode).toBe(0);
+    const durable = await harness.server.events.allEvents(id);
+    await compareStreamingBytes(harness, id, durable);
+    const updates = durable.filter((event) => event.type === "tool_update");
+    expect(updates.filter((event) => event.payload.partialResult !== null)).toHaveLength(1);
+    const delivered = tail.events.filter((event) => event.sequence > 0);
+    expect(delivered.map((event) => event.sequence)).toEqual(
+      Array.from({ length: final.sequence - initial.atSequence }, (_, i) => initial.atSequence + i + 1),
+    );
+    for (const event of delivered) restored.applyEvent(event);
+    for (const event of durable.slice(initial.atSequence)) replayed.applyEvent(event);
+    const complete = await snapshot();
+    expect(complete.atSequence).toBe(final.sequence);
+    expect(RunSnapshotStateSchema.safeParse(complete.state).success).toBe(true);
+    expect(complete.state.tools[0]?.updates).toHaveLength(1);
+    expect(complete.state.tools[0]?.result).toEqual(restored.getSnapshot().tools[0]?.result);
+    const expected = JSON.stringify(replayed.getSnapshot());
+    expect(JSON.stringify(complete.state)).toBe(expected);
+    expect(JSON.stringify(restored.getSnapshot())).toBe(expected);
+  });
+
   it("runs fake Pi through the relay, preserves dialogs/replay, and finalizes durable output", async () => {
     const harness = await createHarness();
     const logs: string[] = [];
@@ -610,7 +714,7 @@ describe("control plane + remote runner integration", () => {
     const setupFailure = await runCli(
       ["--remote", "--cwd", harness.targetDir, "--pi-bin", fakePi],
       {
-        ...process.env,
+        PATH: process.env.PATH,
         CONTROL_PLANE_URL: "http://console.example.com",
         CONTROL_PLANE_RUNNER_TOKEN: "cli-config-secret-token-0123456789",
       },
@@ -685,8 +789,10 @@ describe("control plane + remote runner integration", () => {
         "5000",
       ],
       {
+        // This CLI belongs only to the disposable server. Never inherit the
+        // host's workflow registration, objective, or OIDC request settings.
         env: {
-          ...process.env,
+          PATH: process.env.PATH,
           CONTROL_PLANE_URL: harness.server.url,
           CONTROL_PLANE_RUNNER_TOKEN: harness.runnerToken,
           RUN_ARTIFACT_DIR: join(harness.tempDir, "cli-artifacts"),

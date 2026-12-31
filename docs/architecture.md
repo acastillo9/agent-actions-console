@@ -33,7 +33,7 @@ schedules/backup/rollback are in [operations.md](operations.md) and
 ```mermaid
 flowchart LR
   subgraph Operator["Operator browser"]
-    List["RunList / NewRun / RunDetail"] --> Hydrate["HTTP history hydrate (bounded pages)"]
+    List["RunList / NewRun / RunDetail"] --> Hydrate["HTTP snapshot + cursor (paged history fallback)"]
     List --> Store["RunStore reducer (sequence idempotent)"]
     List --> Socket["ConsoleSocket (resume cursor + reconnect)"]
     List --> Login["GitHub OAuth login -> HttpOnly SameSite=Strict session cookie"]
@@ -331,7 +331,7 @@ flowchart LR
   storage keys, and deletion helpers. `checkpoints/repository.ts` stores bounded checkpoint
   metadata/artifact references; `retention.ts` performs run/artifact/audit/session cleanup and
   supports CLI `--retention-cleanup`.
-- `server.ts`: production GitHub OAuth routes/session cookie/role checks; run list/detail/events
+- `server.ts`: production GitHub OAuth routes/session cookie/role checks; run list/detail/snapshot/events
   authorized per repository (list filtered to accessible allowlisted repos + Jira issue key/
   immutable id lookup, detail adds source/checkpoint summary/status, Jira sync snapshot); admin-only
   `/api/audit` and `/api/metrics`; admin dispatch/cancel and Jira dead-letter retry routes; signed
@@ -351,6 +351,28 @@ flowchart LR
   (`runs.workflow_repository_*`, backfilled for existing runs), nullable hashed dispatch binding
   (`runs.checkout_binding_hash`), workflow-run uniqueness on the central repo attempt, and
   `runner_checkout_grants` unique per run/workflow attempt.
+
+### Compact run history and hydration (AAC-14)
+
+The bridge samples cumulative tool updates **before** allocating sequences. Each call gets at
+most one redacted tail per 500 ms (1 KiB including JSON escaping); the UI retains only its latest
+preview. Tool starts and final results keep their original limits. When a new `run_finalized`
+arrives, the same transaction scans at most the newest 4,096 tool updates, replacing superseded
+`partialResult` values with `null`. Older rows outside that window stay intact. The original
+redacted event hash still decides retries and conflicts; no sequences are deleted or renumbered.
+
+Migration 10 backfills `runs.latest_workflow_projection`. An insert trigger keeps that full JSONB
+value current, including for legacy writers. With compact writes enabled, a projection can store
+only changed top-level fields and the sequence of an earlier full projection in the same run.
+`run_event_history` expands that single reference, even when a page starts on a patch. There are
+no chains. Workflow reports, approvals, verifications, artifacts, messages and audit remain intact.
+
+`GET /api/runs/:id/snapshot` reduces ordered history in a read-only repeatable-read transaction
+with the run detail. The shared `packages/protocol/src/run-ui.ts` reducer normalizes object key
+order for JSONB and live events, preserving array order. The browser validates and installs this
+state once, then sends `resume` after `atSequence`; queued and live overlap is ignored. This moves
+replay off the browser without writing a second durable UI copy. Reduction still costs server work
+proportional to history, so [HTTP history](/reference/http-api) remains the bounded fallback.
 
 ## Phase 4 runner bridge (`packages/runner-bridge`)
 

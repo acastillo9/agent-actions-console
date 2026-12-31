@@ -366,6 +366,12 @@ describe("Phase 4 production operator auth, roles, and action authorization", ()
         )
       ).status,
     ).toBe(403);
+    const allowedSnapshot = await harness.fetchWithCookie(`/api/runs/${demoRunner.runId}/snapshot`, viewerCookie);
+    expect(allowedSnapshot.status).toBe(200);
+    expect(allowedSnapshot.text).not.toContain(otherRunner.runId);
+    const deniedSnapshot = await harness.fetchWithCookie(`/api/runs/${otherRunner.runId}/snapshot`, viewerCookie);
+    expect(deniedSnapshot.status).toBe(403);
+    expect(deniedSnapshot.body).toEqual({ error: "FORBIDDEN" });
     expect((await harness.fetchWithCookie("/api/metrics", viewerCookie)).status).toBe(403);
     expect((await harness.fetchWithCookie("/api/audit", viewerCookie)).status).toBe(403);
     const wsOther = await openSocket(
