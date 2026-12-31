@@ -22,6 +22,7 @@ import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/f
 import { FakeGitHubServer } from "../fixtures/fake-github.js";
 import {
   DEFAULT_JIRA_READY_STATUS,
+  DEFAULT_JIRA_SERVICE_ACCOUNT,
   DEFAULT_JIRA_TODO_STATUS,
   FakeJiraServer,
   sendJiraWebhook,
@@ -1560,4 +1561,286 @@ describe("Jira intake, scheduling, and reconciliation", () => {
       await countRows(harness, "jira_work_item_sync_states", "work_item_id = $1", [activeId]),
     ).toBe(1);
   }, 20_000);
+
+  it("accepts real Jira Cloud issue_updated webhooks with null changelog and user fields for both ignored edits and Ready transitions", async () => {
+    const harness = await createJiraHarness();
+    const issue = harness.jira.addIssue({
+      key: "PROJ-501",
+      projectKey: "PROJ",
+      summary: "Null changelog webhook test",
+      description: "Reproduce real Jira Cloud null fields",
+      extraFields: { customfield_10042: "All acceptance checks pass" },
+    });
+
+    // 1. Ignored field edit with null-to-value changelog items and null GDPR user fields
+    const ignoredPayload = {
+      timestamp: Date.now(),
+      webhookEvent: "jira:issue_updated",
+      issue_event_type_name: "issue_updated",
+      user: {
+        accountId: "user-1",
+        name: null,
+        displayName: null,
+        emailAddress: null,
+      },
+      issue: {
+        id: issue.id,
+        key: issue.key,
+        self: `${harness.jira.url}/rest/api/3/issue/${encodeURIComponent(issue.id)}`,
+        fields: {
+          status: { id: DEFAULT_JIRA_TODO_STATUS.id, name: DEFAULT_JIRA_TODO_STATUS.name },
+          project: {
+            id: "10000",
+            key: "PROJ",
+            name: null,
+            self: `${harness.jira.url}/rest/api/3/project/PROJ`,
+          },
+          issuetype: { id: null, name: "Task" },
+          updated: new Date().toISOString(),
+        },
+      },
+      changelog: {
+        id: "hist-null-edit",
+        items: [
+          {
+            field: "labels",
+            fieldtype: "jira",
+            from: null,
+            fromString: null,
+            to: null,
+            toString: "triaged",
+          },
+          {
+            field: "assignee",
+            fieldtype: "jira",
+            from: "user-old",
+            fromString: "Old Assignee",
+            to: null,
+            toString: null,
+          },
+        ],
+      },
+    };
+    const ignoredRes = await sendWebhookForIssue(harness, issue.id, {
+      deliveryId: "null-ignored-edit",
+      payload: ignoredPayload,
+    });
+    expect(ignoredRes.status).toBe(202);
+    expect(ignoredRes.body).toMatchObject({ accepted: true, state: "ignored" });
+    expect(await countRows(harness, "work_items", "issue_id = $1", [issue.id])).toBe(0);
+
+    // 2. Ready transition accompanied by null-to-value field updates
+    const history = harness.jira.transitionIssue(
+      issue.id,
+      DEFAULT_JIRA_READY_STATUS,
+      { accountId: "user-1", displayName: "Alice", emailAddress: "alice@example.com" },
+    );
+    const readyWithNullsPayload = {
+      timestamp: Date.now(),
+      webhookEvent: "jira:issue_updated",
+      user: {
+        accountId: "user-1",
+        name: null,
+        displayName: null,
+        emailAddress: null,
+      },
+      issue: {
+        id: issue.id,
+        key: issue.key,
+        self: `${harness.jira.url}/rest/api/3/issue/${encodeURIComponent(issue.id)}`,
+        fields: {
+          status: { id: DEFAULT_JIRA_READY_STATUS.id, name: DEFAULT_JIRA_READY_STATUS.name },
+          project: {
+            id: "10000",
+            key: "PROJ",
+            name: null,
+            self: `${harness.jira.url}/rest/api/3/project/PROJ`,
+          },
+          issuetype: { id: null, name: "Task" },
+          updated: history.created,
+        },
+      },
+      changelog: {
+        id: history.id,
+        items: [
+          {
+            field: "customfield_10042",
+            fieldtype: "custom",
+            from: null,
+            fromString: null,
+            to: null,
+            toString: "All acceptance checks pass",
+          },
+          {
+            field: "status",
+            fieldtype: "jira",
+            from: DEFAULT_JIRA_TODO_STATUS.id,
+            fromString: DEFAULT_JIRA_TODO_STATUS.name,
+            to: DEFAULT_JIRA_READY_STATUS.id,
+            toString: DEFAULT_JIRA_READY_STATUS.name,
+          },
+        ],
+      },
+    };
+    const readyRes = await sendWebhookForIssue(harness, issue.id, {
+      deliveryId: "null-ready-transition",
+      payload: readyWithNullsPayload,
+    });
+    expect(readyRes.status).toBe(202);
+    expect(readyRes.body).toMatchObject({ accepted: true, state: "received" });
+    const item = await waitForWorkItem(harness, issue.id, (row) => row.state === "dispatched");
+    expect(item.issue_key).toBe("PROJ-501");
+  }, 25_000);
+
+  it("includes opt-in bounded human comments and parent Epic context while excluding automation and service-account comments", async () => {
+    // Opted-in harness
+    const harness = await createJiraHarness({
+      jiraOverrides: {
+        includeComments: true,
+        includeParentEpic: true,
+        maxCommentsCount: 2,
+        maxCommentChars: 120,
+        maxTotalCommentsChars: 400,
+        maxParentSummaryChars: 80,
+      },
+    });
+    const issue = harness.jira.addIssue({
+      key: "PROJ-502",
+      projectKey: "PROJ",
+      summary: "Feature with parent Epic and comments",
+      description: "Base issue description",
+      extraFields: {
+        customfield_10042: "Verify bounded context inclusion",
+        parent: {
+          id: "10000",
+          key: "PROJ-1",
+          fields: {
+            summary: "Q4 Factory Reliability Epic",
+            issuetype: { id: "10000", name: "Epic" },
+          },
+        },
+      },
+    });
+    // Older human comment (should be dropped by maxCommentsCount: 2)
+    harness.jira.addComment(
+      issue.id,
+      "Oldest human note that should be evicted by maxCommentsCount",
+      { accountId: "user-old", displayName: "Older User", emailAddress: "old@example.com" },
+      "2026-12-22T00:01:00.000Z",
+    );
+    // Human comment #1 (should be kept)
+    harness.jira.addComment(
+      issue.id,
+      {
+        type: "doc",
+        version: 1,
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: "First recent human clarification" }],
+          },
+        ],
+      },
+      { accountId: "user-1", displayName: "Alice", emailAddress: "alice@example.com" },
+      "2026-12-22T00:02:00.000Z",
+    );
+    // Automation sync comment (must be excluded)
+    harness.jira.addComment(
+      issue.id,
+      "Agent Actions Console Jira sync update\nSync marker: aac-sync-12345678-v1-queued-abcdef0123456789",
+      { accountId: "user-other", displayName: "Someone", emailAddress: "other@example.com" },
+      "2026-12-22T00:03:00.000Z",
+    );
+    // Service-account comment (must be excluded)
+    harness.jira.addComment(
+      issue.id,
+      "Automated comment from service account",
+      DEFAULT_JIRA_SERVICE_ACCOUNT,
+      "2026-12-22T00:04:00.000Z",
+    );
+    // Human comment #2 (should be kept and truncated to maxCommentChars)
+    harness.jira.addComment(
+      issue.id,
+      `Second recent human clarification ${"z".repeat(200)}`,
+      { accountId: "user-2", displayName: "Bob", emailAddress: "bob@example.com" },
+      "2026-12-22T00:05:00.000Z",
+    );
+
+    const history = harness.jira.transitionIssue(
+      issue.id,
+      DEFAULT_JIRA_READY_STATUS,
+      { accountId: "user-1", displayName: "Alice", emailAddress: "alice@example.com" },
+    );
+    await sendWebhookForIssue(harness, issue.id, {
+      deliveryId: "context-enabled-1",
+      history,
+    });
+    const item = await waitForWorkItem(harness, issue.id, (row) => row.state === "dispatched");
+    const runRow = await harness.db.pool.query<{ objective: string }>(
+      "SELECT objective FROM runs WHERE id = $1",
+      [item.run_id],
+    );
+    const objective = runRow.rows[0]?.objective ?? "";
+    expect(objective).toContain("Parent Epic (untrusted Jira text):");
+    expect(objective).toContain("PROJ-1: Q4 Factory Reliability Epic");
+    expect(objective).toContain("Recent comments (untrusted Jira text):");
+    expect(objective).toContain("First recent human clarification");
+    expect(objective).toContain("Second recent human clarification");
+    expect(objective).toContain("…[truncated]");
+    // Chronological order: Alice's earlier comment appears before Bob's later comment
+    expect(objective.indexOf("First recent human clarification")).toBeLessThan(
+      objective.indexOf("Second recent human clarification"),
+    );
+    // Excluded comments must never appear
+    expect(objective).not.toContain("Oldest human note");
+    expect(objective).not.toContain("aac-sync-12345678");
+    expect(objective).not.toContain("Automated comment from service account");
+
+    // Default (opt-in disabled) harness omits both parent Epic and comments
+    const defaultHarness = await createJiraHarness();
+    const defaultIssue = defaultHarness.jira.addIssue({
+      key: "PROJ-503",
+      projectKey: "PROJ",
+      summary: "Default intake without extra context",
+      description: "Base description",
+      extraFields: {
+        customfield_10042: "Verify default omits context",
+        parent: {
+          id: "10000",
+          key: "PROJ-1",
+          fields: {
+            summary: "Q4 Factory Reliability Epic",
+            issuetype: { id: "10000", name: "Epic" },
+          },
+        },
+      },
+    });
+    defaultHarness.jira.addComment(
+      defaultIssue.id,
+      "Human comment omitted by default",
+      { accountId: "user-1", displayName: "Alice", emailAddress: "alice@example.com" },
+    );
+    const defaultHistory = defaultHarness.jira.transitionIssue(
+      defaultIssue.id,
+      DEFAULT_JIRA_READY_STATUS,
+      { accountId: "user-1", displayName: "Alice", emailAddress: "alice@example.com" },
+    );
+    await sendWebhookForIssue(defaultHarness, defaultIssue.id, {
+      deliveryId: "context-disabled-1",
+      history: defaultHistory,
+    });
+    const defaultItem = await waitForWorkItem(
+      defaultHarness,
+      defaultIssue.id,
+      (row) => row.state === "dispatched",
+    );
+    const defaultRunRow = await defaultHarness.db.pool.query<{ objective: string }>(
+      "SELECT objective FROM runs WHERE id = $1",
+      [defaultItem.run_id],
+    );
+    const defaultObjective = defaultRunRow.rows[0]?.objective ?? "";
+    expect(defaultObjective).not.toContain("Parent Epic (untrusted Jira text):");
+    expect(defaultObjective).not.toContain("Recent comments (untrusted Jira text):");
+    expect(defaultObjective).not.toContain("Human comment omitted by default");
+  }, 30_000);
 });

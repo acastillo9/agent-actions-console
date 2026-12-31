@@ -43,6 +43,15 @@ export interface JiraChangelogHistory {
   items?: JiraChangelogItem[];
 }
 
+export interface JiraIssueParent {
+  id?: string;
+  key?: string;
+  fields?: {
+    summary?: unknown;
+    issuetype?: { id?: string; name?: string };
+  };
+}
+
 export interface JiraIssue {
   id: string;
   key: string;
@@ -53,6 +62,7 @@ export interface JiraIssue {
     status?: { id?: string; name?: string };
     issuetype?: { id?: string; name?: string };
     project?: { id?: string; key?: string; name?: string; self?: string };
+    parent?: JiraIssueParent | null;
     updated?: string;
     [field: string]: unknown;
   };
@@ -67,9 +77,17 @@ export interface JiraTransitionMetadata {
   to?: { id?: string; name?: string };
 }
 
+export interface JiraCommentAuthor {
+  accountId: string | null;
+  displayName: string | null;
+  emailAddress: string | null;
+}
+
 export interface JiraIssueComment {
   id: string;
   body: unknown;
+  author?: JiraCommentAuthor;
+  created?: string | null;
 }
 
 export interface JiraAdfDocument {
@@ -439,7 +457,34 @@ export class JiraClient {
       if (typeof entry !== "object" || entry === null) continue;
       const record = entry as Record<string, unknown>;
       if (typeof record.id !== "string" || record.id.length === 0) continue;
-      result.push({ id: record.id.slice(0, 128), body: record.body });
+      let author: JiraCommentAuthor | undefined;
+      if (typeof record.author === "object" && record.author !== null) {
+        const rawAuthor = record.author as Record<string, unknown>;
+        author = {
+          accountId:
+            typeof rawAuthor.accountId === "string" && rawAuthor.accountId.length > 0
+              ? rawAuthor.accountId.slice(0, 128)
+              : null,
+          displayName:
+            typeof rawAuthor.displayName === "string" && rawAuthor.displayName.length > 0
+              ? rawAuthor.displayName.slice(0, 200)
+              : null,
+          emailAddress:
+            typeof rawAuthor.emailAddress === "string" && rawAuthor.emailAddress.length > 0
+              ? rawAuthor.emailAddress.slice(0, 320)
+              : null,
+        };
+      }
+      const created =
+        typeof record.created === "string" && record.created.length > 0
+          ? record.created.slice(0, 64)
+          : null;
+      result.push({
+        id: record.id.slice(0, 128),
+        body: record.body,
+        ...(author !== undefined ? { author } : {}),
+        created,
+      });
     }
     return result;
   }

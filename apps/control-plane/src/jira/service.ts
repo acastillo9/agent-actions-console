@@ -20,8 +20,23 @@ import {
   type JiraChangelogHistory,
   type JiraClient,
   type JiraIssue,
+  type JiraIssueComment,
+  type JiraMyself,
 } from "./client.js";
-import { buildJiraObjective, convertJiraRichText } from "./adf.js";
+import {
+  buildJiraObjective,
+  convertJiraRichText,
+  type JiraObjectiveComment,
+  type JiraObjectiveParentEpic,
+} from "./adf.js";
+import type { WorkItemSourceAdapter } from "./adapter.js";
+export type {
+  WorkItemSourceAdapter,
+  WorkItemSourceCommentContext,
+  WorkItemSourceIntakeContext,
+  WorkItemSourceKind,
+  WorkItemSourceParentContext,
+} from "./adapter.js";
 import {
   parseJiraWebhook,
   statusMatchesConfiguredReady,
@@ -188,7 +203,78 @@ function extractJiraScalarField(
   return { ok: false };
 }
 
-export class JiraService {
+const JIRA_SYNC_COMMENT_MARKER_RE = /\baac-sync-[A-Za-z0-9_-]+/;
+
+function isServiceAccountActor(
+  accountId: string | null | undefined,
+  emailAddress: string | null | undefined,
+  config: JiraConfig,
+  myself: JiraMyself | null,
+): boolean {
+  if (typeof accountId === "string" && accountId.length > 0) {
+    if (myself !== null && accountId === myself.accountId) return true;
+    if (
+      config.serviceAccount.accountId !== undefined &&
+      accountId === config.serviceAccount.accountId
+    ) {
+      return true;
+    }
+  }
+  if (typeof emailAddress === "string" && emailAddress.length > 0) {
+    const normalized = emailAddress.toLowerCase();
+    if (normalized === config.serviceAccount.email.toLowerCase()) return true;
+    if (
+      myself?.emailAddress != null &&
+      normalized === myself.emailAddress.toLowerCase()
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAutomationOrServiceComment(
+  comment: JiraIssueComment,
+  config: JiraConfig,
+  myself: JiraMyself | null,
+): boolean {
+  if (
+    isServiceAccountActor(
+      comment.author?.accountId,
+      comment.author?.emailAddress,
+      config,
+      myself,
+    )
+  ) {
+    return true;
+  }
+  const fullText = convertJiraRichText(comment.body, 8_000).text;
+  return JIRA_SYNC_COMMENT_MARKER_RE.test(fullText);
+}
+
+function extractParentEpic(
+  issue: JiraIssue,
+  maxParentSummaryChars: number,
+): JiraObjectiveParentEpic | null {
+  const parent = issue.fields?.parent;
+  if (parent === undefined || parent === null || typeof parent !== "object") return null;
+  if (typeof parent.key !== "string" || parent.key.trim().length === 0) return null;
+  const issueTypeName = parent.fields?.issuetype?.name;
+  if (typeof issueTypeName !== "string" || issueTypeName.trim().toLowerCase() !== "epic") {
+    return null;
+  }
+  const summaryRaw = convertJiraRichText(parent.fields?.summary, maxParentSummaryChars);
+  if (summaryRaw.text.trim().length === 0) return null;
+  return {
+    key: parent.key.trim().slice(0, 100),
+    summary: parent.fields?.summary,
+  };
+}
+
+export class JiraService
+  implements WorkItemSourceAdapter<JiraWebhookIngressInput, JiraWebhookIngressResult>
+{
+  readonly sourceKind = "jira" as const;
   private readonly config: ControlPlaneConfig;
   private readonly jira: JiraConfig;
   private readonly now: () => number;
@@ -826,6 +912,39 @@ export class JiraService {
       return;
     }
     const acceptanceValue = fields[mapping.acceptanceCriteriaFieldId];
+    const parentEpic = this.jira.includeParentEpic
+      ? extractParentEpic(issue, this.jira.maxParentSummaryChars)
+      : null;
+    let comments: JiraObjectiveComment[] | undefined;
+    if (this.jira.includeComments) {
+      try {
+        const fetchLimit = Math.min(100, Math.max(20, this.jira.maxCommentsCount * 4));
+        const rawComments = await this.client.listIssueComments(issue.id, fetchLimit);
+        const selected: JiraObjectiveComment[] = [];
+        for (const comment of rawComments) {
+          if (selected.length >= this.jira.maxCommentsCount) break;
+          if (isAutomationOrServiceComment(comment, this.jira, myself)) continue;
+          const converted = convertJiraRichText(comment.body, this.jira.maxCommentChars);
+          if (converted.text.trim().length === 0) continue;
+          const author =
+            comment.author?.displayName ??
+            comment.author?.accountId ??
+            "Jira user";
+          selected.push({
+            author,
+            created: comment.created ?? null,
+            body: comment.body,
+          });
+        }
+        // listIssueComments returns newest-first; present chronologically (oldest -> newest).
+        selected.reverse();
+        if (selected.length > 0) {
+          comments = selected;
+        }
+      } catch (error) {
+        if (error instanceof JiraApiError && error.retryable) throw error;
+      }
+    }
     const objectiveResult = buildJiraObjective({
       siteUrl: this.jira.site.baseUrl,
       siteKey: this.jira.site.key,
@@ -834,9 +953,14 @@ export class JiraService {
       summary: fields.summary,
       description: fields.description,
       acceptanceCriteria: acceptanceValue,
+      ...(parentEpic !== null ? { parentEpic } : {}),
+      ...(comments !== undefined ? { comments } : {}),
       maxSummaryChars: this.jira.maxSummaryChars,
       maxDescriptionChars: this.jira.maxDescriptionChars,
       maxAcceptanceCriteriaChars: this.jira.maxAcceptanceCriteriaChars,
+      maxParentSummaryChars: this.jira.maxParentSummaryChars,
+      maxCommentChars: this.jira.maxCommentChars,
+      maxTotalCommentsChars: this.jira.maxTotalCommentsChars,
       maxObjectiveChars: 16_000,
     });
     if (!objectiveResult.ok) {
