@@ -54,10 +54,21 @@ function assertActionsPinnedToCommit(workflowContent: string): void {
 }
 
 describe("CI and production deploy workflows", () => {
-  it("keeps verify, CI, and deploy workflows read-only, SHA-pinned, and free of pull_request_target or script interpolation", () => {
-    for (const content of [verifyWorkflow, ciWorkflow, deployWorkflow]) {
+  it("keeps verify and CI strictly read-only, scopes packages:write solely to deploy build-image, and pins all actions", () => {
+    for (const content of [verifyWorkflow, ciWorkflow]) {
       expect(content).toMatch(/permissions:\s*\n\s+contents:\s+read/);
       expect(content).not.toMatch(/\bwrite\b/);
+    }
+
+    // deploy.yml keeps top-level read-only permissions and grants only packages: write
+    // inside the post-verify build-image job for GHCR publishing.
+    expect(deployWorkflow).toMatch(/^permissions:\s*\n\s+contents:\s+read$/m);
+    const writeMatches = [...deployWorkflow.matchAll(/\b([a-z-]+):\s+write\b/g)].map(
+      (match) => match[1],
+    );
+    expect(writeMatches).toEqual(["packages"]);
+
+    for (const content of [verifyWorkflow, ciWorkflow, deployWorkflow]) {
       expect(content).not.toMatch(/pull_request_target/);
       expect(content).not.toMatch(/curl\s+.*\|\s*(ba)?sh/);
       expect(content).not.toMatch(/set -x/);
@@ -84,14 +95,21 @@ describe("CI and production deploy workflows", () => {
     expect(verifyWorkflow).not.toMatch(/live:smoke|live:phase3|PI_AUTH_JSON/);
   });
 
-  it("isolates PR CI from production secrets and gates main deploys behind full verification and production environment", () => {
+  it("isolates PR CI from production secrets and gates main deploys behind verification, GHCR image build, and production environment", () => {
     expect(ciWorkflow).toMatch(/^on:\s*\n\s+pull_request:/m);
     expect(ciWorkflow).not.toContain("environment:");
     expect(ciWorkflow).not.toMatch(/DEPLOY_SSH_KEY|secrets\./);
 
     expect(deployWorkflow).toMatch(/^on:\s*\n\s+push:\s*\n\s+branches:\s*\n\s+-\s+main/m);
-    expect(deployWorkflow).toMatch(/concurrency:\s*\n\s+group:\s+deploy-production\s*\n\s+cancel-in-progress:\s+false/);
+    expect(deployWorkflow).toMatch(
+      /concurrency:\s*\n\s+group:\s+deploy-production\s*\n\s+cancel-in-progress:\s+false/,
+    );
     expect(deployWorkflow).toContain("uses: ./.github/workflows/verify.yml");
+    expect(deployWorkflow).toContain(
+      "ghcr.io/acastillo9/agent-actions-console-control-plane:sha-${{ github.sha }}",
+    );
+    expect(deployWorkflow).toContain("org.opencontainers.image.revision=${{ github.sha }}");
+    expect(deployWorkflow).toContain("needs: [changes, verify, build-image]");
     expect(deployWorkflow).toMatch(/environment:\s*\n\s+name:\s+production/);
     expect(deployWorkflow).toContain("StrictHostKeyChecking=yes");
     expect(deployWorkflow).toContain("IdentitiesOnly=yes");
@@ -116,9 +134,11 @@ describe("CI and production deploy workflows", () => {
       .join("\n");
     expect(deployCodeLines).not.toMatch(/\bdocker compose\s+up\b/);
     expect(deployCodeLines).not.toMatch(/\bup\b[^\n]*\bcaddy\b/);
-    expect(deployScript).toContain("ac_docker_compose build control-plane");
-    expect(deployScript).toContain("ac_docker_compose up -d --no-deps --force-recreate control-plane");
+    expect(deployScript).toContain("org.opencontainers.image.revision");
+    expect(deployScript).toContain('ac_docker_compose build --build-arg "VCS_REF=${target_sha}" control-plane');
     expect(deployScript).toContain("ac_docker_compose up -d --no-deps --no-build --force-recreate control-plane");
+    expect(deployScript).toContain("docker image prune -f");
+    expect(deployScript).toContain('docker builder prune -f --keep-storage="${BUILDER_CACHE_KEEP_STORAGE}"');
     expect(deployScript).toContain("install-user-units.sh");
     expect(deployScript).toContain("docker-compose.proxy.yml");
     expect(deployScript).toContain("agent-actions-console-backup.service");

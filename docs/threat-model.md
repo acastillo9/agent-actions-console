@@ -385,17 +385,21 @@ flowchart LR
 - **Automated CI/CD deployment boundary:** Because this repository is public and allowlisted as a
   supervised target, no self-hosted Actions runner is installed on the production VPS. Pull requests
   run read-only `.github/workflows/ci.yml` → `.github/workflows/verify.yml` with zero production
-  secrets, and `main` branch protection forbids direct pushes and requires verified PRs. Production
-  deployment secrets (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`) live
-  strictly inside the `main`-only GitHub `production` environment used exclusively by
-  `.github/workflows/deploy.yml` (unavailable to PR workflows and `superpowers-agent.yml`). SSH
+  secrets, and `main` branch protection forbids direct pushes and requires verified PRs. After
+  `verify.yml` passes on `main`, `.github/workflows/deploy.yml` builds and publishes the slim
+  multi-stage `control-plane` image to GHCR from an isolated `build-image` job (`packages: write`
+  only, `contents: read`) tagged `sha-<40-hex-sha>` with `org.opencontainers.image.revision`.
+  Production deployment secrets (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
+  `DEPLOY_KNOWN_HOSTS`) live strictly inside the `main`-only GitHub `production` environment used
+  exclusively by the `deploy` job (unavailable to PR workflows and `superpowers-agent.yml`). SSH
   uses pinned `known_hosts` (`StrictHostKeyChecking=yes`) and a dedicated Ed25519 key bound in
   `authorized_keys` to `command="/home/acastillo/.local/bin/aac-deploy-trigger",restrict`
   (`scripts/ops/deploy-trigger.sh`), which rejects arbitrary shells/commands and allows only
   `deploy <40-hex-sha>` (verified to be on `origin/main`) or `rollback <rollback-tag>` via
-  `scripts/ops/deploy.sh`. All CI/CD workflows pin every external Action to an immutable 40-char
-  commit SHA, keep `permissions: contents: read`, avoid `pull_request_target`, and never
-  interpolate inputs or secrets into shell scripts.
+  `scripts/ops/deploy.sh` (which verifies `org.opencontainers.image.revision` on pulled images
+  before tagging/swapping). All CI/CD workflows pin every external Action to an immutable 40-char
+  commit SHA, avoid `pull_request_target`, and never interpolate inputs or secrets into shell
+  scripts.
 
 ## Threat cases and controls
 

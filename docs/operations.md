@@ -43,9 +43,10 @@ The owner decisions and threat model are in [threat-model.md](threat-model.md).
   pinned local prefix.
 - A local model provider configured in Pi's normal config/auth for opt-in live calls. No secrets
   belong in this repository or committed files.
-- Containers for the reference deployment: Docker Engine + Compose v2 (PostgreSQL 18.7 image, Node
-  22.23.1 image, Caddy 2.10.2-alpine proxy). Production also needs a GitHub OAuth/App configuration
-  and GitHub Actions repository variables.
+- Containers for the reference deployment: Docker Engine + Compose v2 (PostgreSQL 18.7 image,
+  multi-stage Node 22.23.1 slim Alpine runtime image `< 300 MB` with prod-only dependencies, and
+  pinned Caddy 2.10.2-alpine proxy). Production also needs a GitHub OAuth/App configuration and
+  GitHub Actions repository variables.
 - Playwright Chromium once for e2e:
   `pnpm --filter @agent-actions-console/web exec playwright install chromium`.
 
@@ -382,15 +383,21 @@ versioned at `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingres
 
 **Automated path (`.github/workflows/deploy.yml` + `scripts/ops/deploy.sh`):** Merges to `main`
 (after PR verification in `.github/workflows/ci.yml` and `main` branch-protection checks) re-run
-the full `.github/workflows/verify.yml` gate and trigger the VPS forced-command SSH wrapper
+the full `.github/workflows/verify.yml` gate, build and push the multi-stage slim `control-plane`
+OCI image to GHCR (`ghcr.io/acastillo9/agent-actions-console-control-plane:sha-<40-hex-sha>` with
+`org.opencontainers.image.revision`), and trigger the VPS forced-command SSH wrapper
 (`/home/acastillo/.local/bin/aac-deploy-trigger`, installed from `scripts/ops/deploy-trigger.sh`)
 using credentials isolated in the `main`-only GitHub `production` environment (`DEPLOY_HOST`,
 `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`). `scripts/ops/deploy.sh` executes steps 1–5
-below atomically, drains active publication leases before recreating only `control-plane`, rolls
-back automatically on health/readiness/auth verification failure (without modifying the database),
-refreshes `baseline.env`, runs `monitor.sh`, and keeps the latest 5 auto-created `rollback-*` tags.
-Manual rollback is available via `workflow_dispatch` (`action: rollback`, `rollback_tag: ...`) or
-`scripts/ops/deploy.sh rollback <tag>` on the host.
+below atomically: it pulls the SHA-pinned GHCR image and verifies `org.opencontainers.image.revision`
+(default `AAC_DEPLOY_IMAGE_SOURCE=auto` falls back to a local multi-stage build if the registry
+image is unavailable; set `registry` to require pull-only), drains active publication leases before
+recreating only `control-plane` (`--no-build`), verifies Docker health + loopback/public health and
+auth denial, rolls back automatically on failure (without modifying the database), refreshes
+`baseline.env`, runs `monitor.sh`, keeps the latest 5 auto-created `rollback-*` tags while pruning
+legacy rollback/registry tags, and runs `docker image prune -f` plus bounded BuildKit cache pruning
+(`AAC_DEPLOY_BUILDER_CACHE_KEEP_STORAGE=2GB`). Manual rollback is available via `workflow_dispatch`
+(`action: rollback`, `rollback_tag: ...`) or `scripts/ops/deploy.sh rollback <tag>` on the host.
 
 **Manual procedure (fallback):**
 

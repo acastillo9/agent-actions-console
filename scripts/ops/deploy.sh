@@ -6,11 +6,13 @@ set -euo pipefail
 # - Never runs an unqualified `docker compose up` (never starts base Caddy on 80/443).
 # - Touches only the `control-plane` service (preserves postgres, console-ingress,
 #   and all unrelated host applications).
-# - Takes a verified paired backup before updating, builds the new image while the
-#   live container keeps serving, drains active publication leases, swaps only
-#   `control-plane`, verifies loopback + public health/readiness + auth denial,
-#   automatically rolls back on failure, refreshes the Phase-5 approved baseline,
-#   and prunes older auto-created rollback tags.
+# - Takes a verified paired backup before updating, pulls a SHA-pinned GHCR image
+#   with OCI revision verification (or falls back to a local multi-stage build)
+#   while the live container keeps serving, drains active publication leases, swaps
+#   only `control-plane`, verifies Docker health + loopback/public health/readiness
+#   + auth denial, automatically rolls back on failure, refreshes the Phase-5
+#   approved baseline, and prunes older rollback tags, stale registry tags,
+#   dangling images, and excess BuildKit cache.
 #
 # Usage:
 #   scripts/ops/deploy.sh deploy <40-char-lowercase-hex-sha> [--skip-backup]
@@ -61,6 +63,8 @@ load_ops_env
 IMAGE_REPO="agent-actions-console-control-plane"
 LOCAL_IMAGE="${IMAGE_REPO}:local"
 CONTAINER_NAME="agent-actions-console-control-plane-1"
+IMAGE_SOURCE="${AAC_DEPLOY_IMAGE_SOURCE:-auto}"
+GHCR_IMAGE="${AAC_GHCR_IMAGE:-ghcr.io/acastillo9/agent-actions-console-control-plane}"
 CP_URL="${AAC_CONTROL_PLANE_URL:-http://127.0.0.1:4320}"
 INGRESS_URL="${AAC_LOCAL_INGRESS_URL:-http://127.0.0.1:4330}"
 PUBLIC_HEALTH_URL="${AAC_PUBLIC_HEALTH_URL:-https://console.acastillo.dev/healthz}"
@@ -68,6 +72,7 @@ PUBLIC_READY_URL="${AAC_PUBLIC_READY_URL:-https://console.acastillo.dev/readyz}"
 VERIFY_TIMEOUT_SECONDS="${AAC_DEPLOY_VERIFY_TIMEOUT_SECONDS:-60}"
 DRAIN_TIMEOUT_SECONDS="${AAC_DEPLOY_DRAIN_TIMEOUT_SECONDS:-90}"
 KEEP_ROLLBACK_TAGS="${AAC_DEPLOY_KEEP_ROLLBACK_TAGS:-5}"
+BUILDER_CACHE_KEEP_STORAGE="${AAC_DEPLOY_BUILDER_CACHE_KEEP_STORAGE:-2GB}"
 
 send_deploy_alert() {
   local severity="$1" check="$2" message="$3"
@@ -95,6 +100,13 @@ require_host_prereqs() {
     ac_log ERROR "deploy: host proxy overlay ${proxy_compose} is missing; refusing unsafe base compose deploy"
     exit 1
   fi
+  case "${IMAGE_SOURCE}" in
+    auto|registry|local) ;;
+    *)
+      ac_log ERROR "deploy: unsupported AAC_DEPLOY_IMAGE_SOURCE=${IMAGE_SOURCE} (expected auto|registry|local)"
+      exit 1
+      ;;
+  esac
 }
 
 check_http_json() {
@@ -121,10 +133,11 @@ verify_control_plane() {
   local last_reason="not_checked"
 
   while [ "$(date -u +%s)" -le "${deadline}" ]; do
-    local status restarts running_image
+    local status restarts running_image health
     status="$(docker inspect -f '{{.State.Status}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
     restarts="$(docker inspect -f '{{.RestartCount}}' "${CONTAINER_NAME}" 2>/dev/null || printf '999')"
     running_image="$(docker inspect -f '{{.Image}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${CONTAINER_NAME}" 2>/dev/null || printf 'unknown')"
 
     if [ "${status}" != "running" ]; then
       last_reason="container_status_${status:-missing}"
@@ -132,6 +145,8 @@ verify_control_plane() {
       last_reason="image_id_mismatch"
     elif ! ac_is_uint "${restarts}" || [ "${restarts}" -ne 0 ]; then
       last_reason="unexpected_restart_count_${restarts}"
+    elif [ "${health}" != "none" ] && [ "${health}" != "healthy" ]; then
+      last_reason="container_health_${health}"
     elif ! check_http_json "${CP_URL}/healthz" '.ok == true and .service == "agent-actions-console-control-plane"' 5; then
       last_reason="loopback_cp_healthz"
     elif ! check_http_json "${CP_URL}/readyz" '.ready == true' 5; then
@@ -147,7 +162,7 @@ verify_control_plane() {
     elif ! check_http_json "${PUBLIC_READY_URL}" '.ready == true' 10; then
       last_reason="public_readyz"
     else
-      ac_log INFO "deploy: post-deploy verification passed image=${expected_image_id:0:19}"
+      ac_log INFO "deploy: post-deploy verification passed image=${expected_image_id:0:19} health=${health}"
       return 0
     fi
     sleep 2
@@ -178,6 +193,35 @@ drain_active_publications() {
   done
 }
 
+prepare_target_image() {
+  local target_sha="$1"
+  local remote_ref="${GHCR_IMAGE}:sha-${target_sha}"
+
+  if [ "${IMAGE_SOURCE}" = "registry" ] || [ "${IMAGE_SOURCE}" = "auto" ]; then
+    ac_log INFO "deploy: pulling registry image ${remote_ref}"
+    if docker pull "${remote_ref}" >/dev/null 2>&1; then
+      local actual_revision
+      actual_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${remote_ref}" 2>/dev/null || true)"
+      if [ "${actual_revision}" != "${target_sha}" ]; then
+        ac_log ERROR "deploy: pulled image revision label mismatch expected=${target_sha} actual=${actual_revision:-missing}"
+        docker rmi "${remote_ref}" >/dev/null 2>&1 || true
+        return 1
+      fi
+      docker tag "${remote_ref}" "${LOCAL_IMAGE}"
+      ac_log INFO "deploy: verified and tagged registry image ${remote_ref} -> ${LOCAL_IMAGE}"
+      return 0
+    fi
+    if [ "${IMAGE_SOURCE}" = "registry" ]; then
+      ac_log ERROR "deploy: failed to pull required registry image ${remote_ref}"
+      return 1
+    fi
+    ac_log WARN "deploy: registry image ${remote_ref} unavailable; falling back to local multi-stage build"
+  fi
+
+  ac_log INFO "deploy: building control-plane image locally for ${target_sha:0:7}"
+  ac_docker_compose build --build-arg "VCS_REF=${target_sha}" control-plane
+}
+
 refresh_baseline_and_monitor() {
   "${REPO_DIR}/scripts/ops/install-user-units.sh"
   if command -v systemctl >/dev/null 2>&1; then
@@ -196,19 +240,60 @@ refresh_baseline_and_monitor() {
 }
 
 prune_old_rollback_tags() {
+  local current_sha="${1:-}"
   if ! ac_is_uint "${KEEP_ROLLBACK_TAGS}" || [ "${KEEP_ROLLBACK_TAGS}" -lt 1 ]; then
     return 0
   fi
   local start_line=$(( KEEP_ROLLBACK_TAGS + 1 ))
-  local old_tags tag
-  old_tags="$(docker images --format '{{.Tag}}' "${IMAGE_REPO}" \
+  local auto_tags auto_count old_tags tag running_image_id tag_image_id
+  running_image_id="$(docker inspect -f '{{.Image}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
+
+  auto_tags="$(docker images --format '{{.Tag}}' "${IMAGE_REPO}" \
     | { grep -E '^rollback-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}$' || true; } \
-    | sort -r \
-    | tail -n +"${start_line}" || true)"
+    | sort -r || true)"
+  auto_count="$(printf '%s\n' "${auto_tags}" | { grep -c '.' || true; })"
+
+  old_tags="$(printf '%s\n' "${auto_tags}" | tail -n +"${start_line}" || true)"
   for tag in ${old_tags}; do
     docker rmi "${IMAGE_REPO}:${tag}" >/dev/null 2>&1 || true
     ac_log INFO "deploy: pruned old rollback tag=${tag}"
   done
+
+  # Once at least KEEP_ROLLBACK_TAGS timestamped rollback tags exist, safely
+  # prune legacy non-timestamped rollback tags (never removing the active image).
+  if [ "${auto_count}" -ge "${KEEP_ROLLBACK_TAGS}" ]; then
+    local legacy_tags
+    legacy_tags="$(docker images --format '{{.Tag}}' "${IMAGE_REPO}" \
+      | { grep -E '^(pre-[A-Za-z0-9._-]+-rollback|rollback-[0-9a-f]{7,40})$' || true; } || true)"
+    for tag in ${legacy_tags}; do
+      tag_image_id="$(docker image inspect -f '{{.Id}}' "${IMAGE_REPO}:${tag}" 2>/dev/null || true)"
+      if [ -n "${running_image_id}" ] && [ "${tag_image_id}" = "${running_image_id}" ]; then
+        continue
+      fi
+      docker rmi "${IMAGE_REPO}:${tag}" >/dev/null 2>&1 || true
+      ac_log INFO "deploy: pruned legacy rollback tag=${tag}"
+    done
+  fi
+
+  # Prune stale pulled GHCR sha-* tags other than the active target commit.
+  local remote_tags
+  remote_tags="$(docker images --format '{{.Tag}}' "${GHCR_IMAGE}" \
+    | { grep -E '^sha-[0-9a-f]{40}$' || true; } || true)"
+  for tag in ${remote_tags}; do
+    if [ -n "${current_sha}" ] && [ "${tag}" = "sha-${current_sha}" ]; then
+      continue
+    fi
+    docker rmi "${GHCR_IMAGE}:${tag}" >/dev/null 2>&1 || true
+    ac_log INFO "deploy: pruned old registry tag=${tag}"
+  done
+}
+
+prune_docker_storage() {
+  docker image prune -f >/dev/null 2>&1 || true
+  if [ -n "${BUILDER_CACHE_KEEP_STORAGE}" ]; then
+    docker builder prune -f --keep-storage="${BUILDER_CACHE_KEEP_STORAGE}" >/dev/null 2>&1 || true
+  fi
+  ac_log INFO "deploy: pruned dangling images and bounded BuildKit cache (keep=${BUILDER_CACHE_KEEP_STORAGE})"
 }
 
 run_pre_deploy_backup() {
@@ -259,7 +344,7 @@ cmd_deploy() {
   fi
   rollback_tag="rollback-$(date -u +%Y%m%dT%H%M%SZ)-${prev_sha:0:7}"
 
-  ac_log INFO "deploy: starting from=${prev_sha:0:7} to=${target_sha:0:7} rollbackTag=${rollback_tag}"
+  ac_log INFO "deploy: starting from=${prev_sha:0:7} to=${target_sha:0:7} rollbackTag=${rollback_tag} source=${IMAGE_SOURCE}"
 
   git fetch --quiet origin main
   if ! git cat-file -e "${target_sha}^{commit}" 2>/dev/null; then
@@ -289,18 +374,17 @@ cmd_deploy() {
     fi
   fi
 
-  ac_log INFO "deploy: building control-plane image for ${target_sha:0:7}"
-  if ! ac_docker_compose build control-plane; then
-    ac_log ERROR "deploy: docker build failed; restoring checkout to ${prev_sha:0:7}"
+  if ! prepare_target_image "${target_sha}"; then
+    ac_log ERROR "deploy: control-plane image preparation failed; restoring checkout to ${prev_sha:0:7}"
     git reset --hard "${prev_sha}"
-    send_deploy_alert warning "deploy-build-failed" "Control-plane image build failed for commit ${target_sha:0:7}; live container unchanged."
+    send_deploy_alert warning "deploy-build-failed" "Control-plane image preparation failed for commit ${target_sha:0:7}; live container unchanged."
     exit 1
   fi
 
   local new_image_id
   new_image_id="$(docker image inspect -f '{{.Id}}' "${LOCAL_IMAGE}" 2>/dev/null || true)"
   if [ -z "${new_image_id}" ]; then
-    ac_log ERROR "deploy: built image ${LOCAL_IMAGE} missing; restoring checkout to ${prev_sha:0:7}"
+    ac_log ERROR "deploy: prepared image ${LOCAL_IMAGE} missing; restoring checkout to ${prev_sha:0:7}"
     git reset --hard "${prev_sha}"
     exit 1
   fi
@@ -308,7 +392,7 @@ cmd_deploy() {
   drain_active_publications
 
   ac_log INFO "deploy: recreating control-plane container only"
-  if ! ac_docker_compose up -d --no-deps --force-recreate control-plane || ! verify_control_plane "${new_image_id}"; then
+  if ! ac_docker_compose up -d --no-deps --no-build --force-recreate control-plane || ! verify_control_plane "${new_image_id}"; then
     ac_log ERROR "deploy: new control-plane failed verification; rolling back to ${rollback_tag}"
     docker tag "${IMAGE_REPO}:${rollback_tag}" "${LOCAL_IMAGE}"
     git reset --hard "${prev_sha}"
@@ -323,7 +407,8 @@ cmd_deploy() {
   fi
 
   refresh_baseline_and_monitor
-  prune_old_rollback_tags
+  prune_old_rollback_tags "${target_sha}"
+  prune_docker_storage
   ac_log INFO "deploy: succeeded commit=${target_sha:0:7} rollbackTag=${rollback_tag}"
 }
 

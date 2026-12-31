@@ -14,6 +14,14 @@ services:
       - "127.0.0.1:4330:8080"
     volumes:
       - ./deploy/Caddyfile.ingress:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - control-plane
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       - internal
     read_only: true
@@ -21,6 +29,9 @@ services:
       - /tmp
       - /config
       - /data
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     cap_drop:
       - ALL
     security_opt:
