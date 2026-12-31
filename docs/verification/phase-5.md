@@ -198,11 +198,92 @@ Command: `scripts/ops/restore-drill.sh` on the latest verified generation `20261
 | Exit criterion | Status | Evidence |
 |---|---|---|
 | Exactly one monitored backup schedule and one monitored retention schedule run successfully. | **PASS** | Enabled single backup/retention user timers plus 15-minute monitor; service runs succeeded; `Result=success`/status 0; no console cron; duplicate-cron guard and schedule check. |
-| Recent paired backups are copied to the approved encrypted off-host destination. | **BLOCKED** | Owner has no separate SSH host yet and explicitly accepted local same-host paired backups for now; off-host script implemented/disabled (`offhost=disabled`), encrypted copy/verification not executed; follow-up target 2027-01-10. |
-| Disposable restore proves database/artifact/key-ring recovery and measured RPO/RTO. | **PASS** | Isolated drill `20261227T151552Z`: counts/migrations match, 5/5 artifacts decrypted, key rotation checks pass, anonymous 401s, cleanup complete, production unchanged; backup age 38 min (24h RPO), restore-to-ready 5s (4h RTO target). |
-| Key rotation and credential recovery procedures are validated or explicitly owner-accepted with a dated follow-up. | **PASS** | Disposable active/previous key rotation validated (old readable, new writes new key, old-only/new-only negatives); credential recovery table reviewed/updated; owner attested external-vault key ring; dated follow-up records off-host passphrase vaulting. |
-| Alerts reach the selected owner/channel and contain no issue/objective/secrets. | **BLOCKED** | Content-free payloads verified via local HTTP capture/self-test and local sanitized `logs/alerts.log`; owner has no notifier endpoint yet and accepted local-only interim; real channel delivery not performed, follow-up target 2027-01-10. |
-| Runbook documents release, ingress, schedules, alert response, disable/rollback, restore, and accepted single-node limits. | **PASS** | `docs/operations.md`, `docs/deployment/backup-and-retention.md`, `docs/threat-model.md`, `docs/architecture.md`, deployment/reference/development docs updated; docs gate passed. |
+| Recent paired backups are copied to the approved encrypted off-host destination. | **BLOCKED (host cutover ready)** | 2026-12-27 baseline had no SSH host (`AAC_OFFHOST_ENABLED=false`). AAC-13 added S3-compatible object storage (`AAC_OFFHOST_BACKEND=s3`, R2/B2 via `s3-sigv4.py`) alongside SSH, remote `.sha256` manifest verification, `offhost-last-failure.json`, and `restore-drill.sh --from-offhost`, verified by local-mock automated tests (`tests/ops/offhost-alerts.test.ts`). Moves to **PASS** once host `ops.env` + mode-`0600` secret files are configured and the cutover checklist below passes on the VPS. |
+| Disposable restore proves database/artifact/key-ring recovery and measured RPO/RTO. | **PASS** | Isolated drill `20261227T151552Z`: counts/migrations match, 5/5 artifacts decrypted, key rotation checks pass, anonymous 401s, cleanup complete, production unchanged; backup age 38 min (24h RPO), restore-to-ready 5s (4h RTO target). AAC-13 extends `restore-drill.sh --from-offhost` for encrypted off-host drill validation. |
+| Key rotation and credential recovery procedures are validated or explicitly owner-accepted with a dated follow-up. | **PASS** | Disposable active/previous key rotation validated (old readable, new writes new key, old-only/new-only negatives); credential recovery table reviewed/updated (including S3 keys & alert tokens); owner attested external-vault key ring; off-host passphrase/S3 keys must be vaulted on cutover. |
+| Alerts reach the selected owner/channel and contain no issue/objective/secrets. | **BLOCKED (host cutover ready)** | 2026-12-27 baseline had no external endpoint (`AAC_ALERT_ENABLED=false`, local sanitized `alerts.log`). AAC-13 added `OnFailure=agent-actions-console-alert.service` on `monitor.service` (matching `backup` and `retention`), recovery notifications on job success, optional mode-`0600` `AAC_ALERT_AUTH_TOKEN_FILE`, defense-in-depth redaction, `alert-last-{success,failure}.json`, and automated local HTTP capture verification across all 4 channels. Moves to **PASS** once host `ops.env` enables a real notifier and `alert.sh self-test` succeeds on the VPS. |
+| Runbook documents release, ingress, schedules, alert response, disable/rollback, restore, and accepted single-node limits. | **PASS** | `docs/operations.md`, `docs/deployment/backup-and-retention.md`, `docs/threat-model.md`, `docs/architecture.md`, deployment/reference/development docs updated with S3/R2 off-host + external notifier cutover runbooks; docs gate passed. |
+
+## AAC-13 cutover readiness: S3-compatible off-host backups and external alerts
+
+To remove the two Phase 5 `BLOCKED` operational blockers without requiring a second SSH host,
+AAC-13 adds and verifies (using local disposable mock servers and filesystem targets, zero live
+cloud credentials):
+
+- **S3-compatible encrypted off-host backend (`scripts/ops/s3-sigv4.py`, `scripts/ops/offhost-copy.sh`,
+  `deploy/ops.env.example`):** Zero-extra-dependency Python 3 stdlib AWS SigV4 client supporting
+  Cloudflare R2, Backblaze B2, MinIO, and AWS S3 alongside existing SSH (`AAC_OFFHOST_BACKEND=s3|ssh`).
+  Preserves client-side GPG AES-256 encryption, local decrypt self-check, remote `.sha256` manifest
+  upload and streaming read-back SHA-256 verification, private modes (`0600` credentials and
+  passphrase files; HTTPS-only remote endpoints), paginated scoped retention (deleting only expired
+  `agent-actions-console-YYYYMMDDTHHMMSSZ.tar.gz.gpg(.sha256)` objects while preserving the current
+  generation and unrelated keys), and `offhost-last-failure.json` recording for `monitor.sh`.
+- **Off-host disposable restore drill (`scripts/ops/offhost-fetch.sh`, `scripts/ops/restore-drill.sh
+  --from-offhost`):** Fetches the latest (or named) encrypted archive + `.sha256` manifest from S3
+  or SSH, fails closed on checksum mismatch or wrong passphrase, validates every tar member before
+  extracting (rejecting traversal, absolute paths, symlinks/hardlinks/devices, and unexpected files),
+  verifies via `verify-backup.sh`, runs the full isolated disposable Compose restore/decryption/key-
+  rotation drill, records content-free `source: "offhost"` metadata in
+  `restore-drill-last-result.json`, and guarantees temp workspace cleanup on exit or error.
+- **External content-free alerts, recovery, and systemd `OnFailure` (`scripts/ops/alert.sh`,
+  `deploy/systemd/user/agent-actions-console-monitor.service`, `scripts/ops/{monitor,scheduled-backup,scheduled-retention}.sh`):**
+  Wires `OnFailure=agent-actions-console-alert.service` onto all three scheduled console timer units
+  (`backup`, `retention`, `monitor`), emits recovery alerts when backup/retention/monitor recover,
+  honors `AAC_ALERT_RECOVERY_ENABLED`, supports optional mode-`0600` `AAC_ALERT_AUTH_TOKEN_FILE`
+  (passed via private curl `-K` config, never on argv), applies defense-in-depth redaction in
+  `sanitize_message()`, and records content-free `alert-last-success.json`/`alert-last-failure.json`
+  (never storing webhook URLs or tokens).
+- **Automated local-mock test suite (`tests/ops/offhost-alerts.test.ts`):** Verifies S3 SigV4
+  upload/verify/paginated pruning/tamper fail-closed, insecure-config rejection, SSH backend +
+  `.sha256`, `offhost-fetch.sh` positive & negative (tamper, wrong passphrase, path traversal,
+  symlink) cases, `restore-drill.sh --from-offhost` metadata & cleanup, all 4 alert channels
+  (`generic`, `ntfy` + Bearer file, `slack`, `discord`), secret redaction, cooldown/recovery/
+  `systemd-failure` dedupe, and systemd `OnFailure` unit wiring.
+
+### Host cutover checklist (BLOCKED -> PASS on VPS)
+
+After deploying this release to `/opt/agent-actions-console` on the VPS, complete the steps in
+[backup, retention, and rotation](/deployment/backup-and-retention#off-host-encrypted-copy-s3-compatible-r2b2-or-ssh)
+and verify:
+
+```bash
+# 1. Populate mode-0600 secrets (escrowed in external vault, never in git/chat):
+#    /home/acastillo/.config/agent-actions-console/secrets/backup-passphrase (0600)
+#    /home/acastillo/.config/agent-actions-console/secrets/offhost-s3.env    (0600)
+#    /home/acastillo/.config/agent-actions-console/secrets/alert-auth-token  (0600, optional)
+# 2. Update /home/acastillo/.config/agent-actions-console/ops.env (0600) with
+#    AAC_OFFHOST_ENABLED=true, AAC_OFFHOST_BACKEND=s3, AAC_OFFHOST_S3_*,
+#    AAC_ALERT_ENABLED=true, AAC_ALERT_CHANNEL_TYPE, and AAC_ALERT_WEBHOOK_URL.
+
+# 3. Reinstall user units (activates OnFailure on monitor.service) and refresh baseline:
+cd /opt/agent-actions-console
+scripts/ops/install-user-units.sh
+systemctl --user cat agent-actions-console-{backup,retention,monitor}.service | grep OnFailure
+
+# 4. Verify live content-free external alert delivery:
+set -a; . /home/acastillo/.config/agent-actions-console/ops.env; set +a
+scripts/ops/alert.sh self-test
+jq . /home/acastillo/.local/state/agent-actions-console/alert-last-success.json
+
+# 5. Verify encrypted off-host backup copy and checksum-verified remote retention:
+systemctl --user start agent-actions-console-backup.service
+jq . /home/acastillo/.local/state/agent-actions-console/offhost-last-success.json
+
+# 6. Prove end-to-end encrypted off-host recovery on isolated disposable resources:
+scripts/ops/restore-drill.sh --from-offhost
+jq '{status,source,offhostBackend,generation,restoreToReadySeconds}' \
+  /home/acastillo/.local/state/agent-actions-console/restore-drill-last-result.json
+
+# 7. Confirm monitor sees both criteria green:
+systemctl --user start agent-actions-console-monitor.service
+jq '{ok,failedCount,offhostEnabled,offhostBackend,alertEnabled}' \
+  /home/acastillo/.local/state/agent-actions-console/monitor-last-run.json
+```
+
+Once steps 4–7 succeed on the VPS (`alert-last-success.json` `status="ok"` with external delivery
+confirmed by the alert owner, `offhost-last-success.json` `status="ok"`, `restore-drill-last-result.json`
+`status="ok"` with `source="offhost"`, and `monitor-last-run.json` `ok=true` with `offhost-age` and
+`offhost-failure` passing), both `BLOCKED` exit criteria transition to **PASS**.
 
 ## Automated verification gate
 

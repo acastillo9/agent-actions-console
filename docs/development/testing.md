@@ -114,8 +114,12 @@ pnpm --filter @agent-actions-console/web exec playwright test -g "pattern"
   dashboard workflow, Jira-linked list/detail/roles/admin retry.
 - **Docs:** home/navigation/search/mobile/dark mode, protocol and installation pages, Mermaid
   rendering, not-found page, internal links, and full page/navigation coverage.
-- **Host operations:** `bash -n scripts/ops/*.sh`; Phase 5 backup/retention/restore-drill/monitor/
-  alert verification evidence recorded in `docs/verification/phase-5.md`.
+- **Host operations:** `bash -n scripts/ops/*.sh`, `python3 -m py_compile scripts/ops/s3-sigv4.py`,
+  and local-mock automated tests (`tests/ops/offhost-alerts.test.ts` covering S3 SigV4 & SSH
+  encrypted off-host copy, checksum verification, scoped retention, `offhost-fetch.sh` +
+  `restore-drill.sh --from-offhost`, content-free alert payloads/redaction/recovery, and systemd
+  `OnFailure` wiring); Phase 5 host evidence and cutover runbooks are in
+  `docs/verification/phase-5.md`.
 
 ## Documentation tests
 

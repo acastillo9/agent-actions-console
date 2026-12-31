@@ -121,4 +121,5 @@ ac_write_private_json "${STATE}/backup-last-success.json" "$(jq -n \
   '{timestamp:$timestamp,generation:$generation,databaseBytes:$databaseBytes,artifactsBytes:$artifactsBytes,databaseSha256:$databaseSha256,artifactsSha256:$artifactsSha256,offhost:$offhost,prunedLocal:$prunedLocal,durationSeconds:$durationSeconds,status:"ok"}')"
 rm -f "${STATE}/backup-last-failure.json" 2>/dev/null || true
 trap - ERR
+"${SCRIPT_DIR}/alert.sh" recovery "backup-failed" "Daily backup succeeded (generation=${GENERATION}; offhost=${OFFHOST_STATUS})." >/dev/null 2>&1 || true
 ac_log INFO "scheduled-backup: succeeded generation=${GENERATION} offhost=${OFFHOST_STATUS} prunedLocal=${pruned} durationSeconds=${duration}"

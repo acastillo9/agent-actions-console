@@ -149,12 +149,14 @@ See [Configuration](/reference/configuration) for every environment variable.
 | `scripts/ops/backup.sh [dir]` | Atomically create and verify one paired PostgreSQL + encrypted artifact generation (`pg_dump`/artifact archive/manifest with hashes/counts). |
 | `scripts/ops/verify-backup.sh <dir>` | Check private modes, manifest hashes, `pg_restore` dump readability, and artifact archive readability. |
 | `scripts/ops/scheduled-backup.sh` | Single scheduled backup job: create/verify, optional encrypted off-host copy, local prune, state, failure alert. |
-| `scripts/ops/offhost-copy.sh <dir>` | Encrypt a verified generation with GPG AES-256 and copy/checksum/retain over key-only SSH when enabled. |
+| `scripts/ops/offhost-copy.sh <dir>` | Encrypt a verified generation with GPG AES-256 and copy/checksum/retain over S3-compatible storage (R2/B2 via `s3-sigv4.py`) or key-only SSH when enabled. |
+| `scripts/ops/offhost-fetch.sh --out-dir <dir> [--generation <id>]` | Fetch, SHA-256 verify, GPG-decrypt, safely extract, and validate an encrypted off-host generation from S3 or SSH. |
+| `scripts/ops/s3-sigv4.py <put\|head\|get\|verify-sha256\|list\|delete>` | Zero-dependency Python 3 stdlib AWS SigV4 helper used by `offhost-copy.sh` and `offhost-fetch.sh` with mode-`0600` credentials. |
 | `scripts/ops/scheduled-retention.sh` | Bounded `--retention-cleanup` with JSON/cutoff/audit-row/append-only/active-preservation verification and alerting. |
 | `scripts/ops/monitor.sh` | Content-free operational monitoring and alert/recovery dispatch. |
-| `scripts/ops/alert.sh` | Content-free local/webhook/ntfy/slack/discord alerts with cooldown and recovery (`self-test` supported). |
+| `scripts/ops/alert.sh` | Content-free local/webhook/ntfy/slack/discord alerts with optional mode-`0600` Bearer auth, redaction, cooldown, recovery, and `self-test`. |
 | `scripts/ops/restore.sh <dir>` | Guarded live restore (`RESTORE_LIVE_CONFIRM=YES`) using host overlay/console services; not for drills. |
-| `scripts/ops/restore-drill.sh [dir]` | Isolated disposable restore, artifact decryption, and key-rotation drill with cleanup and measured RTO/RPO context. |
+| `scripts/ops/restore-drill.sh [dir \| --from-offhost [id]]` | Isolated disposable restore (local or encrypted off-host archive), artifact decryption, and key-rotation drill with cleanup and measured RTO/RPO context. |
 | `scripts/ops/install-user-units.sh` | Install console-owned systemd user units, verify one backup timer/no duplicate cron, write approved baseline. |
 | `pnpm live:smoke` | Opt-in paid live smoke with real Pi and browser. |
 | `pnpm live:phase3` | Opt-in paid Phase 3 design-to-PR acceptance against a disposable repository. |

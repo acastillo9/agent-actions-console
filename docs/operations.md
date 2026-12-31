@@ -305,14 +305,21 @@ tokens, keys, and database URLs.
   The scheduled production job is the single systemd user timer
   `agent-actions-console-backup.timer` (daily `03:30` UTC; see
   [backup, retention, and rotation](/deployment/backup-and-retention)). The encrypted artifact
-  blobs still require the external secret-manager key ring; off-host copy is implemented but
-  currently disabled for the owner-accepted local-only interim (exit criterion BLOCKED).
-- **Restore:** Validation and drills use `scripts/ops/restore-drill.sh [backup-dir]` on isolated
-  disposable resources (separate project/volumes/loopback port, sanitized disposable Compose file
-  without `.env.production`, separate DB/session credentials, dummy GitHub keys with dead loopback
-  endpoints, Jira/publishing disabled, original artifact key ring only for decryption), measuring
-  restore-to-ready and validating schema counts, auth denials, artifact decryption, disposable key
-  rotation, cleanup, and production unchanged.
+  blobs still require the external secret-manager key ring. `scripts/ops/offhost-copy.sh` supports
+  GPG AES-256 client-side encrypted off-host backup copy, remote `.sha256` manifest/checksum
+  verification, and scoped remote retention over either **S3-compatible object storage**
+  (`AAC_OFFHOST_BACKEND=s3`, e.g., Cloudflare R2 or Backblaze B2 via zero-dependency
+  `scripts/ops/s3-sigv4.py` with mode-`0600` `AAC_OFFHOST_S3_CREDENTIALS_FILE`) or **SSH**
+  (`AAC_OFFHOST_BACKEND=ssh`), disabled by default (`AAC_OFFHOST_ENABLED=false`) until configured
+  in host `ops.env`.
+- **Restore:** Validation and drills use `scripts/ops/restore-drill.sh [backup-dir]`—or
+  `scripts/ops/restore-drill.sh --from-offhost [generation]` (via `scripts/ops/offhost-fetch.sh`)
+  to fetch, SHA-256-verify, GPG-decrypt, and safely extract an encrypted off-host archive—on
+  isolated disposable resources (separate project/volumes/loopback port, sanitized disposable
+  Compose file without `.env.production`, separate DB/session credentials, dummy GitHub keys with
+  dead loopback endpoints, Jira/publishing disabled, original artifact key ring only for
+  decryption, guaranteed temp cleanup), measuring restore-to-ready and validating schema counts,
+  auth denials, artifact decryption, disposable key rotation, cleanup, and production unchanged.
   Production `scripts/ops/restore.sh <backup-dir>` is guarded by `RESTORE_LIVE_CONFIRM=YES` and an
   explicit approved maintenance plan, uses the host proxy overlay/`console-ingress` when present
   (never starting base Compose Caddy on ports 80/443), stops only console services, restores
@@ -431,13 +438,21 @@ legacy rollback/registry tags, and runs `docker image prune -f` plus bounded Bui
   [backup, retention, and rotation](/deployment/backup-and-retention).
 - **Ownership/objectives:** alert/on-call owner `acastillo9`; RPO 24 hours; RTO 4 hours.
   Single-node/no HA; no multi-region failover. Artifact key ring is owner-attested in an external
-  secret manager separately from backups; off-host backup copy and real external alert-channel
-  delivery are owner-deferred local-only interim items (exit criteria BLOCKED, follow-up target
-  2027-01-10). Do not paste credentials in chat or commit them.
+  secret manager separately from backups; S3-compatible (Cloudflare R2 / Backblaze B2) and SSH
+  encrypted off-host copy, `--from-offhost` disposable restore drill, and external content-free
+  alert delivery (`generic`, `ntfy` + optional mode-`0600` `AAC_ALERT_AUTH_TOKEN_FILE`, `slack`,
+  `discord`, job recovery notifications, and systemd `OnFailure` across backup/retention/monitor)
+  are implemented and ready for host `ops.env` cutover (see
+  [backup, retention, and rotation](/deployment/backup-and-retention) and
+  [Phase 5 verification](/verification/phase-5)). Until cut over on the host, both exit criteria
+  remain **BLOCKED** local-only interims. Do not paste credentials in chat or commit them.
 - **Monitoring:** content-free checks and alert payloads only (no issue/objective/session/secret
-  content) covering health/readiness, container restart/drift, disk/inodes, PostgreSQL/artifact
-  storage, backup/off-host/retention age/failure, dispatch/runner, publication stuck/failure, Jira
-  queue/retries/dead letters/In Review lag, and auth denial anomalies. Alert response table is in
+  content; `alert.sh` applies defense-in-depth redaction) covering health/readiness, container
+  restart/drift, disk/inodes, PostgreSQL/artifact storage, backup/off-host/retention age/failure,
+  dispatch/runner, publication stuck/failure, Jira queue/retries/dead letters/In Review lag, and
+  auth denial anomalies. All three scheduled services wire
+  `OnFailure=agent-actions-console-alert.service` and emit recovery notifications on success. Alert
+  response table and cutover commands are in
   [backup, retention, and rotation](/deployment/backup-and-retention#monitoring-and-alerts).
 - **Disable/rollback without data loss:** stop/disable only console timers
   (`systemctl --user disable --now agent-actions-console-{backup,retention,monitor}.timer`) or use
