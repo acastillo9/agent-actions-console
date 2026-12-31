@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { buildWorkflowProjection } from "@agent-actions-console/runner-bridge";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
@@ -9,7 +10,10 @@ import {
   CommandsRepository,
   EventsRepository,
   EventTooLargeError,
+  MIGRATIONS,
   RunsRepository,
+  eventHash,
+  makeRunFinalizedEvent,
   SequenceConflictError,
   SequenceGapError,
   applyRunEventInTransaction,
@@ -88,7 +92,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
   it("migrates an empty database and is idempotent", async () => {
     const db = await setup({ migrate: false });
     const applied = await runMigrations(db.pool);
-    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     expect(await runMigrations(db.pool)).toEqual([]);
     const tables = await db.pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -110,6 +114,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
       "publication_receipts",
       "publication_requests",
       "run_approval_records",
+      "run_event_history",
       "run_events",
       "run_orchestration",
       "run_verification_exceptions",
@@ -119,6 +124,134 @@ describe("control plane PostgreSQL schema and repositories", () => {
       "schema_migrations",
       "work_items",
     ]);
+  });
+
+  it("backfills the latest projection and tracks full inserts by pre-migration writers", async () => {
+    const db = await setup({ migrate: false });
+    for (const migration of MIGRATIONS.filter(({ id }) => id <= 9)) {
+      await db.pool.query(migration.sql);
+      await db.pool.query("INSERT INTO schema_migrations (id, name) VALUES ($1, $2)", [
+        migration.id, migration.name,
+      ]);
+    }
+    const run = await new RunsRepository(db.pool).create(runInput());
+    const insertLegacy = async (sequence: number) => {
+      const payload = { ...buildWorkflowProjection([]), notes: [`revision ${sequence}`] };
+      const original = event(run.id, sequence, "workflow_projection", payload);
+      await db.pool.query(
+        `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+         VALUES ($1,$2,'workflow_projection',$3,$4,$5,$6)`,
+        [run.id, sequence, original.timestamp, payload, JSON.stringify(original).length, eventHash(original)],
+      );
+      return payload;
+    };
+    await insertLegacy(1);
+    const second = await insertLegacy(2);
+    expect(await runMigrations(db.pool)).toEqual([10]);
+    const current = async () => (await db.pool.query(
+      "SELECT latest_workflow_projection FROM runs WHERE id = $1", [run.id],
+    )).rows[0].latest_workflow_projection;
+    expect(await current()).toEqual(second);
+    const third = await insertLegacy(3);
+    expect(await current()).toEqual(third);
+    expect(await new EventsRepository(db.pool).latestWorkflowProjection(run.id)).toEqual(third);
+  });
+
+  it("stores one-hop projection patches but returns exact events on pages, retries and restart", async () => {
+    const db = await setup();
+    const runs = new RunsRepository(db.pool);
+    const { id } = await runs.create(runInput());
+    const full = buildWorkflowProjection([]);
+    const next = { ...full, notes: ["changed"], updatedAt: "2026-01-01T01:01:01.000Z" };
+    const projections = [full, full, next, full, next].map((payload, i) =>
+      event(id, i + 1, "workflow_projection", payload),
+    );
+    const writer = new EventsRepository(db.pool, true);
+    const reader = new EventsRepository(db.pool, false);
+    const append = (repo: EventsRepository, original: BridgeEvent) =>
+      withTransaction(db.pool, (client) => repo.appendInTransaction(client, id, original, 1_000_000));
+    for (const original of projections) await append(writer, original);
+    const stored = await db.pool.query(
+      `SELECT projection_base_sequence, payload, size_bytes FROM run_events
+       WHERE run_id = $1 ORDER BY sequence`, [id],
+    );
+    expect(stored.rows.map((row) => row.projection_base_sequence)).toEqual([null, 1, 1, 1, 1]);
+    expect(stored.rows[1].payload).toEqual({});
+    expect(stored.rows[1].size_bytes).toBeLessThan(stored.rows[0].size_bytes / 4);
+    expect(stored.rows[2].payload).toEqual({ notes: next.notes, updatedAt: next.updatedAt });
+    expect(await reader.latestWorkflowProjection(id)).toEqual(next);
+    expect(await reader.allEvents(id)).toEqual(projections);
+    expect((await reader.eventsAfter(id, 2, 1)).events).toEqual([projections[2]]);
+    expect(await append(reader, projections[1]!)).toMatchObject({ duplicate: true, event: projections[1] });
+    await expect(append(writer, event(id, 2, "workflow_projection", next))).rejects.toBeInstanceOf(SequenceConflictError);
+    // Full writes stay readable by older images while compact history still expands.
+    await append(reader, event(id, 6, "workflow_projection", full));
+    expect((await db.pool.query("SELECT payload FROM run_events WHERE run_id=$1 AND sequence=6", [id])).rows[0].payload).toEqual(full);
+    expect(await writer.latestWorkflowProjection(id)).toEqual(full);
+    const run = await runs.findById(id);
+    expect(toRunDetail(run!)).not.toHaveProperty("latestWorkflowProjection");
+  });
+
+  it("compacts only superseded tool previews on finalization, preserving evidence and retry identity", async () => {
+    const db = await setup();
+    const runs = new RunsRepository(db.pool);
+    const { id } = await runs.create(runInput());
+    const other = await runs.create(runInput({ githubRunId: 1001 }));
+    const events = new EventsRepository(db.pool);
+    const append = (original: BridgeEvent) => withTransaction(db.pool, (client) =>
+      events.appendInTransaction(client, original.runId, original, 1_000_000));
+    const tool = { toolCallId: "a", toolName: "shell" };
+    const old = event(id, 2, "tool_update", { ...tool, partialResult: { text: "x".repeat(8_000) } });
+    const otherUpdate = event(other.id, 1, "tool_update", old.payload);
+    await append(otherUpdate);
+    const evidence = [
+      event(id, 1, "tool_start", { ...tool, args: "pnpm test" }),
+      old,
+      event(id, 3, "tool_update", { ...tool, toolCallId: "b", partialResult: "interleaved" }),
+      event(id, 4, "message_completed", { messageId: "m", role: "assistant", text: "done" }),
+      event(id, 5, "tool_update", { ...tool, partialResult: "latest" }),
+      event(id, 6, "tool_end", { ...tool, result: "final", isError: false }),
+      event(id, 7, "dialog_resolved", { requestId: "approval", resolution: "answered" }),
+      event(id, 8, "workflow_report", {
+        reportType: "verification", source: "observed", toolCallId: "a", command: "pnpm test",
+        outcome: "passed", suite: null, evidence: "passed", independentlyVerified: true,
+      }),
+    ];
+    for (const original of evidence) await append(original);
+    expect(await events.allEvents(id)).toEqual(evidence);
+    const final = makeRunFinalizedEvent(id, 9, {
+      status: "completed", reason: "normal_completion", summary: "ok", error: null,
+      branch: null, pullRequest: null, artifacts: [],
+    });
+    await append(final);
+    const compacted = { ...old, payload: { ...tool, partialResult: null } };
+    expect(await events.allEvents(id)).toEqual([evidence[0], compacted, ...evidence.slice(2), final]);
+    expect(await events.allEvents(other.id)).toEqual([otherUpdate]);
+    expect(await append(old)).toMatchObject({
+      duplicate: true, hash: eventHash(old), sizeBytes: Buffer.byteLength(JSON.stringify(compacted)),
+    });
+    await expect(append(compacted)).rejects.toBeInstanceOf(SequenceConflictError);
+    expect((await append(final)).duplicate).toBe(true);
+    expect(await events.count(id)).toBe(9);
+  });
+
+  it("caps finalization work at the newest 4096 updates and preserves the last per call", async () => {
+    const db = await setup();
+    const { id } = await new RunsRepository(db.pool).create(runInput());
+    await db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'tool_update', '2026-12-30T00:00:00Z',
+              jsonb_build_object('toolCallId','a','toolName','test','partialResult',n), 200, 'fixture'
+       FROM generate_series(1,4097) n`, [id],
+    );
+    await db.pool.query("UPDATE runs SET latest_sequence=4097 WHERE id=$1", [id]);
+    const events = new EventsRepository(db.pool);
+    await finalizeOfflineRun(db.pool, events, id, 1_000_000, "offline");
+    const remaining = await db.pool.query(
+      `SELECT sequence FROM run_events WHERE run_id=$1 AND type='tool_update'
+       AND payload->>'partialResult' IS NOT NULL ORDER BY sequence`, [id],
+    );
+    expect(remaining.rows.map(({ sequence }) => sequence)).toEqual([1, 4097]);
   });
 
   it("persists runs, events, idempotent retries, and enforces sequence order", async () => {

@@ -223,7 +223,7 @@ export class ControlPlaneServer {
           })
         : undefined);
     this.runs = new RunsRepository(this.pool);
-    this.events = new EventsRepository(this.pool);
+    this.events = new EventsRepository(this.pool, this.config.runProjectionCompactionEnabled);
     this.commands = new CommandsRepository(this.pool);
     this.orchestrationRepo = new OrchestrationRepository(this.pool);
     this.publications = new PublicationService({

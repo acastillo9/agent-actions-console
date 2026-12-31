@@ -236,6 +236,7 @@ export interface ControlPlaneConfig {
   maxRunnerFramesPerWindow: number;
   rateLimitWindowMs: number;
   maxEventsPerRun: number;
+  runProjectionCompactionEnabled: boolean;
 }
 
 export interface ControlPlaneConfigInput {
@@ -293,6 +294,7 @@ export interface ControlPlaneConfigInput {
   maxRunnerFramesPerWindow?: number;
   rateLimitWindowMs?: number;
   maxEventsPerRun?: number;
+  runProjectionCompactionEnabled?: boolean;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -1795,6 +1797,7 @@ export function createControlPlaneConfig(
       50,
       60_000,
     ),
+    runProjectionCompactionEnabled: input.runProjectionCompactionEnabled ?? !production,
     maxEventsPerRun: requireInteger(
       "maxEventsPerRun",
       input.maxEventsPerRun ?? DEFAULTS.maxEventsPerRun,
@@ -2035,6 +2038,11 @@ export function loadControlPlaneConfigFromEnv(
     "RATE_LIMIT_WINDOW_MS",
     env.RATE_LIMIT_WINDOW_MS,
     DEFAULTS.rateLimitWindowMs,
+  );
+  input.runProjectionCompactionEnabled = parseBoolean(
+    "RUN_PROJECTION_COMPACTION_ENABLED",
+    env.RUN_PROJECTION_COMPACTION_ENABLED,
+    !production,
   );
   input.maxEventsPerRun = parseIntegerEnv(
     "MAX_EVENTS_PER_RUN",

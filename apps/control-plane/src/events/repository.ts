@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import {
   PROTOCOL_VERSION,
   WorkflowProjectionSnapshotSchema,
   type BridgeEvent,
+  type BridgeEventFor,
   type EventPayloads,
   type EventType,
   type RunStatePayload,
@@ -99,8 +101,75 @@ export function storedRowToEvent(row: EventRow): BridgeEvent {
   } as BridgeEvent;
 }
 
+// Patches are strictly a storage format. Never hash, broadcast or acknowledge a
+// patch in place of the runner's redacted event. No anchor can itself be a patch.
+async function projectionPatch(client: PoolClient, event: BridgeEventFor<"workflow_projection">) {
+  const result = await client.query<{ sequence: number; payload: Record<string, unknown> }>(
+    `SELECT sequence, payload FROM run_events
+     WHERE run_id = $1 AND type = 'workflow_projection' AND projection_base_sequence IS NULL
+     ORDER BY sequence DESC LIMIT 1`,
+    [event.runId],
+  );
+  const anchor = result.rows[0];
+  if (!anchor) return null;
+  const changes = Object.fromEntries(
+    Object.entries(event.payload).filter(([key, value]) => !isDeepStrictEqual(anchor.payload[key], value)),
+  );
+  // Top-level v1 keys are required. Fall back to a new full row if a future
+  // schema removes a key, or the changing fields dominate this snapshot.
+  const full = JSON.stringify(event.payload);
+  const patch = JSON.stringify(changes);
+  if (
+    Object.keys(anchor.payload).every((key) => Object.hasOwn(event.payload, key)) &&
+    byteLength(patch) * 4 < byteLength(full) * 3
+  ) {
+    return { base: anchor.sequence, payload: patch };
+  }
+  const match = await client.query<{ sequence: number }>(
+    `SELECT sequence FROM run_events WHERE run_id = $1 AND type = 'workflow_projection'
+       AND projection_base_sequence IS NULL AND payload = $2::jsonb LIMIT 1`,
+    [event.runId, full],
+  );
+  return match.rows[0] ? { base: match.rows[0].sequence, payload: "{}" } : null;
+}
+
+/** Keep the last preview for each call, including calls without a tool_start.
+ * Read only small metadata from a bounded, indexed suffix under the run lock. */
+async function compactToolUpdates(client: PoolClient, runId: string): Promise<void> {
+  const recent = await client.query<{
+    sequence: number; timestamp: string; tool_id: string; tool_name: string;
+  }>(
+    `SELECT sequence, timestamp, payload->>'toolCallId' AS tool_id, payload->>'toolName' AS tool_name
+     FROM run_events WHERE run_id = $1 AND type = 'tool_update' ORDER BY sequence DESC LIMIT 4096`,
+    [runId],
+  );
+  const seen = new Set<string>();
+  const sequences: number[] = [];
+  const sizes: number[] = [];
+  for (const row of recent.rows) {
+    if (!seen.has(row.tool_id)) {
+      seen.add(row.tool_id);
+      continue;
+    }
+    sequences.push(row.sequence);
+    sizes.push(byteLength(JSON.stringify({
+      protocolVersion: PROTOCOL_VERSION, runId, sequence: row.sequence, timestamp: row.timestamp,
+      type: "tool_update", payload: { toolCallId: row.tool_id, toolName: row.tool_name, partialResult: null },
+    })));
+  }
+  if (!sequences.length) return;
+  // The original hash remains the idempotency key, not a hash of the tombstone.
+  await client.query(
+    `UPDATE run_events e SET payload = jsonb_set(e.payload, '{partialResult}', 'null'::jsonb),
+                             size_bytes = compact.size_bytes
+     FROM unnest($2::integer[], $3::integer[]) AS compact(sequence, size_bytes)
+     WHERE e.run_id = $1 AND e.type = 'tool_update' AND e.sequence = compact.sequence`,
+    [runId, sequences, sizes],
+  );
+}
+
 export class EventsRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool, private readonly compactProjections = true) {}
 
   async appendInTransaction(
     client: PoolClient,
@@ -118,7 +187,7 @@ export class EventsRepository {
       throw new InvalidEventError("Event timestamp must be an ISO timestamp");
     }
     const serialized = JSON.stringify(event);
-    const sizeBytes = byteLength(serialized);
+    let sizeBytes = byteLength(serialized);
     if (sizeBytes > maxEventBytes) throw new EventTooLargeError(sizeBytes, maxEventBytes);
     const hash = eventHash(event);
 
@@ -131,7 +200,7 @@ export class EventsRepository {
 
     if (event.sequence <= run.latest_sequence) {
       const existing = await client.query<EventRow>(
-        "SELECT * FROM run_events WHERE run_id = $1 AND sequence = $2",
+        "SELECT * FROM run_event_history WHERE run_id = $1 AND sequence = $2",
         [runId, event.sequence],
       );
       const row = existing.rows[0];
@@ -149,11 +218,17 @@ export class EventsRepository {
       throw new SequenceGapError(runId, run.latest_sequence + 1, event.sequence);
     }
 
+    const patch = this.compactProjections && event.type === "workflow_projection"
+      ? await projectionPatch(client, event)
+      : null;
+    const payload = JSON.stringify(event.payload);
+    if (patch) sizeBytes += byteLength(patch.payload) - byteLength(payload);
     await client.query(
-      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [runId, event.sequence, event.type, event.timestamp, JSON.stringify(event.payload), sizeBytes, hash],
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash, projection_base_sequence)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [runId, event.sequence, event.type, event.timestamp, patch?.payload ?? payload, sizeBytes, hash, patch?.base ?? null],
     );
+    if (event.type === "run_finalized") await compactToolUpdates(client, runId);
     await client.query(
       "UPDATE runs SET latest_sequence = $2, updated_at = now() WHERE id = $1",
       [runId, event.sequence],
@@ -175,7 +250,7 @@ export class EventsRepository {
   ): Promise<EventPage> {
     const safeLimit = Math.max(1, limit);
     const eventsResult = await queryable.query<EventRow>(
-      `SELECT * FROM run_events
+      `SELECT * FROM run_event_history
        WHERE run_id = $1 AND sequence > $2
        ORDER BY sequence ASC
        LIMIT $3`,
@@ -225,9 +300,7 @@ export class EventsRepository {
     queryable: Queryable = this.pool,
   ): Promise<WorkflowProjectionSnapshot | null> {
     const result = await queryable.query<{ payload: unknown }>(
-      `SELECT payload FROM run_events
-       WHERE run_id = $1 AND type = 'workflow_projection'
-       ORDER BY sequence DESC LIMIT 1`,
+      "SELECT latest_workflow_projection AS payload FROM runs WHERE id = $1",
       [runId],
     );
     const payload = result.rows[0]?.payload;
@@ -242,7 +315,7 @@ export class EventsRepository {
     queryable: Queryable = this.pool,
   ): Promise<BridgeEvent[]> {
     const result = await queryable.query<EventRow>(
-      `SELECT * FROM run_events WHERE run_id = $1 ORDER BY sequence ASC LIMIT $2`,
+      `SELECT * FROM run_event_history WHERE run_id = $1 ORDER BY sequence ASC LIMIT $2`,
       [runId, limit],
     );
     return result.rows.map(storedRowToEvent);

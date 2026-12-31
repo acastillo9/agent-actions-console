@@ -192,6 +192,10 @@ describe("control plane production config fail-closed boundaries", () => {
     };
     const config = loadControlPlaneConfigFromEnv(baseEnv);
     expect(config.production).toBe(true);
+    expect(config.runProjectionCompactionEnabled).toBe(false);
+    expect(loadControlPlaneConfigFromEnv({
+      ...baseEnv, RUN_PROJECTION_COMPACTION_ENABLED: "true",
+    }).runProjectionCompactionEnabled).toBe(true);
     expect(config.allowedRepositories[0]).toEqual({
       owner: "acastillo9",
       name: "demo",
