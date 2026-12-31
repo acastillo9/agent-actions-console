@@ -8,7 +8,9 @@ set -euo pipefail
 # and dead loopback GitHub endpoints. Never touches production. The original
 # private artifact key ring is read only inside the disposable container for
 # decryption/key-rotation validation.
-# Usage: scripts/ops/restore-drill.sh [backup-generation-dir]
+# Usage:
+#   scripts/ops/restore-drill.sh [backup-generation-dir]
+#   scripts/ops/restore-drill.sh --from-offhost [YYYYMMDDTHHMMSSZ|archive-name]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
@@ -24,27 +26,84 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-BACKUP_DIR="${1:-}"
-if [ -z "$BACKUP_DIR" ]; then
-  BACKUP_DIR="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' 2>/dev/null | sort | tail -n 1)"
+DRILL_SOURCE="local"
+OFFHOST_GEN_ARG=""
+OFFHOST_BACKEND=""
+OFFHOST_ARCHIVE=""
+OFFHOST_SHA256=""
+BACKUP_DIR=""
+
+if [ "${1:-}" = "--from-offhost" ]; then
+  DRILL_SOURCE="offhost"
+  OFFHOST_GEN_ARG="${2:-}"
+  if [ "$#" -gt 2 ]; then
+    ac_log ERROR "restore-drill: unexpected extra arguments after --from-offhost"
+    exit 2
+  fi
+elif [ "$#" -gt 1 ]; then
+  ac_log ERROR "restore-drill: unexpected extra arguments"
+  exit 2
+else
+  BACKUP_DIR="${1:-}"
 fi
-if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
-  ac_log ERROR "restore-drill: no backup generation found"
-  exit 1
-fi
-BACKUP_DIR="$(cd "$BACKUP_DIR" && pwd)"
-GEN_NAME="$(basename "$BACKUP_DIR")"
 
 if [ ! -f "$ENV_FILE" ]; then
   ac_log ERROR "restore-drill: production env file is missing"
   exit 1
 fi
 
-# Verify the selected generation on the host before spinning up isolated resources.
-if ! "${SCRIPT_DIR}/verify-backup.sh" "$BACKUP_DIR" >>"$(ac_log_dir)/restore-drill.log" 2>&1; then
-  ac_log ERROR "restore-drill: backup verification failed"
-  exit 1
+WORK="$(mktemp -d "${STATE}/drill.XXXXXX")"
+chmod 700 "$WORK"
+BASE_COMPOSE="${WORK}/base-compose.yml"
+PROJECT=""
+cleanup_done="false"
+cleanup() {
+  if [ "$cleanup_done" = "true" ]; then return; fi
+  cleanup_done="true"
+  if [ -n "$PROJECT" ] && [ -f "${WORK}/compose.env" ] && [ -f "${BASE_COMPOSE}" ] && [ -f "${WORK}/override.yml" ]; then
+    docker compose -p "$PROJECT" --env-file "${WORK}/compose.env" \
+      -f "${BASE_COMPOSE}" -f "${WORK}/override.yml" \
+      down -v --remove-orphans --timeout 15 >/dev/null 2>&1 || true
+    docker rm -f $(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT}" 2>/dev/null) >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+if [ "$DRILL_SOURCE" = "offhost" ]; then
+  fetch_args=(--out-dir "${WORK}/offhost-extracted")
+  if [ -n "$OFFHOST_GEN_ARG" ]; then
+    fetch_args+=(--generation "$OFFHOST_GEN_ARG")
+  fi
+  if ! offhost_meta="$("${SCRIPT_DIR}/offhost-fetch.sh" "${fetch_args[@]}" 2>>"$(ac_log_dir)/restore-drill.log")"; then
+    ac_log ERROR "restore-drill: failed to fetch and verify off-host encrypted backup"
+    exit 1
+  fi
+  BACKUP_DIR="$(printf '%s' "$offhost_meta" | jq -r '.path // empty')"
+  OFFHOST_BACKEND="$(printf '%s' "$offhost_meta" | jq -r '.backend // empty')"
+  OFFHOST_ARCHIVE="$(printf '%s' "$offhost_meta" | jq -r '.archive // empty')"
+  OFFHOST_SHA256="$(printf '%s' "$offhost_meta" | jq -r '.sha256 // empty')"
+  if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
+    ac_log ERROR "restore-drill: off-host fetch returned invalid generation directory"
+    exit 1
+  fi
+else
+  if [ -z "$BACKUP_DIR" ]; then
+    BACKUP_DIR="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' 2>/dev/null | sort | tail -n 1)"
+  fi
+  if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
+    ac_log ERROR "restore-drill: no backup generation found"
+    exit 1
+  fi
+  # Verify the selected local generation on the host before spinning up isolated resources.
+  if ! "${SCRIPT_DIR}/verify-backup.sh" "$BACKUP_DIR" >>"$(ac_log_dir)/restore-drill.log" 2>&1; then
+    ac_log ERROR "restore-drill: backup verification failed"
+    exit 1
+  fi
 fi
+
+BACKUP_DIR="$(cd "$BACKUP_DIR" && pwd)"
+GEN_NAME="$(basename "$BACKUP_DIR")"
 
 manifest_get() {
   local key="$1"
@@ -68,9 +127,6 @@ PROD_RECEIPTS_BEFORE="$(ac_docker_compose exec -T postgres psql -U aac -d aac -A
 PROD_ACTIVE_RUNS_BEFORE="$(ac_docker_compose exec -T postgres psql -U aac -d aac -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*)::text FROM runs WHERE ended_at IS NULL;" | tr -d '[:space:]')"
 PROD_ACTIVE_WORK_BEFORE="$(ac_docker_compose exec -T postgres psql -U aac -d aac -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*)::text FROM work_items WHERE active;" | tr -d '[:space:]')"
 
-WORK="$(mktemp -d "${STATE}/drill.XXXXXX")"
-chmod 700 "$WORK"
-BASE_COMPOSE="${WORK}/base-compose.yml"
 if ! python3 - "$REPO_DIR" "$BASE_COMPOSE" <<'PY'
 import json
 import pathlib
@@ -184,23 +240,11 @@ drill_compose() {
     -f "${BASE_COMPOSE}" -f "${WORK}/override.yml" "${extra[@]}" "$@"
 }
 
-cleanup_done="false"
-cleanup() {
-  if [ "$cleanup_done" = "true" ]; then return; fi
-  cleanup_done="true"
-  docker compose -p "$PROJECT" --env-file "${WORK}/compose.env" \
-    -f "${BASE_COMPOSE}" -f "${WORK}/override.yml" \
-    down -v --remove-orphans --timeout 15 >/dev/null 2>&1 || true
-  docker rm -f $(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT}" 2>/dev/null) >/dev/null 2>&1 || true
-  rm -rf -- "$WORK" 2>/dev/null || true
-}
-trap cleanup EXIT
-
 DRILL_START_EPOCH="$(date -u +%s)"
 backup_age_minutes=$(( (DRILL_START_EPOCH - backup_epoch) / 60 ))
 if [ "$backup_age_minutes" -lt 0 ]; then backup_age_minutes=0; fi
 
-ac_log INFO "restore-drill: starting isolated project=${PROJECT} port=${DRILL_PORT} generation=${GEN_NAME}"
+ac_log INFO "restore-drill: starting isolated project=${PROJECT} port=${DRILL_PORT} generation=${GEN_NAME} source=${DRILL_SOURCE}"
 
 # 1. Start isolated PostgreSQL and restore the verified paired backup.
 if ! drill_compose up -d postgres >>"$(ac_log_dir)/restore-drill.log" 2>&1; then
@@ -470,6 +514,10 @@ end_epoch="$(date -u +%s)"
 total_seconds="$(( end_epoch - DRILL_START_EPOCH ))"
 ac_write_private_json "${STATE}/restore-drill-last-result.json" "$(jq -n \
   --arg timestamp "$(ac_timestamp)" \
+  --arg source "$DRILL_SOURCE" \
+  --arg offhostBackend "$OFFHOST_BACKEND" \
+  --arg offhostArchive "$OFFHOST_ARCHIVE" \
+  --arg offhostArchiveSha256 "$OFFHOST_SHA256" \
   --arg generation "$GEN_NAME" \
   --arg backupUtc "$backup_utc" \
   --argjson backupAgeAtStartMinutes "$backup_age_minutes" \
@@ -493,7 +541,7 @@ ac_write_private_json "${STATE}/restore-drill-last-result.json" "$(jq -n \
   --argjson portClosed "$( [ "$port_open" = "false" ] && printf true || printf false )" \
   --arg productionsHealth "$prod_health" \
   --arg productionReady "$prod_ready" \
-  '{timestamp:$timestamp,generation:$generation,backupUtc:$backupUtc,backupAgeAtStartMinutes:$backupAgeAtStartMinutes,restoreToReadySeconds:$restoreToReadySeconds,totalDrillSeconds:$totalDrillSeconds,rpoTargetHours:$rpoTargetHours,rtoTargetHours:$rtoTargetHours,schemaMax:$schemaMax,migrationCount:$migrationCount,counts:$counts,checkpointCount:$checkpointCount,checkpointArtifactCount:$checkpointArtifactCount,artifactDecryption:$artifactDecryption,keyRotation:$keyRotation,anonymousDenial:{runs:$anonRuns,audit:$anonAudit,metrics:$anonMetrics,runnerCheckpoint:$anonCheckpoint},cleanup:{containers:$clearedContainerCount,volumes:$clearedVolumeCount,portClosed:$portClosed},productionHealth:$productionsHealth,productionReady:$productionReady,status:"ok"}')"
+  '{timestamp:$timestamp,source:$source,generation:$generation,backupUtc:$backupUtc,backupAgeAtStartMinutes:$backupAgeAtStartMinutes,restoreToReadySeconds:$restoreToReadySeconds,totalDrillSeconds:$totalDrillSeconds,rpoTargetHours:$rpoTargetHours,rtoTargetHours:$rtoTargetHours,schemaMax:$schemaMax,migrationCount:$migrationCount,counts:$counts,checkpointCount:$checkpointCount,checkpointArtifactCount:$checkpointArtifactCount,artifactDecryption:$artifactDecryption,keyRotation:$keyRotation,anonymousDenial:{runs:$anonRuns,audit:$anonAudit,metrics:$anonMetrics,runnerCheckpoint:$anonCheckpoint},cleanup:{containers:$clearedContainerCount,volumes:$clearedVolumeCount,portClosed:$portClosed},productionHealth:$productionsHealth,productionReady:$productionReady,status:"ok"} + (if $source == "offhost" then {offhostBackend:$offhostBackend,offhostArchive:$offhostArchive,offhostArchiveSha256:$offhostArchiveSha256} else {} end)')"
 
-ac_log INFO "restore-drill: succeeded generation=${GEN_NAME} restoreToReadySeconds=${restore_to_ready_seconds} backupAgeMinutes=${backup_age_minutes} artifactsVerified=$(printf '%s' "$artifact_pre_json" | jq -r '.verified')"
+ac_log INFO "restore-drill: succeeded source=${DRILL_SOURCE} generation=${GEN_NAME} restoreToReadySeconds=${restore_to_ready_seconds} backupAgeMinutes=${backup_age_minutes} artifactsVerified=$(printf '%s' "$artifact_pre_json" | jq -r '.verified')"
 printf '%s\n' "$(jq -c . "${STATE}/restore-drill-last-result.json")"

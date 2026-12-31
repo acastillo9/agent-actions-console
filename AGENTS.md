@@ -61,14 +61,17 @@ non-production local/test mode keeps shared tokens for fixtures only (production
   `deploy/docker-compose.proxy.example.yml`, `deploy/Caddyfile.ingress`,
   `deploy/cloudflare-tunnel.example.yml`, `deploy/env.production.example`,
   `deploy/ops.env.example`, `deploy/systemd/user/agent-actions-console-*.{service,timer}`,
-  `scripts/ops/{backup,verify-backup,offhost-copy,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units,deploy,deploy-trigger}.sh`
+  `scripts/ops/{backup,verify-backup,offhost-copy,offhost-fetch,scheduled-backup,scheduled-retention,monitor,alert,restore,restore-drill,install-user-units,deploy,deploy-trigger}.sh`
+  and `scripts/ops/s3-sigv4.py`
   — reference containerized single-node deployment, direct-TLS and loopback console-ingress
-  templates, env/ops templates, single backup/retention/monitor user timers, content-free alerts,
-  guarded restore, and disposable restore/key-rotation drill scripts. On the shared-proxy
-  production host, base Compose Caddy is not started; use `--env-file .env.production` with both
-  `-f docker-compose.yml -f docker-compose.proxy.yml` and explicit services. Phase 5 evidence is
-  `docs/verification/phase-5.md`; runtime off-host copy and real external alert delivery are
-  owner-deferred local-only interim items (BLOCKED, follow-up 2027-01-10) pending follow-up.
+  templates, env/ops templates, single backup/retention/monitor user timers (all with `OnFailure`),
+  S3-compatible (R2/B2) and SSH encrypted off-host copy/fetch, content-free alerts + recovery,
+  guarded restore, and disposable local/`--from-offhost` restore/key-rotation drill scripts. On the
+  shared-proxy production host, base Compose Caddy is not started; use `--env-file .env.production`
+  with both `-f docker-compose.yml -f docker-compose.proxy.yml` and explicit services. Phase 5
+  evidence and cutover runbooks are in `docs/verification/phase-5.md` and
+  `docs/deployment/backup-and-retention.md` (host `ops.env` cutover closes the two Phase 5 BLOCKED
+  criteria).
 - `tests/fixtures/` — executable fake Pi (`fake-pi.ts` with session JSONL + hostile/safe-boundary
   scenarios), disposable target repo, dialog extension, local fake GitHub API/JWKS/App server
   (`fake-github.ts`), control-plane/Phase 3 e2e fixtures (`fake-pi.ts` has `factory*` scenario

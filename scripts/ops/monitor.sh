@@ -478,25 +478,37 @@ if [ "${#FAILED_ALERTS[@]}" -gt 0 ]; then
     "${SCRIPT_DIR}/alert.sh" send "$severity" "$check" "$message" >/dev/null 2>&1 || true
   done
 fi
-if [ "${AAC_ALERT_RECOVERY_ENABLED:-true}" = "true" ] && [ "${#OK_CHECKS[@]}" -gt 0 ]; then
-  for check in "${OK_CHECKS[@]}"; do
-    "${SCRIPT_DIR}/alert.sh" recovery "$check" "Check recovered." >/dev/null 2>&1 || true
-  done
+RECOVERY_CHECKS=()
+if [ "${#OK_CHECKS[@]}" -gt 0 ]; then
+  RECOVERY_CHECKS+=("${OK_CHECKS[@]}")
 fi
+RECOVERY_CHECKS+=("monitor-internal-error")
+if [ "${#FAILED_ALERTS[@]}" -eq 0 ]; then
+  RECOVERY_CHECKS+=("systemd-failure")
+fi
+for check in "${RECOVERY_CHECKS[@]}"; do
+  "${SCRIPT_DIR}/alert.sh" recovery "$check" "Check recovered." >/dev/null 2>&1 || true
+done
 
 failed_count="${#FAILED_ALERTS[@]}"
 ok_bool="true"
 if [ "$failed_count" -gt 0 ]; then ok_bool="false"; fi
+offhost_backend="none"
+if [ "${AAC_OFFHOST_ENABLED:-false}" = "true" ]; then
+  offhost_backend="${AAC_OFFHOST_BACKEND:-ssh}"
+fi
 checks_json="$(jq -s '.' "$CHECKS_JSONL")"
 ac_write_private_json "${STATE}/monitor-last-run.json" "$(jq -n \
   --arg timestamp "$(ac_timestamp)" \
   --argjson ok "$ok_bool" \
   --argjson failedCount "$failed_count" \
   --arg offhostEnabled "${AAC_OFFHOST_ENABLED:-false}" \
+  --arg offhostBackend "$offhost_backend" \
+  --arg alertEnabled "${AAC_ALERT_ENABLED:-false}" \
   --arg jiraEnabled "$JIRA_ENABLED" \
   --arg publishingEnabled "$PUBLISHING_ENABLED" \
   --argjson checks "$checks_json" \
-  '{timestamp:$timestamp,ok:$ok,failedCount:$failedCount,offhostEnabled:$offhostEnabled,jiraEnabled:$jiraEnabled,publishingEnabled:$publishingEnabled,checks:$checks}')"
+  '{timestamp:$timestamp,ok:$ok,failedCount:$failedCount,offhostEnabled:$offhostEnabled,offhostBackend:$offhostBackend,alertEnabled:$alertEnabled,jiraEnabled:$jiraEnabled,publishingEnabled:$publishingEnabled,checks:$checks}')"
 
 ac_log INFO "monitor: completed failedCount=${failed_count} checks=${#OK_CHECKS[@]}"
 trap - EXIT

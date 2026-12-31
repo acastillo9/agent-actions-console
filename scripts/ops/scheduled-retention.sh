@@ -174,4 +174,5 @@ rm -f "${STATE}/retention-last-failure.json" 2>/dev/null || true
 rm -f -- "$out_file" "$err_file"
 trap - EXIT
 trap - ERR
+"${SCRIPT_DIR}/alert.sh" recovery "retention-failed" "Daily retention cleanup succeeded." >/dev/null 2>&1 || true
 ac_log INFO "scheduled-retention: succeeded deletedRuns=${deleted_runs} deletedAuditRecords=${deleted_audit} deletedWorkItems=${deleted_work} activeRunsPreserved=${active_runs_before} activeWorkItemsPreserved=${active_work_before} appendOnlyVerified=${append_only_verified} durationSeconds=${duration}"

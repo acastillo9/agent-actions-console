@@ -25,6 +25,7 @@ export default defineConfig({
       "apps/web/src/**/*.test.{ts,tsx}",
       "apps/control-plane/test/**/*.test.ts",
       "tests/static/**/*.test.ts",
+      "tests/ops/**/*.test.ts",
     ],
     exclude: ["tests/integration/**", "apps/web/e2e/**", "**/node_modules/**", "**/dist/**"],
     maxWorkers: 4,

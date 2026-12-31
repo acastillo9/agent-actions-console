@@ -348,11 +348,15 @@ flowchart LR
   logs. The artifact encryption key ring is owner-attested in an external secret manager separately
   from backups and retained as active/previous keys for the full artifact retention window.
   Off-host copy encrypts each verified generation (GPG AES-256, passphrase file separate from
-  backups and vaulted) and sends it over key-only SSH with remote checksum verification and scoped
-  retention; this is currently disabled for an owner-accepted local-only interim (exit criterion
-  BLOCKED, follow-up target 2027-01-10). Alert payloads contain fixed check IDs/counts/ages/codes
-  only—no issue/objective/session/actor/credential content; external notifier delivery is likewise
-  owner-deferred local-only interim (BLOCKED) while sanitized local alerts/journal remain active.
+  backups and vaulted) and uploads it with remote SHA-256 manifest/read-back verification and
+  scoped retention over either S3-compatible object storage (Cloudflare R2 / Backblaze B2 via
+  zero-dependency `scripts/ops/s3-sigv4.py` with mode-`0600` credentials) or key-only SSH;
+  `scripts/ops/restore-drill.sh --from-offhost` validates off-host fetch, SHA-256 verification,
+  decryption, safe tar extraction, and isolated restore. Alert payloads contain fixed check
+  IDs/counts/ages/codes only—no issue/objective/session/actor/credential content, with
+  defense-in-depth redaction, optional mode-`0600` Bearer auth via private curl config, job
+  recovery notifications, and systemd `OnFailure` across all three timer units. Both remain
+  disabled by default in `ops.env.example` until host cutover.
   Restore and key-rotation validation use isolated disposable projects with separate volumes,
   credentials, loopback-only ports, dummy GitHub credentials/dead loopback endpoints, and Jira/
   publishing disabled; production restore is separately approval-gated and never automatic.

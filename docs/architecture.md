@@ -727,12 +727,14 @@ deploy/systemd/user/        single backup/retention/monitor timers + alert-on-fa
 scripts/ops/backup.sh       pg_dump + encrypted artifact volume paired backup (atomic/verified manifest)
 scripts/ops/verify-backup.sh  private modes, manifest hashes, pg_restore TOC, artifact archive checks
 scripts/ops/scheduled-backup.sh  one daily paired backup + optional encrypted off-host copy + prune + alert
-scripts/ops/offhost-copy.sh encrypted archive copy/checksum/remote-retention via SSH (configurable)
+scripts/ops/offhost-copy.sh encrypted archive copy/checksum/remote-retention via S3 (R2/B2) or SSH
+scripts/ops/offhost-fetch.sh  off-host encrypted archive fetch, SHA-256 verify, GPG decrypt, safe extract
+scripts/ops/s3-sigv4.py     zero-dependency Python 3 stdlib AWS SigV4 S3 client (mode-0600 creds)
 scripts/ops/scheduled-retention.sh  bounded --retention-cleanup with JSON/cutoff/audit/active checks
 scripts/ops/monitor.sh      content-free health/drift/storage/backup/dispatch/publication/Jira/auth monitor
 scripts/ops/alert.sh        content-free local/webhook/ntfy/slack/discord alerts with cooldown/recovery
 scripts/ops/restore.sh      guarded live restore using host overlay/console-only services; never a drill
-scripts/ops/restore-drill.sh  isolated disposable restore + artifact decrypt + key-rotation drill
+scripts/ops/restore-drill.sh  isolated disposable restore (local or --from-offhost) + artifact decrypt + key-rotation drill
 scripts/ops/install-user-units.sh  installs console-only user timers, checks no duplicate cron, baseline
 apps/web/                   React dashboard: RunList/NewRun/RunDetail, HTTP history client, socket,
                             reducer, RunResult, CheckpointCard, Phase 3 workflow components,

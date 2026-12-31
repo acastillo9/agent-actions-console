@@ -1,5 +1,6 @@
 [Unit]
 Description=Agent Actions Console content-free operations monitor
+OnFailure=agent-actions-console-alert.service
 
 [Service]
 Type=oneshot
