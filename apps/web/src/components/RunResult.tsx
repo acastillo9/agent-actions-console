@@ -19,6 +19,7 @@ import {
   Square,
   XCircle,
 } from "./Icons";
+import { publicationEvidence, safeHttpsUrl } from "./publicationEvidence";
 
 export interface RunResultProps {
   result: (RunFinalizedPayload & { timestamp?: string }) | null;
@@ -33,15 +34,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-function safeHttpsUrl(url: string): boolean {
-  if (!url.startsWith("https://")) return false;
-  for (const char of url) {
-    const code = char.charCodeAt(0);
-    if (code <= 0x20 || code === 0x7f) return false;
-  }
-  return true;
 }
 
 function resolveOutcomeTone(status: string): OutcomeTone {
@@ -199,8 +191,8 @@ export function RunResult({
 
   const resolvedStatus = result?.status ?? status;
   const outcomeTone = resolveOutcomeTone(resolvedStatus);
-  const verified = result?.pullRequest?.verified === true || result?.publicationReceipt != null;
   const receipt = publication?.receipt ?? result?.publicationReceipt ?? null;
+  const { branch, commit, prUrl, verified } = publicationEvidence(result, receipt);
 
   return (
     <section
@@ -241,13 +233,13 @@ export function RunResult({
           ) : null}
 
           <div className="result-git-chips">
-            {result.branch ? (
+            {branch ? (
               <div className="result-git-chip" data-testid="result-branch">
                 <GitBranch size={13} className="result-chip-icon" />
                 <span className="result-chip-label">Branch</span>
-                <code className="result-chip-code">{result.branch}</code>
+                <code className="result-chip-code">{branch}</code>
                 <CopyButton
-                  value={result.branch}
+                  value={branch}
                   label="Copy result branch"
                   testId="copy-result-branch"
                 />
@@ -258,13 +250,13 @@ export function RunResult({
               </p>
             )}
 
-            {result.commit ? (
+            {commit ? (
               <div className="result-git-chip" data-testid="result-commit">
                 <GitCommit size={13} className="result-chip-icon" />
                 <span className="result-chip-label">Commit</span>
-                <code className="result-chip-code">{result.commit}</code>
+                <code className="result-chip-code">{commit}</code>
                 <CopyButton
-                  value={result.commit}
+                  value={commit}
                   label="Copy result commit"
                   testId="copy-result-commit"
                 />
@@ -272,7 +264,7 @@ export function RunResult({
             ) : null}
           </div>
 
-          {result.pullRequest ? (
+          {prUrl ? (
             <div
               className={`result-pr-row ${verified ? "result-pr-row-verified" : "result-pr-row-reported"}`}
               data-testid="result-pr"
@@ -296,7 +288,7 @@ export function RunResult({
                 </span>
               </div>
               <div className="result-pr-url-wrap">
-                <SafeResultLink url={result.pullRequest.url} testId="result-pr-url" />
+                <SafeResultLink url={prUrl} testId="result-pr-url" />
               </div>
             </div>
           ) : (

@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CompanionApprovalResultDetailsSchema } from "@agent-actions-console/protocol";
+import { CompanionApprovalResultDetailsSchema, FACTORY_FINISH_CHECK_TITLE } from "@agent-actions-console/protocol";
 import extension, { createApprovalState } from "../src/index.js";
 import { ArgumentError } from "../src/validation.js";
 import { createFakePi, mockContext } from "./helpers.js";
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 
 function setup() {
   const fake = createFakePi();
@@ -22,6 +25,40 @@ const baseArgs = {
 };
 
 describe("request_superpowers_approval tool", () => {
+  it("returns the missing factory reports to the agent before opening a human finish dialog", async () => {
+    vi.stubEnv("RUN_SUPERVISION_POLICY", "factory_v1");
+    const fake = setup();
+    const ctx = mockContext();
+    const finish = { ...baseArgs, kind: "finish", summary: "Choose finish",
+      choices: [{ label: "Keep branch (no push)", approved: false }] };
+    ctx.ui.input.mockResolvedValueOnce("missing:execution,review,verification");
+    const blocked = await fake.callTool("request_superpowers_approval", finish, ctx);
+    expect(ctx.ui.input).toHaveBeenCalledWith(
+      FACTORY_FINISH_CHECK_TITLE, "call-1", expect.objectContaining({ timeout: 5_000 }),
+    );
+    expect(ctx.ui.select).not.toHaveBeenCalled();
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    expect(blocked.details).toMatchObject({ approval: { approved: false, outcome: "error" } });
+    expect(blocked.content[0]?.text).toContain('report_superpowers_phase({"phase":"execution","status":"completed"})');
+    expect(blocked.content[0]?.text).toContain('report_superpowers_phase({"phase":"review","status":"completed"})');
+    expect(blocked.content[0]?.text).toContain("report_verification");
+
+    for (const response of [undefined, "Approve", "missing:invalid"]) {
+      ctx.ui.input.mockResolvedValueOnce(response);
+      const invalid = await fake.callTool("request_superpowers_approval", finish, ctx);
+      expect(invalid.details).toMatchObject({ approval: { approved: false } });
+      expect(ctx.ui.select).not.toHaveBeenCalled();
+    }
+
+    ctx.ui.input.mockResolvedValueOnce("ready");
+    ctx.ui.select.mockResolvedValueOnce("Keep branch (no push)");
+    const answered = await fake.callTool("request_superpowers_approval", finish, ctx);
+    expect(ctx.ui.select).toHaveBeenCalledTimes(1);
+    expect(answered.details).toMatchObject({ approval: { approved: false, outcome: "answered" } });
+    await fake.callTool("request_superpowers_approval", baseArgs, ctx);
+    expect(ctx.ui.input).toHaveBeenCalledTimes(5);
+  });
+
   it("validates arguments, choices, dialogs, and timeout bounds", async () => {
     const fake = setup();
     const ctx = mockContext();

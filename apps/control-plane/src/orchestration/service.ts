@@ -5,6 +5,8 @@ import {
   RELAY_LIMITS,
   deriveFactoryPolicyEvidenceFromProjection,
   evaluateFactoryPolicy,
+  factoryGatesFromEvidence,
+  missingFactoryPrerequisites,
   type BridgeEvent,
   type BrowserCommand,
   type FactoryApprovalRecord,
@@ -1050,15 +1052,8 @@ export class OrchestrationService {
               ? "skipped_resume"
               : "pending";
     const gates: FactoryGateState = {
+      ...factoryGatesFromEvidence(evidence),
       bootstrap: bootstrapGate,
-      designApproval: evidence.designApproval,
-      planApproval: evidence.planApproval,
-      execution: evidence.execution,
-      review: evidence.review,
-      verification: evidence.verification.state,
-      finish: evidence.finish,
-      finishOption: evidence.finishOption,
-      publication: evidence.publication,
     };
 
     let factoryState: FactoryState = "active";
@@ -1098,12 +1093,7 @@ export class OrchestrationService {
         (approval) => approval.status === "pending",
       );
       const pendingDialog = (latestState?.pendingDialogIds.length ?? 0) > 0;
-      const nonFinishReady =
-        gates.designApproval === "approved" &&
-        gates.planApproval === "approved" &&
-        gates.execution === "completed" &&
-        gates.review === "completed" &&
-        (gates.verification === "passed" || gates.verification === "exception");
+      const nonFinishReady = missingFactoryPrerequisites(gates).length === 0;
       if (pendingApproval) {
         factoryState = "waiting_for_approval";
         reason = "approval_pending";

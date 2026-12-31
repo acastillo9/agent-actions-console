@@ -945,6 +945,7 @@ function runFactoryScenario(message: string): void {
   };
   activeRun = run;
   const skip = (token: string): boolean => message.includes(token);
+  const retryFinish = skip("factory:retry-finish");
   const finishWith = (text: string): void => {
     emitDelta(text);
     run.assistantText += text;
@@ -970,6 +971,19 @@ function runFactoryScenario(message: string): void {
         choices,
       },
     });
+    if (kind === "finish" && process.env.RUN_SUPERVISION_POLICY === "factory_v1") {
+      const check = await requestDialog({
+        method: "input", title: "superpowers-dashboard:finish-check:v1", placeholder: toolCallId, timeout: 5_000,
+      }, 5_000);
+      if (check.value !== "ready") {
+        emit({
+          type: "tool_execution_end", toolCallId, toolName: "request_superpowers_approval",
+          result: { content: [{ type: "text", text: `Finish blocked: ${check.value ?? "unavailable"}` }] },
+          isError: true,
+        });
+        return { response: check, value: null };
+      }
+    }
     const response = await requestDialog(
       {
         method: "select",
@@ -1021,7 +1035,7 @@ function runFactoryScenario(message: string): void {
   void (async () => {
     const designPath = "docs/superpowers/specs/2026-12-20-factory-design.md";
     const planPath = "docs/superpowers/plans/2026-12-20-factory-plan.md";
-    if (!skip("factory:no-design")) {
+    if (!retryFinish && !skip("factory:no-design")) {
       reportPhaseTool("tc-factory-phase-design", {
         phase: "design_review",
         status: "active",
@@ -1039,7 +1053,7 @@ function runFactoryScenario(message: string): void {
         { artifactPath: designPath },
       );
     }
-    if (!skip("factory:no-plan")) {
+    if (!retryFinish && !skip("factory:no-plan")) {
       reportPhaseTool("tc-factory-phase-plan", {
         phase: "plan_review",
         status: "active",
@@ -1057,22 +1071,24 @@ function runFactoryScenario(message: string): void {
         { artifactPath: planPath },
       );
     }
-    if (!skip("factory:no-execution")) {
-      reportPhaseTool("tc-factory-phase-exec", {
+    if (skip("factory:active-execution")) {
+      reportPhaseTool("tc-factory-phase-exec", { phase: "execution", status: "active", summary: "Started execution" });
+    } else if ((!retryFinish && !skip("factory:no-execution")) || skip("factory:complete-execution")) {
+      reportPhaseTool(retryFinish ? "tc-factory-phase-exec-retry" : "tc-factory-phase-exec", {
         phase: "execution",
         status: "completed",
         summary: "Execution completed inline",
         artifactPath: planPath,
       });
     }
-    if (!skip("factory:no-review")) {
+    if (!retryFinish && !skip("factory:no-review")) {
       reportPhaseTool("tc-factory-phase-review", {
         phase: "review",
         status: "completed",
         summary: "Review completed",
       });
     }
-    if (!skip("factory:no-verification")) {
+    if (!retryFinish && !skip("factory:no-verification")) {
       if (skip("factory:retry-verification")) {
         emitToolStartEnd("tc-first-test", "bash", { command: "pnpm test" }, {}, true);
         const command = "TEST_DATABASE_URL=postgres://fixture:db-retry-canary@localhost/test pnpm test";
@@ -1159,7 +1175,7 @@ function runFactoryScenario(message: string): void {
         });
       } else {
         await requestApproval(
-          "tc-factory-finish",
+          retryFinish ? "tc-factory-finish-retry" : "tc-factory-finish",
           "finish",
           "Approve finish action",
           finishChoices,
@@ -1167,7 +1183,12 @@ function runFactoryScenario(message: string): void {
         );
       }
     }
-    reportPhaseTool("tc-factory-phase-complete", {
+    if (skip("factory:late-failure")) {
+      reportVerificationTool("tc-factory-late-failure", {
+        command: "node --test late.test.mjs", outcome: "failed", evidence: "Failure after the finish decision",
+      });
+    }
+    reportPhaseTool(retryFinish ? "tc-factory-phase-complete-retry" : "tc-factory-phase-complete", {
       phase: "complete",
       status: "completed",
       summary: "Factory scenario finished",

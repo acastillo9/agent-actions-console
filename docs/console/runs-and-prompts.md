@@ -55,7 +55,11 @@ item is bounded in size.
 ## Shutting down and finishing
 
 The shutdown button is labelled **Shutdown bridge** locally and **Finish run** in the control
-plane. It requests a normal shutdown lifecycle:
+plane. On a factory run with missing requirements, the warning lists what remains. Choose
+**Keep working** to continue the session. **Finish anyway** requests shutdown; the run can still
+fail its final checks. A verified PR satisfies only the publication requirement.
+
+Normal shutdown follows these steps:
 
 1. New prompts are rejected.
 2. Pi stdin is closed.

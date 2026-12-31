@@ -11,6 +11,7 @@ import {
   normalizeVerificationCommand,
   type ApprovalChoice,
   type ApprovalReportRecord,
+  type FactoryGateName,
   type PhaseReportRecord,
   type TasksReportRecord,
   type TodoTaskItem,
@@ -41,6 +42,7 @@ export type PendingCompanionCall =
       toolCallId: string;
       args: ReturnType<typeof CompanionApprovalToolArgsSchema.parse>;
       pendingReport: ApprovalReportRecord;
+      missingPrerequisites?: FactoryGateName[];
     }
   | {
       tool: "report_verification";
@@ -245,6 +247,8 @@ export function parseCompanionToolEnd(
     return parsed;
   }
 
+  // A blocked readiness check never opened a human approval request.
+  if (pending.missingPrerequisites?.length) return null;
   if (isError) return approvalBase(pending);
   const details = CompanionApprovalResultDetailsSchema.safeParse(extractDetails(result));
   if (!details.success) return approvalBase(pending);

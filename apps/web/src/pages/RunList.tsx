@@ -28,6 +28,7 @@ import {
   XCircle,
 } from "../components/Icons";
 import { NewRun } from "../components/NewRun";
+import { safeHttpsUrl } from "../components/publicationEvidence";
 
 export interface RunListProps {
   onOpen: (runId: string) => void;
@@ -41,10 +42,6 @@ type RunAccent = "active" | "attention" | "success" | "danger" | "paused" | "neu
 
 function shortSha(sha: string): string {
   return sha.length > 12 ? sha.slice(0, 12) : sha;
-}
-
-function isSafeHttpsUrl(url: string): boolean {
-  return url.startsWith("https://");
 }
 
 function formatTimestamp(iso: string): string {
@@ -87,7 +84,7 @@ function isActiveRun(run: RunSummary): boolean {
 }
 
 function isCompletedRun(run: RunSummary): boolean {
-  return run.status === "completed" || Boolean(run.jiraSync?.verifiedPublication);
+  return run.status === "completed";
 }
 
 function isPausedRun(run: RunSummary): boolean {
@@ -503,7 +500,7 @@ export function RunList({
             onClick={() => toggleKpiFilter("completed")}
           >
             <span className="kpi-card-top">
-              <span className="kpi-label">Completed / Verified PR</span>
+              <span className="kpi-label">Completed runs</span>
               <span className="kpi-icon">
                 <CheckCircle size={15} />
               </span>
@@ -511,8 +508,8 @@ export function RunList({
             <span className="kpi-value tabular-nums">{metrics.completed}</span>
             <span className="kpi-sub">
               {metrics.verifiedPr > 0
-                ? `${metrics.verifiedPr} verified ${metrics.verifiedPr === 1 ? "PR" : "PRs"}`
-                : "Completed runs"}
+                ? `${metrics.verifiedPr} verified ${metrics.verifiedPr === 1 ? "PR" : "PRs"} across Jira runs`
+                : "No verified Jira-linked PRs"}
             </span>
           </button>
 
@@ -827,7 +824,7 @@ export function RunList({
                               <span className="run-footer-item" data-testid="run-item-source">
                                 <Ticket size={13} />
                                 <span>Jira:</span>
-                                {isSafeHttpsUrl(run.source.issueUrl) ? (
+                                {safeHttpsUrl(run.source.issueUrl) ? (
                                   <a
                                     href={run.source.issueUrl}
                                     target="_blank"
@@ -858,7 +855,7 @@ export function RunList({
                                 <span>
                                   Verified PR #{run.jiraSync.verifiedPublication.prNumber}:
                                 </span>
-                                {isSafeHttpsUrl(run.jiraSync.verifiedPublication.prUrl) ? (
+                                {safeHttpsUrl(run.jiraSync.verifiedPublication.prUrl) ? (
                                   <a
                                     href={run.jiraSync.verifiedPublication.prUrl}
                                     target="_blank"

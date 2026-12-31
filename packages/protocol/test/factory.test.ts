@@ -5,7 +5,10 @@ import {
   deriveFactoryPolicyEvidence,
   deriveFactoryPolicyEvidenceFromProjection,
   evaluateFactoryCompletion,
+  evaluateFactoryGates,
   evaluateFactoryPolicy,
+  factoryGatesFromEvidence,
+  missingFactoryPrerequisites,
   type BridgeEvent,
   type VerificationReportRecord,
   type WorkflowProjectionSnapshot,
@@ -261,6 +264,39 @@ function minimalProjection(
 }
 
 describe("factory_v1 policy evaluation", () => {
+  it("checks the same prerequisites before a finish request and at shutdown", () => {
+    const events = successEvents().filter(
+      (event) => event.type !== "workflow_report" || event.payload.reportType !== "approval" ||
+        event.payload.approvalKind !== "finish",
+    );
+    const gates = factoryGatesFromEvidence(deriveFactoryPolicyEvidence(events, { startMode: "automatic" }));
+    expect(missingFactoryPrerequisites(gates)).toEqual([]);
+    expect(evaluateFactoryGates(gates).unmetGates).toEqual(["finish"]);
+    const approved = { ...gates, finish: "approved", finishOption: "push_pr", publication: "pending" } as const;
+    expect(missingFactoryPrerequisites(approved)).toEqual([]);
+    expect(evaluateFactoryGates(approved, { requirePublicationForPushPr: true }).unmetGates).toEqual(["publication"]);
+    expect(missingFactoryPrerequisites({ ...gates, verification: "exception" })).toEqual([]);
+    expect(missingFactoryPrerequisites({ ...gates, verification: "failed" })).toEqual(["verification"]);
+    expect(missingFactoryPrerequisites({ ...gates, bootstrap: "pending", designApproval: "none",
+      planApproval: "not_approved", execution: "pending", review: "none", verification: "none" }))
+      .toEqual(["bootstrap", "design_approval", "plan_approval", "execution", "review", "verification"]);
+  });
+
+  it("keeps execution open even when review, overall completion and publication are recorded", () => {
+    const events = successEvents();
+    for (const phase of ["execution", "complete"] as const) {
+      events.push(ev(events.length + 1, "workflow_report", {
+        reportType: "phase", source: "reported", toolCallId: `tc-${phase}`,
+        phase, phaseStatus: phase === "execution" ? "active" : "completed", summary: null,
+      }));
+    }
+    const evidence = deriveFactoryPolicyEvidence(events, { publication: "verified" });
+    const gates = factoryGatesFromEvidence(evidence);
+    expect(missingFactoryPrerequisites(gates)).toEqual(["execution"]);
+    expect(evaluateFactoryGates(gates).unmetGates).toEqual(["execution"]);
+    expect(evaluateFactoryGates(gates)).toEqual(evaluateFactoryPolicy(evidence, { requirePublicationForPushPr: true }));
+  });
+
   it("accepts a complete automatic factory run with push_pr or keep_branch finish", () => {
     const push = evaluateFactoryCompletion(successEvents(), { startMode: "automatic" });
     expect(push).toMatchObject({

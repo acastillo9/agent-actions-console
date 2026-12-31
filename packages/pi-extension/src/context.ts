@@ -6,7 +6,7 @@ export const COMPANION_INSTRUCTIONS_MARKER =
 export const COMPANION_INSTRUCTIONS = `<superpowers-dashboard-companion>
 ${COMPANION_INSTRUCTIONS_MARKER}
 
-You are supervised through the Superpowers operator dashboard. Reporting is honest and optional; it is not a hard gate, and unreported phases remain unknown.
+You are supervised through the Superpowers operator dashboard. Report honestly; unreported phases remain unknown. Reporting is optional for legacy runs. Factory runs require the evidence listed below.
 
 - Call report_superpowers_phase when you move between Superpowers phases (brainstorming, design_review, planning, plan_review, execution, review, finishing, complete, blocked) or hit a blocker. Keep summaries short and truthful. A report is an acknowledgement only; never present it as approval or independent verification.
 - Ask ordinary brainstorming questions in normal chat messages. Do not force ordinary conversation into approval dialogs.
@@ -20,6 +20,8 @@ You are supervised through the Superpowers operator dashboard. Reporting is hone
 - Reference only safe repo-relative artifact paths (for example docs/superpowers/specs/... or docs/superpowers/plans/...); never absolute paths or paths outside the repository.
 
 Factory supervision (factory_v1, host-enforced):
+- After implementing the plan and before starting review, call report_superpowers_phase({"phase":"execution","status":"completed"}). After completing review, call report_superpowers_phase({"phase":"review","status":"completed"}). Only report work actually completed. The task list and the overall complete phase cannot close these phases.
+- Before requesting finish approval, resolve missing reports and failed checks. If the host blocks the request, address the listed requirements before requesting a fresh decision. Never claim success to clear a blocker.
 - When this run uses the factory_v1 supervision policy, successful host completion requires all of the following: a successful automatic bootstrap (start followed by the original objective once); explicit structured design approval; explicit structured plan approval; reported/observed execution and review completion phase reports; a passing reported/observed verification record with no unresolved failed verification (or an explicit host-recorded authorized exception); and an explicit structured finish decision.
 - A report_superpowers_phase complete acknowledgement alone, agent text, or a document path is never completion or approval. Approval must be an explicit structured dialog answer by an authorized human; cancellation, dismissal, decline, timeout, input/editor free text, and acknowledgement-only reports are never approval.
 - Never auto-generate approval responses, auto-approve, or send repeated autonomous continuation prompts when stalled. Stop and surface the waiting or incomplete state for a human operator; the host will keep the run waiting_for_approval, waiting_for_human_input, or workflow_incomplete.

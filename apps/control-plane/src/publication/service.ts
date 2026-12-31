@@ -6,10 +6,13 @@ import {
   PublicationCandidateSchema,
   PublicationFailureSchema,
   PublicationRunnerFailureSchema,
+  deriveFactoryPolicyEvidenceFromProjection,
+  factoryGatesFromEvidence,
   inferFinishOptionIdFromChoice,
   isProtectedPublicationBranch,
   isProtectedPublicationPath,
   isValidPublicationBranchName,
+  missingFactoryPrerequisites,
   normalizePublicationBaseRef,
   publicationBaseBranchName,
   publicationCandidateCanonicalString,
@@ -543,6 +546,35 @@ export class PublicationService {
     throw publicationError("internal_error", "Publication candidate was not created");
   }
 
+  private async checkFinishPrerequisites(
+    runId: string,
+    db: Queryable = this.deps.pool,
+  ): Promise<PublicationFailure | null> {
+    const record = await this.deps.orchestrationRepo.snapshot(runId, db);
+    if (record?.supervisionPolicy !== "factory_v1") {
+      return { code: "workflow_incomplete", message: "Factory policy unavailable", retryable: false };
+    }
+    // Read fresh evidence even if the dialog was rendered earlier. Only the
+    // control plane's durable decisions can satisfy design and plan approval.
+    const projection = await this.deps.events.latestWorkflowProjection(runId, db);
+    const evidence = deriveFactoryPolicyEvidenceFromProjection(
+      projection && { ...projection, approvals: [] },
+      {
+        startMode: record.startMode,
+        bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+        durableApprovals: record.approvals,
+        verificationException: record.verificationException !== null,
+      },
+    );
+    const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence));
+    if (!missing.length) return null;
+    return {
+      code: "workflow_incomplete",
+      message: `Finish blocked. Missing: ${missing.join(", ")}. Resolve these requirements before requesting finish again.`,
+      retryable: false,
+    };
+  }
+
   async validateOperatorDialogBinding(
     runId: string,
     projection: WorkflowProjectionSnapshot | null,
@@ -553,23 +585,24 @@ export class PublicationService {
     );
     if (!approval || approval.kind !== "finish") return { ok: true };
     const response = command.response;
-    if (!("value" in response)) return { ok: true };
-    const choice = approval.choices.find((candidate) => candidate.label === response.value);
-    const pushPrSelected =
-      choice?.approved === true &&
-      inferFinishOptionIdFromChoice(response.value) === "push_pr";
+    if ("cancelled" in response || ("confirmed" in response && !response.confirmed)) return { ok: true };
+    const choice = "value" in response
+      ? approval.choices.find((candidate) => candidate.label === response.value)
+      : undefined;
+    const option = inferFinishOptionIdFromChoice(choice?.label ?? null);
+    const pushPrSelected = choice?.approved === true && option === "push_pr";
     const hasBinding =
       command.publicationRequestId !== undefined || command.candidateHash !== undefined;
-    if (!pushPrSelected) {
-      if (hasBinding) {
-        return {
-          ok: false,
-          code: "PUBLICATION_UNAVAILABLE",
-          message: "Publication binding is only valid for an explicit push_pr finish selection",
-        };
-      }
-      return { ok: true };
+    if (!pushPrSelected && hasBinding) {
+      return {
+        ok: false,
+        code: "PUBLICATION_UNAVAILABLE",
+        message: "Publication binding is only valid for an explicit push_pr finish selection",
+      };
     }
+    // A keep_branch selection also completes a finish gate. Leave negative
+    // choices and ordinary feedback available even when the evidence changed.
+    if ("value" in response && !choice?.approved && option !== "keep_branch") return { ok: true };
     const policy = await this.policyForRun(runId);
     if (!policy.hosted) {
       // Legacy/manual runs are not enrolled in hosted publication and keep the
@@ -583,6 +616,9 @@ export class PublicationService {
       }
       return { ok: true };
     }
+    const failure = await this.checkFinishPrerequisites(runId);
+    if (failure) return { ok: false, code: "PUBLICATION_UNAVAILABLE", message: failure.message };
+    if (!pushPrSelected) return { ok: true };
     if (!policy.publishAvailable) {
       return {
         ok: false,
@@ -674,20 +710,22 @@ export class PublicationService {
         active.candidateHash !== null &&
         command.candidateHash === active.candidateHash;
       const roleAllowed = approval.actorRole === "approver" || approval.actorRole === "admin";
-      if (
-        active.state !== "awaiting_approval" ||
-        !active.publishable ||
-        !bindingMatches ||
-        !roleAllowed ||
-        approvalReused
-      ) {
-        const failure: PublicationFailure = {
-          code: approvalReused ? "approval_consumed" : "approval_mismatch",
-          message: approvalReused
-            ? "Finish approval was already consumed or bound to a different publication request/candidate"
-            : "Finish push_pr approval was not bound to the exact awaiting candidate/request or an authorized approver",
-          retryable: false,
-        };
+      const validBinding =
+        active.state === "awaiting_approval" &&
+        active.publishable &&
+        bindingMatches &&
+        roleAllowed &&
+        !approvalReused;
+      const failure: PublicationFailure | null = validBinding
+        ? await this.checkFinishPrerequisites(runId, client)
+        : {
+            code: approvalReused ? "approval_consumed" : "approval_mismatch",
+            message: approvalReused
+              ? "Finish approval was already consumed or bound to a different publication request/candidate"
+              : "Finish push_pr approval was not bound to the exact awaiting candidate/request or an authorized approver",
+            retryable: false,
+          };
+      if (failure) {
         const failed = await this.repo.update(
           active.id,
           { state: "failed", failure, leaseOwner: null, leaseExpiresAt: null },
@@ -1258,6 +1296,12 @@ export class PublicationService {
     try {
       if (publisher === null || store === null) {
         throw publicationError("publication_not_configured", "Publisher is not configured", false);
+      }
+      // Recheck a queued bundle before first access. An uncertain push or PR
+      // creation must still be reconciled against GitHub during recovery.
+      if (claimed.state === "uploading") {
+        const failure = await this.checkFinishPrerequisites(claimed.runId);
+        if (failure) throw publicationError(failure.code, failure.message, false);
       }
       const access = await publisher.resolveRepositoryAccess(claimed);
       let record = claimed;

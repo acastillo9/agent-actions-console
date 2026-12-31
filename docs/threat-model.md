@@ -310,6 +310,12 @@ flowchart LR
   unlabeled shell observation of the same command. Retry matching recognizes a leading test database
   assignment as configuration without evaluating shell text; changed arguments and distinct named
   suites remain separate checks. A reported pass retains its reported evidence source.
+  The companion's local finish readiness query is correlated with an active factory finish tool
+  call. It returns only readiness or missing gate names and never enters the operator dialog,
+  command, or approval history. A timeout or unrecognized response blocks the companion request.
+  The control plane independently rechecks durable approvals, bootstrap, reported/observed phases
+  and verification evidence before authorizing publication and before initial publisher access.
+  Neither a local readiness reply nor a dashboard shutdown override grants publication rights.
   Plan 2 makes finish host-candidate-bound and one-shot: the runner captures a committed clean
   candidate from Git rather than agent-proposed branch/head text, the UI response carries the
   displayed request/candidate binding (server revalidates), only explicit authorized `push_pr`

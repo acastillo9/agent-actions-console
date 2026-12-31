@@ -12,6 +12,7 @@ import {
   type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 import {
+  buildWorkflowProjection,
   capturePublicationCandidate,
   createPublicationBundle,
   publicationCandidateHash,
@@ -164,6 +165,14 @@ async function createHarness(
     startMode: "manual",
     supervisionPolicy: "factory_v1",
   });
+  for (const kind of ["design", "plan"] as const) {
+    await server.orchestrationRepo.upsertApproval({
+      runId: created.id, kind, outcome: "approved", approved: true, selectedChoice: `Approve ${kind}`,
+      structuredApprovalId: `approval:${kind}`, dialogRequestId: `${kind}-dialog`,
+      actorType: "dev-token", actorId: "dev", actorLogin: "dev-operator", actorRole: "admin",
+    });
+  }
+  await db.pool.query("UPDATE runs SET latest_workflow_projection = $2 WHERE id = $1", [created.id, projectionForFinish()]);
   const candidate = await capturePublicationCandidate({
     cwd: targetDir,
     runId: created.id,
@@ -204,7 +213,17 @@ function finishDialogCommand(
 }
 
 function projectionForFinish(): WorkflowProjectionSnapshot {
+  const timestamp = "2026-12-21T00:00:00.000Z";
   return {
+    ...buildWorkflowProjection([]),
+    phases: [
+      { phase: "execution", status: "completed", summary: "done", source: "reported", updatedAt: timestamp },
+      { phase: "review", status: "completed", summary: "reviewed", source: "reported", updatedAt: timestamp },
+    ],
+    verifications: [{
+      id: "v1", command: "node --test", suite: null, outcome: "passed", evidence: "pass",
+      source: "observed", independentlyVerified: true, timestamp,
+    }],
     approvals: [
       {
         id: "approval:finish",
@@ -223,7 +242,7 @@ function projectionForFinish(): WorkflowProjectionSnapshot {
         updatedAt: "2026-12-21T00:00:00.000Z",
       },
     ],
-  } as unknown as WorkflowProjectionSnapshot;
+  };
 }
 
 async function submitCandidate(
@@ -694,6 +713,64 @@ describe("secure hosted publication service and publisher", () => {
 
 
 describe("publication non-approval, one-shot, fail-closed, and recovery", () => {
+  it("blocks stale finish approvals until the durable phase and verification requirements are satisfied", async () => {
+    const harness = await createHarness();
+    const { server, runId, db, github } = harness;
+    const { snapshot } = await submitCandidate(harness);
+    const binding = finishDialogCommand(snapshot.requestId, snapshot.candidateHash!);
+    const ready = projectionForFinish();
+    const check = () => server.publications.validateOperatorDialogBinding(runId, ready, binding);
+    const respond = (response: DialogResponseCommand["response"]) =>
+      server.publications.validateOperatorDialogBinding(runId, ready, {
+        protocolVersion: PROTOCOL_VERSION, commandId: randomUUID(), type: "dialog_response",
+        requestId: "finish-dialog", response,
+      });
+    const save = (projection: WorkflowProjectionSnapshot) =>
+      db.pool.query("UPDATE runs SET latest_workflow_projection = $2 WHERE id = $1", [runId, projection]);
+    const incomplete = projectionForFinish();
+    incomplete.phases[0]!.status = "active";
+    incomplete.currentPhase = "complete";
+    await save(incomplete);
+    expect(await check()).toMatchObject({ ok: false, code: "PUBLICATION_UNAVAILABLE", message: expect.stringContaining("execution") });
+    expect(await respond({ value: "Keep branch (no push)" })).toMatchObject({ ok: false, message: expect.stringContaining("execution") });
+    expect(await respond({ confirmed: true })).toMatchObject({ ok: false, message: expect.stringContaining("execution") });
+    expect(await respond({ confirmed: false })).toEqual({ ok: true });
+    expect(await respond({ cancelled: true })).toEqual({ ok: true });
+    await save({ ...ready, verifications: [] });
+    expect(await check()).toMatchObject({ ok: false, message: expect.stringContaining("verification") });
+    await server.orchestrationRepo.createVerificationException({
+      runId, reason: "Authorized verification exception", actorType: "operator", actorRole: "admin",
+    });
+    expect(await check()).toEqual({ ok: true });
+    expect(await respond({ value: "Keep branch (no push)" })).toEqual({ ok: true });
+    // A change while the browser's answer is in transit must not unlock upload.
+    await save({ ...ready, phases: ready.phases.filter((p) => p.phase !== "review") });
+    await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+    expect(await server.publications.snapshotForRun(runId)).toMatchObject({
+      state: "failed", approval: null, artifact: null, receipt: null,
+      failure: { code: "workflow_incomplete", message: expect.stringContaining("review") },
+    });
+    expect(github.installationTokenRequests).toHaveLength(0);
+    expect(github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it("stops before publisher access if evidence regresses after the human decision", async () => {
+    const harness = await createHarness();
+    const { server, runId, github } = harness;
+    const { snapshot } = await submitCandidate(harness);
+    await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+    const projection = projectionForFinish();
+    projection.verifications[0]!.outcome = "failed";
+    await harness.db.pool.query("UPDATE runs SET latest_workflow_projection = $2 WHERE id = $1", [runId, projection]);
+    await uploadBundle(harness, snapshot);
+    await waitForCondition(async () => (await server.publications.snapshotForRun(runId))?.state === "failed");
+    expect(await server.publications.snapshotForRun(runId)).toMatchObject({
+      receipt: null, failure: { code: "workflow_incomplete", retryable: false },
+    });
+    expect(github.installationTokenRequests).toHaveLength(0);
+    expect(github.pullCreateRequests).toHaveLength(0);
+  });
+
   it("never unlocks publication from design/plan/generic/decline/cancel/timeout or later non-approval, and run cancel revokes it", async () => {
     const harness = await createHarness();
     const first = await submitCandidate(harness);

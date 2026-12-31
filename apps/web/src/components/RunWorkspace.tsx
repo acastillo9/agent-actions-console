@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
-import type {
-  DialogResponse,
-  PublicationSnapshot,
-  RunOrchestrationSnapshot,
+import {
+  RUN_FINAL_STATUSES,
+  evaluateFactoryGates,
+  missingFactoryPrerequisites,
+  type DialogResponse,
+  type FactoryGateName,
+  type PublicationSnapshot,
+  type RunOrchestrationSnapshot,
+  type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 import type { BrowserCommandInput } from "../api/socket";
 import type { ComposerMode } from "./Composer";
@@ -13,7 +18,7 @@ import { Conversation } from "./Conversation";
 import { DialogHost } from "./DialogHost";
 import { DiffPanel } from "./DiffPanel";
 import { ExecutionModeCard } from "./ExecutionModeCard";
-import { FinishCard } from "./FinishCard";
+import { FinishCard, pendingFinishApproval } from "./FinishCard";
 import {
   AlertTriangle,
   BrandMark,
@@ -47,6 +52,7 @@ export interface RunWorkspaceProps {
   jiraSyncPanel?: ReactNode;
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
   orchestration?: RunOrchestrationSnapshot | null;
+  supervisionPolicy?: SupervisionPolicy;
   publication?: PublicationSnapshot | null;
   connectionLabel?: string;
   shutdownLabel?: string;
@@ -55,6 +61,21 @@ export interface RunWorkspaceProps {
 type WorkflowTab = "artifacts" | "tasks" | "reviews" | "verification" | "diff";
 
 const ACTION_NEEDED_PREFIX = "Action needed · ";
+
+const REQUIREMENTS: Record<FactoryGateName, string> = {
+  bootstrap: "automatic start",
+  design_approval: "design approval",
+  plan_approval: "plan approval",
+  execution: "execution completion report",
+  review: "review completion report",
+  verification: "passing verification or an authorized exception",
+  finish: "finish decision",
+  publication: "verified PR receipt",
+};
+
+function missingRequirements(missing: FactoryGateName[]): string | undefined {
+  return missing.length ? `Missing: ${missing.map((name) => REQUIREMENTS[name]).join(", ")}.` : undefined;
+}
 
 const TABS: Array<{ id: WorkflowTab; label: string }> = [
   { id: "artifacts", label: "Artifacts" },
@@ -77,12 +98,14 @@ export function RunWorkspace({
   jiraSyncPanel,
   headerInfo,
   orchestration,
+  supervisionPolicy,
   publication,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
 }: RunWorkspaceProps): ReactElement {
   const connected = state.connection.status === "connected";
   const [activeTab, setActiveTab] = useState<WorkflowTab>("artifacts");
+  const [confirmShutdown, setConfirmShutdown] = useState(false);
   const appRef = useRef<HTMLDivElement | null>(null);
   const commandBarRef = useRef<HTMLElement | null>(null);
 
@@ -220,10 +243,33 @@ export function RunWorkspace({
     };
   }, [needsAction]);
 
-  const publicationBindingRequired =
-    orchestration !== undefined
-      ? orchestration?.supervisionPolicy === "factory_v1"
-      : publication !== undefined;
+  const factory = (orchestration?.supervisionPolicy ?? supervisionPolicy) === "factory_v1";
+  const terminal = state.runFinalized !== null || headerInfo?.endedAt != null ||
+    RUN_FINAL_STATUSES.some((status) => status === (headerInfo?.status ?? orchestration?.factoryState));
+  const gates = factory && !terminal ? orchestration?.gates : undefined;
+  const unavailable = factory && !terminal && !gates ? "The host could not confirm workflow readiness." : undefined;
+  const finishBlockedReason = gates ? missingRequirements(missingFactoryPrerequisites(gates)) : unavailable;
+  const shutdownWarning = gates
+    ? missingRequirements(evaluateFactoryGates(gates, { requirePublicationForPushPr: true }).unmetGates)
+    : unavailable;
+  const showWarning = Boolean(shutdownWarning) && (confirmShutdown ||
+    (state.run.status === "ready" && state.lastSettled !== null));
+  useEffect(() => {
+    setConfirmShutdown(false);
+  }, [connected, state.runId, state.run.status, shutdownWarning]);
+
+  // Only FinishCard can send the candidate binding. Keep the generic dialog
+  // and approval controls for other requests, including text feedback.
+  const finish = factory ? pendingFinishApproval(projection) : null;
+  const finishDialog = finish?.dialogRequestId && state.dialogs.find((dialog) =>
+    dialog.requestId === finish.dialogRequestId && dialog.status === "pending" &&
+    (dialog.method === "select" || dialog.method === "confirm"),
+  );
+  const otherDialogs = finishDialog ? state.dialogs.filter((dialog) => dialog !== finishDialog) : state.dialogs;
+  const otherApprovals = finishDialog && projection
+    ? { ...projection, approvals: projection.approvals.filter((approval) => approval !== finish) }
+    : projection;
+  const rejectedPublication = state.commandErrors.findLast((error) => error.code === "PUBLICATION_UNAVAILABLE");
 
   return (
     <div
@@ -255,11 +301,16 @@ export function RunWorkspace({
               lastSettled={state.lastSettled}
               connectionLabel={connectionLabel}
               shutdownLabel={shutdownLabel}
+              shutdownDisabled={terminal || confirmShutdown}
+              shutdownDescriptionId={showWarning ? "shutdown-warning" : undefined}
               onStart={() => sendCommand({ type: "start" })}
               onAbort={(clearQueue) =>
                 sendCommand({ type: "abort", ...(clearQueue ? { clearQueue: true } : {}) })
               }
-              onShutdown={() => sendCommand({ type: "shutdown" })}
+              onShutdown={() => {
+                if (shutdownWarning) setConfirmShutdown(true);
+                else sendCommand({ type: "shutdown" });
+              }}
             />
             {commandBarAdminActions ? (
               <>
@@ -271,6 +322,39 @@ export function RunWorkspace({
         </div>
         {commandBarAlert ? (
           <div className="workspace-command-bar-alert">{commandBarAlert}</div>
+        ) : null}
+        {showWarning ? (
+          <div className="workspace-command-bar-alert">
+            <div className="warning-banner shutdown-warning" data-testid="shutdown-warning">
+              <AlertTriangle size={16} aria-hidden="true" />
+              <span id="shutdown-warning" role="alert">
+                <strong>Finishing now could mark this run as failed.</strong> {shutdownWarning}
+              </span>
+              {confirmShutdown ? (
+                <div className="control-buttons">
+                  <button
+                    type="button"
+                    className="btn-secondary workspace-control-btn"
+                    autoFocus
+                    onClick={() => setConfirmShutdown(false)}
+                  >
+                    Keep working
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger-outline workspace-control-btn"
+                    disabled={!connected || terminal}
+                    onClick={() => {
+                      setConfirmShutdown(false);
+                      sendCommand({ type: "shutdown" });
+                    }}
+                  >
+                    Finish anyway
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
         ) : null}
       </header>
 
@@ -327,11 +411,9 @@ export function RunWorkspace({
           </aside>
 
           <div className="main-column">
-            <DialogHost
-              dialogs={state.dialogs}
-              connected={connected}
-              onRespond={handleDialogResponse}
-            />
+            {!finishDialog || pendingDialogCount > 1 ? (
+              <DialogHost dialogs={otherDialogs} connected={connected} onRespond={handleDialogResponse} />
+            ) : null}
             {pendingDialogCount > 0 ? (
               <p className="muted" data-testid="pending-dialog-count">
                 {pendingDialogCount} dialog{pendingDialogCount === 1 ? "" : "s"} waiting for
@@ -339,19 +421,21 @@ export function RunWorkspace({
               </p>
             ) : null}
             <ApprovalCard
-              projection={projection}
-              dialogs={state.dialogs}
+              projection={otherApprovals}
+              dialogs={otherDialogs}
               connected={connected}
               onRespondDialog={handleDialogResponse}
             />
             <FinishCard
+              key={finishDialog ? rejectedPublication?.commandId : undefined}
               projection={projection}
               dialogs={state.dialogs}
-              connected={connected}
+              connected={connected && !terminal}
               onRespondDialog={handleDialogResponse}
               onSendPrompt={handlePrompt}
               publication={publication}
-              publicationBindingRequired={publicationBindingRequired}
+              publicationBindingRequired={factory || (orchestration === undefined && publication !== undefined)}
+              finishBlockedReason={finishBlockedReason}
             />
             <Conversation messages={state.messages} />
             <ToolActivity tools={state.tools} />

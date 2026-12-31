@@ -700,7 +700,7 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
       idempotencyKey: "factory-incomplete-1",
     });
     const operator = await connectOperator(harness, incomplete.runId);
-    attachDialogResponder(operator);
+    const incompleteAnswers = attachDialogResponder(operator);
     const incompleteRunner = createRemoteRunner(harness, {
       controlPlaneRunId: incomplete.runId,
       githubRunId: 8201,
@@ -734,6 +734,7 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
       headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
     });
     expect(preFinal.body.run.orchestration.gates.verification).toBe("failed");
+    expect(incompleteAnswers.some((title) => title.startsWith("Finish approval"))).toBe(false);
     expect(preFinal.body.run.orchestration.verificationFailures).toContain(
       "node --test failing.test.mjs",
     );
@@ -762,7 +763,7 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
       idempotencyKey: "factory-exception-1",
     });
     const exceptionOperator = await connectOperator(harness, exceptionRun.runId);
-    attachDialogResponder(exceptionOperator);
+    const exceptionAnswers = attachDialogResponder(exceptionOperator);
     const exceptionRunner = createRemoteRunner(harness, {
       controlPlaneRunId: exceptionRun.runId,
       githubRunId: 8202,
@@ -776,10 +777,11 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
       12_000,
       "exception runner registration",
     );
-    await exceptionOperator.waitFor(
+    const firstSettle = await exceptionOperator.waitFor(
       (event) => event.type === "agent_settled" && event.payload.aborted === false,
       20_000,
     );
+    expect(exceptionAnswers.some((title) => title.startsWith("Finish approval"))).toBe(false);
     const exceptionResponse = await fetchJson<{
       run: {
         orchestration: {
@@ -808,6 +810,10 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
       );
       return detail.body.run.factoryState === "ready_for_finish";
     }, 12_000, "exception run ready");
+    // The exception only clears verification. A fresh, explicit finish decision is still required.
+    exceptionOperator.send({ type: "prompt", message: "factory:retry-finish" }, nextCommandId("retry"));
+    await exceptionOperator.waitFor((event) => event.type === "agent_settled" && event.sequence > firstSettle.sequence);
+    expect(exceptionAnswers.filter((title) => title.startsWith("Finish approval"))).toHaveLength(1);
     exceptionOperator.send({ type: "shutdown" }, nextCommandId("shutdown"));
     const exceptionFinal = await exceptionOperator.waitFor(
       (event) => event.type === "run_finalized",

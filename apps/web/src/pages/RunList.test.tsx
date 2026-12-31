@@ -396,6 +396,12 @@ describe("RunList", () => {
       id: "55555555-5555-4555-8555-555555555555",
       status: "failed",
       endedAt: "2026-12-29T12:05:00.000Z",
+      jiraSync: {
+        ...completedRun.jiraSync!, workItemState: "failed", desiredState: "failed", appliedState: "failed",
+        verifiedPublication: {
+          ...completedRun.jiraSync!.verifiedPublication!, prNumber: 13, prUrl: "https://github.com/acme/target/pull/13",
+        },
+      },
     });
     const pausedRun = makeRun({
       id: "66666666-6666-4666-8666-666666666666",
@@ -425,8 +431,8 @@ describe("RunList", () => {
     expect(kpiActive.textContent).toContain("2"); // running + queued
     expect(kpiAttention.textContent).toContain("1");
     expect(kpiAttention.getAttribute("data-alert")).toBe("true");
-    expect(kpiCompleted.textContent).toContain("1");
-    expect(kpiCompleted.textContent).toContain("1 verified PR");
+    expect(kpiCompleted.querySelector(".kpi-value")?.textContent).toBe("1");
+    expect(kpiCompleted.textContent).toContain("2 verified PRs across Jira runs");
     expect(kpiFailed.textContent).toContain("2"); // failed + dead-letter sync alert
     expect(kpiFailed.getAttribute("data-alert")).toBe("true");
 
@@ -447,9 +453,13 @@ describe("RunList", () => {
     expect(kpiAttention.getAttribute("aria-pressed")).toBe("false");
     expect(screen.getAllByTestId("run-item")).toHaveLength(6);
 
-    // Click Failed / Sync Alerts KPI -> shows failed run + dead-letter run.
+    fireEvent.click(kpiCompleted);
+    expect(screen.getByTestId("run-item").getAttribute("data-run-id")).toBe(completedRun.id);
+
+    // The verified receipt is still visible on the failed run.
     fireEvent.click(kpiFailed);
     expect(screen.getAllByTestId("run-item")).toHaveLength(2);
+    expect(screen.getByTestId("run-item-verified-pr").textContent).toContain("Verified PR #13");
 
     // Click Paused status pill -> shows checkpointed run.
     fireEvent.click(screen.getByTestId("status-filter-paused"));

@@ -26,6 +26,7 @@ import {
 export type FinishPublishPolicy = "hosted" | "local_enabled" | "local_disabled";
 
 export interface ApprovalState {
+  factorySupervised: boolean;
   finishApproved: boolean;
   finishSelection: string | null;
   finishPushPrApproved: boolean;
@@ -51,6 +52,7 @@ export function parseFinishPublishEnabled(
 export function createApprovalState(env: NodeJS.ProcessEnv = process.env): ApprovalState {
   const publicationPolicy = parseFinishPublishPolicy(env);
   return {
+    factorySupervised: env.RUN_SUPERVISION_POLICY === "factory_v1",
     finishApproved: false,
     finishSelection: null,
     finishPushPrApproved: false,
@@ -186,11 +188,34 @@ function cancelledResult(
   };
 }
 
+// Pi RPC supplies a request/response transport through ui.input. This reserved
+// query goes only to the paired bridge; readiness never answers a human dialog.
+const FINISH_CHECK = "superpowers-dashboard:finish-check:v1";
+const FINISH_GUIDANCE: Record<string, string> = {
+  bootstrap: "Wait for the host to accept the original objective.",
+  design_approval: "Obtain structured design approval.",
+  plan_approval: "Obtain structured plan approval.",
+  execution: 'After implementation, call report_superpowers_phase({"phase":"execution","status":"completed"}).',
+  review: 'After review, call report_superpowers_phase({"phase":"review","status":"completed"}).',
+  verification: "Resolve failed checks and use report_verification for the actual results, or obtain an authorized host exception.",
+};
+
+function finishBlockedMessage(reply: string | undefined): string {
+  const missing = typeof reply === "string" && reply.length <= 128 && reply.startsWith("missing:")
+    ? reply.slice(8).split(",") : [];
+  if (!missing.length || missing.some((key) => !Object.hasOwn(FINISH_GUIDANCE, key))) {
+    return "Finish approval blocked: the host could not confirm workflow readiness. Ask the operator to check the run.";
+  }
+  const guidance = missing.map((key) => FINISH_GUIDANCE[key]).join(" ");
+  return `Finish approval blocked. Missing: ${missing.join(", ")}. ${guidance} Request finish again only after resolving these requirements.`;
+}
+
 export async function executeApprovalTool(
   params: unknown,
   ctx: PiExtensionContext,
   state: ApprovalState,
   callerSignal?: AbortSignal,
+  toolCallId?: string,
 ): Promise<PiToolResult> {
   const args = parseApprovalArgs(params, ctx);
 
@@ -200,6 +225,17 @@ export async function executeApprovalTool(
     const result = cancelledResult(args, "cancelled", { cancelled: true, timedOut: false });
     updateFinishState(state, args.kind, result);
     return approvalResult(result);
+  }
+
+  if (args.kind === "finish" && state.factorySupervised && ctx.mode === "rpc") {
+    const reply = toolCallId && !callerSignal?.aborted
+      ? await ctx.ui.input(FINISH_CHECK, toolCallId, { timeout: 5_000, signal: callerSignal }).catch(() => undefined)
+      : undefined;
+    if (reply !== "ready" || callerSignal?.aborted) {
+      const result = cancelledResult(args, "error", { cancelled: false, timedOut: false });
+      updateFinishState(state, args.kind, result);
+      return approvalResult(result, finishBlockedMessage(reply));
+    }
   }
 
   const title = `${kindTitle(args.kind)}: ${args.summary}`;
@@ -363,7 +399,7 @@ function updateFinishState(
     result.approved === true && finishChoiceIsPushPr(result.selectedChoice);
 }
 
-function approvalResult(result: ApprovalResult): PiToolResult {
+function approvalResult(result: ApprovalResult, message?: string): PiToolResult {
   const verdict = result.approved
     ? "approved"
     : result.timedOut
@@ -373,7 +409,7 @@ function approvalResult(result: ApprovalResult): PiToolResult {
         : `${result.outcome} (not approved)`;
   const selected = result.selectedChoice !== null ? ` Selection: ${result.selectedChoice}.` : "";
   return textResult(
-    `Approval request (${result.approvalKind}): ${verdict}.${selected}`,
+    message ?? `Approval request (${result.approvalKind}): ${verdict}.${selected}`,
     {
       kind: "approval",
       approval: {
@@ -416,8 +452,8 @@ export function registerApprovalTool(pi: PiExtensionApi, state: ApprovalState): 
     ],
     parameters: approvalToolParameters,
     executionMode: "sequential",
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      return executeApprovalTool(params, ctx, state, signal);
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      return executeApprovalTool(params, ctx, state, signal, toolCallId);
     },
   });
 }

@@ -71,6 +71,7 @@ export const PUBLICATION_FAILURE_CODES = [
   "candidate_symlink",
   "direct_base_push",
   "protected_path",
+  "workflow_incomplete",
   "approval_missing",
   "approval_mismatch",
   "approval_consumed",

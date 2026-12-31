@@ -706,6 +706,17 @@ endpoints; restore/download follow the same boundary.
   verified publication receipt described in the next section. Clean shutdown with unmet gates finalizes
   `failed/workflow_incomplete`; cancellation, checkpointing, provider/process errors, and timeouts
   keep their own outcomes.
+- **Blocked finish:** the runner returns the missing requirements to the agent before it opens a
+  finish dialog. For a missing execution or review report, check the work and have the agent call
+  `report_superpowers_phase` with the specific phase and `status: "completed"` once it is done.
+  Then request a fresh finish decision. A verification exception clears only the verification
+  requirement. If evidence changes while a decision is pending, the server rejects publication
+  with `PUBLICATION_UNAVAILABLE` or records `workflow_incomplete` on the publication request.
+  Keep the companion and bridge from the same release so their readiness query matches.
+- **Before shutdown:** **Finish run** lists missing requirements. Choose **Keep working** to
+  resolve them or **Finish anyway** to request shutdown under the same policy. A verified PR can
+  coexist with a failed run. Check **Run result** for the receipt before retrying any work.
+  A later GitHub merge leaves the historical result unchanged.
 - **Retrying verification:** Check `orchestration.verificationFailures` before finishing. After fixing
   the cause, rerun the same command with the same arguments and report the result under the original
   suite name. A pass may add a label to an observed command that had no suite. For example, a retry
