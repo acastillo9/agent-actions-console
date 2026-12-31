@@ -1860,4 +1860,153 @@ describe("Phase 4 limits, central redaction, retention, load, and drills", () =>
     expect(redactor.redactText("not-a-key-format")).toBe("not-a-key-format");
     await runner.close().catch(() => undefined);
   });
+
+  it("transparently refreshes expiring OAuth tokens and revokes sessions with HTTP 401 on unrecoverable GitHub 401", async () => {
+    const harness = await createProductionHarness();
+    cleanups.push(() => harness.cleanup());
+
+    // Seed a run via runner registration so we have a real runId to query.
+    const runner = await harness.connectRunnerSocket(
+      harness.oidcToken({ runId: 9101, attempt: 1 }),
+    );
+    const registered = await runner.register(
+      harness.registration({ githubRunId: 9101, githubRunAttempt: 1 }),
+    );
+    expect(registered).toMatchObject({ type: "runner_registered" });
+    const runId = (registered as { runId: string }).runId;
+
+    // 1. OAuth login with refresh_token + expires_in -> transparent refresh on 401.
+    harness.github.addOAuthCode(
+      "code-refreshable",
+      "oauth-refresh-access-1",
+      { id: 701, login: "refresh-user" },
+      { refreshToken: "oauth-refresh-tok-1", expiresInSeconds: 28800 },
+    );
+    harness.github.addRefreshToken(
+      "oauth-refresh-tok-1",
+      "oauth-refresh-access-2",
+      { id: 701, login: "refresh-user" },
+      { nextRefreshToken: "oauth-refresh-tok-2", expiresInSeconds: 28800 },
+    );
+    harness.github.setPermissionResolver((token) => {
+      if (token === "oauth-removed-access") {
+        return { repositoryId: 12345, permission: "none" };
+      }
+      return { repositoryId: 12345, permission: "read" };
+    });
+
+    const start1 = await beginOAuth(harness.server.url);
+    const login1 = await completeOAuth(harness.server.url, {
+      code: "code-refreshable",
+      state: start1.state,
+      stateCookie: start1.stateCookie,
+    });
+    expect(login1.status).toBe(302);
+    const cookie1 = login1.sessionCookie ?? "";
+
+    // Revoke initial access token -> PermissionService refreshes transparently via refresh_token.
+    harness.github.revokeUserToken("oauth-refresh-access-1");
+    harness.server.permissions.clearCache();
+    const refreshedRun = await harness.fetchWithCookie<{ run: { id: string } }>(
+      `/api/runs/${runId}`,
+      cookie1,
+    );
+    expect(refreshedRun.status).toBe(200);
+    expect(refreshedRun.body.run.id).toBe(runId);
+
+    // 2. Unrecoverable GitHub 401 on GET /api/runs/:id -> HTTP 401 + cleared cookie + revoked session.
+    harness.github.revokeUserToken("oauth-refresh-access-2");
+    harness.github.revokeRefreshToken("oauth-refresh-tok-2");
+    harness.server.permissions.clearCache();
+    const expiredRun = await harness.fetchWithCookie<{ error: string }>(
+      `/api/runs/${runId}`,
+      cookie1,
+    );
+    expect(expiredRun.status).toBe(401);
+    expect(expiredRun.body).toMatchObject({ error: "SESSION_EXPIRED" });
+    expect(
+      expiredRun.setCookies.some(
+        (cookie) => cookie.startsWith("aac_operator_session=") && cookie.includes("Max-Age=0"),
+      ),
+    ).toBe(true);
+
+    // 3. Unrecoverable GitHub 401 on WS /ws?runId=... -> HTTP 401 (no websocket_connect denied storm).
+    harness.github.addOAuthCode("code-ws-expire", "oauth-ws-expire", {
+      id: 702,
+      login: "ws-expire-user",
+    });
+    const start2 = await beginOAuth(harness.server.url);
+    const login2 = await completeOAuth(harness.server.url, {
+      code: "code-ws-expire",
+      state: start2.state,
+      stateCookie: start2.stateCookie,
+    });
+    const cookie2 = login2.sessionCookie ?? "";
+    harness.github.revokeUserToken("oauth-ws-expire");
+    harness.server.permissions.clearCache();
+    const wsHandshake = await openSocket(`${harness.server.wsUrl}?runId=${runId}`, {
+      Cookie: cookie2,
+      Origin: "https://console.example.com",
+    });
+    expect(wsHandshake.responseStatus).toBe(401);
+    wsHandshake.ws.terminate();
+
+    // 4. Unrecoverable GitHub 401 on GET /api/session -> authenticated: false + cleared cookie.
+    harness.github.addOAuthCode("code-sess-expire", "oauth-sess-expire", {
+      id: 703,
+      login: "sess-expire-user",
+    });
+    const start3 = await beginOAuth(harness.server.url);
+    const login3 = await completeOAuth(harness.server.url, {
+      code: "code-sess-expire",
+      state: start3.state,
+      stateCookie: start3.stateCookie,
+    });
+    const cookie3 = login3.sessionCookie ?? "";
+    harness.github.revokeUserToken("oauth-sess-expire");
+    harness.server.permissions.clearCache();
+    const expiredSession = await harness.fetchWithCookie<{ authenticated: boolean }>(
+      "/api/session",
+      cookie3,
+    );
+    expect(expiredSession.status).toBe(200);
+    expect(expiredSession.body.authenticated).toBe(false);
+    expect(
+      expiredSession.setCookies.some(
+        (cookie) => cookie.startsWith("aac_operator_session=") && cookie.includes("Max-Age=0"),
+      ),
+    ).toBe(true);
+
+    // Verify no bogus 403 authorization/websocket_connect denial audit rows were emitted for 401s.
+    const denialAudit = await harness.db.pool.query<{ count: string }>(
+      `SELECT count(*) AS count FROM audit_log
+       WHERE action IN ('authorization', 'websocket_connect') AND result = 'denied'`,
+    );
+    expect(Number(denialAudit.rows[0]?.count ?? 0)).toBe(0);
+
+    // 5. Real repository permission removal stays fail-closed HTTP 403 without revoking session.
+    harness.github.addOAuthCode("code-perm-removed", "oauth-perm-removed", {
+      id: 704,
+      login: "removed-user",
+    });
+    const start4 = await beginOAuth(harness.server.url);
+    const login4 = await completeOAuth(harness.server.url, {
+      code: "code-perm-removed",
+      state: start4.state,
+      stateCookie: start4.stateCookie,
+    });
+    const cookie4 = login4.sessionCookie ?? "";
+    harness.github.setPermissionResolver(() => ({ repositoryId: 12345, permission: "none" }));
+    harness.server.permissions.clearCache();
+    const forbiddenRun = await harness.fetchWithCookie<{ error: string }>(
+      `/api/runs/${runId}`,
+      cookie4,
+    );
+    expect(forbiddenRun.status).toBe(403);
+    expect(forbiddenRun.body).toMatchObject({ error: "FORBIDDEN" });
+    const rawToken4 = cookie4.split("=")[1] ?? "";
+    expect(await harness.server.operatorSessions.findValidByToken(rawToken4)).not.toBeNull();
+
+    await runner.close().catch(() => undefined);
+  });
 });

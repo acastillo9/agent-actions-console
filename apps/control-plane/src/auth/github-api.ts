@@ -34,6 +34,8 @@ export interface GitHubOAuthTokens {
   accessToken: string;
   tokenType: string;
   scope: string | null;
+  refreshToken: string | null;
+  expiresInSeconds: number | null;
 }
 
 interface FetchResponseLike {
@@ -150,6 +152,50 @@ export class GitHubClient {
     return url.toString();
   }
 
+  private async parseOAuthTokenResponse(
+    response: FetchResponseLike,
+    label: string,
+  ): Promise<GitHubOAuthTokens> {
+    if (!response.ok) {
+      throw new GitHubApiError(`GitHub OAuth ${label} failed with HTTP ${response.status}`, response.status);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new GitHubApiError(`GitHub OAuth ${label} returned invalid JSON`, response.status);
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new GitHubApiError(`GitHub OAuth ${label} returned an invalid response`, response.status);
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.error === "string") {
+      // GitHub returns HTTP 200 with { error: "bad_refresh_token" } on rejected OAuth payloads.
+      const errorStatus = response.status >= 400 ? response.status : 401;
+      throw new GitHubApiError(`GitHub OAuth error: ${record.error.slice(0, 80)}`, errorStatus);
+    }
+    if (typeof record.access_token !== "string" || record.access_token.length === 0) {
+      throw new GitHubApiError(`GitHub OAuth ${label} returned no access token`, response.status);
+    }
+    const refreshToken =
+      typeof record.refresh_token === "string" && record.refresh_token.length > 0
+        ? record.refresh_token
+        : null;
+    const expiresInSeconds =
+      typeof record.expires_in === "number" &&
+      Number.isFinite(record.expires_in) &&
+      record.expires_in > 0
+        ? Math.floor(record.expires_in)
+        : null;
+    return {
+      accessToken: record.access_token,
+      tokenType: typeof record.token_type === "string" ? record.token_type : "bearer",
+      scope: typeof record.scope === "string" ? record.scope : null,
+      refreshToken,
+      expiresInSeconds,
+    };
+  }
+
   async exchangeOAuthCode(code: string): Promise<GitHubOAuthTokens> {
     const oauth = this.ensureOAuth();
     const url = new URL("/login/oauth/access_token", `${oauth.baseUrl}/`);
@@ -168,30 +214,28 @@ export class GitHubClient {
       },
       body: body.toString(),
     });
-    if (!response.ok) {
-      throw new GitHubApiError(`GitHub OAuth token exchange failed with HTTP ${response.status}`, response.status);
-    }
-    let parsed: unknown;
-    try {
-      parsed = await response.json();
-    } catch {
-      throw new GitHubApiError("GitHub OAuth token exchange returned invalid JSON", response.status);
-    }
-    if (typeof parsed !== "object" || parsed === null) {
-      throw new GitHubApiError("GitHub OAuth token exchange returned an invalid response", response.status);
-    }
-    const record = parsed as Record<string, unknown>;
-    if (typeof record.error === "string") {
-      throw new GitHubApiError(`GitHub OAuth error: ${record.error.slice(0, 80)}`, response.status);
-    }
-    if (typeof record.access_token !== "string" || record.access_token.length === 0) {
-      throw new GitHubApiError("GitHub OAuth token exchange returned no access token", response.status);
-    }
-    return {
-      accessToken: record.access_token,
-      tokenType: typeof record.token_type === "string" ? record.token_type : "bearer",
-      scope: typeof record.scope === "string" ? record.scope : null,
-    };
+    return this.parseOAuthTokenResponse(response, "token exchange");
+  }
+
+  async refreshOAuthToken(refreshToken: string): Promise<GitHubOAuthTokens> {
+    const oauth = this.ensureOAuth();
+    const url = new URL("/login/oauth/access_token", `${oauth.baseUrl}/`);
+    const body = new URLSearchParams({
+      client_id: oauth.clientId,
+      client_secret: oauth.clientSecret,
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    });
+    const response = await this.request(url.toString(), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "agent-actions-console",
+      },
+      body: body.toString(),
+    });
+    return this.parseOAuthTokenResponse(response, "token refresh");
   }
 
   private apiHeaders(token: string): Record<string, string> {

@@ -219,6 +219,7 @@ export function RunList({
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const dispatchInitializedRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const authStoppedRef = useRef(false);
 
   const canShowDispatch =
     session?.canDispatch === true &&
@@ -247,6 +248,7 @@ export function RunList({
     } catch (caught) {
       if (seq !== requestSeqRef.current) return;
       if (caught instanceof ApiError && caught.status === 401) {
+        authStoppedRef.current = true;
         onUnauthorized?.();
         return;
       }
@@ -255,11 +257,47 @@ export function RunList({
   }, [onUnauthorized, appliedJiraQuery]);
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPolling = (): void => {
+      if (timer !== null || authStoppedRef.current || document.visibilityState === "hidden") {
+        return;
+      }
+      timer = setInterval(() => {
+        if (authStoppedRef.current || document.visibilityState === "hidden") {
+          stopPolling();
+          return;
+        }
+        void refresh();
+      }, 1_500);
+    };
+
+    const handleVisibilityChange = (): void => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else if (!authStoppedRef.current) {
+        void refresh();
+        startPolling();
+      }
+    };
+
+    if (document.visibilityState !== "hidden" && !authStoppedRef.current) {
       void refresh();
-    }, 1_500);
-    return () => clearInterval(timer);
+      startPolling();
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [refresh]);
 
   const loadedRuns = useMemo(() => runs ?? [], [runs]);

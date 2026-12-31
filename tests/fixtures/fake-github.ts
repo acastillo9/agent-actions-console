@@ -104,7 +104,19 @@ export class FakeGitHubServer {
     query: string;
     authorization: string | undefined;
   }> = [];
-  private oauthCodes = new Map<string, { accessToken: string; user: FakeOAuthUser }>();
+  private oauthCodes = new Map<
+    string,
+    { accessToken: string; user: FakeOAuthUser; refreshToken?: string; expiresInSeconds?: number }
+  >();
+  private refreshTokens = new Map<
+    string,
+    {
+      accessToken: string;
+      user: FakeOAuthUser;
+      nextRefreshToken?: string;
+      expiresInSeconds?: number;
+    }
+  >();
   private userTokens = new Map<string, FakeOAuthUser>();
   private permissionResolver: PermissionResolver = () => ({
     repositoryId: 12345,
@@ -171,9 +183,47 @@ export class FakeGitHubServer {
     ]);
   }
 
-  addOAuthCode(code: string, accessToken: string, user: FakeOAuthUser): void {
-    this.oauthCodes.set(code, { accessToken, user });
+  addOAuthCode(
+    code: string,
+    accessToken: string,
+    user: FakeOAuthUser,
+    options?: { refreshToken?: string; expiresInSeconds?: number },
+  ): void {
+    this.oauthCodes.set(code, {
+      accessToken,
+      user,
+      ...(options?.refreshToken !== undefined ? { refreshToken: options.refreshToken } : {}),
+      ...(options?.expiresInSeconds !== undefined
+        ? { expiresInSeconds: options.expiresInSeconds }
+        : {}),
+    });
     this.userTokens.set(accessToken, user);
+  }
+
+  addRefreshToken(
+    refreshToken: string,
+    nextAccessToken: string,
+    user: FakeOAuthUser,
+    options?: { nextRefreshToken?: string; expiresInSeconds?: number },
+  ): void {
+    this.refreshTokens.set(refreshToken, {
+      accessToken: nextAccessToken,
+      user,
+      ...(options?.nextRefreshToken !== undefined
+        ? { nextRefreshToken: options.nextRefreshToken }
+        : {}),
+      ...(options?.expiresInSeconds !== undefined
+        ? { expiresInSeconds: options.expiresInSeconds }
+        : {}),
+    });
+  }
+
+  revokeUserToken(accessToken: string): void {
+    this.userTokens.delete(accessToken);
+  }
+
+  revokeRefreshToken(refreshToken: string): void {
+    this.refreshTokens.delete(refreshToken);
   }
 
   addUserToken(accessToken: string, user: FakeOAuthUser): void {
@@ -398,6 +448,26 @@ export class FakeGitHubServer {
     }
     if (path === "/login/oauth/access_token" && method === "POST") {
       const params = new URLSearchParams(body);
+      const grantType = params.get("grant_type");
+      if (grantType === "refresh_token") {
+        const refreshToken = params.get("refresh_token") ?? "";
+        const entry = this.refreshTokens.get(refreshToken);
+        if (!entry) {
+          this.send(response, 200, { error: "bad_refresh_token" });
+          return;
+        }
+        this.userTokens.set(entry.accessToken, entry.user);
+        this.send(response, 200, {
+          access_token: entry.accessToken,
+          token_type: "bearer",
+          scope: "",
+          ...(entry.nextRefreshToken !== undefined
+            ? { refresh_token: entry.nextRefreshToken }
+            : { refresh_token: refreshToken }),
+          ...(entry.expiresInSeconds !== undefined ? { expires_in: entry.expiresInSeconds } : {}),
+        });
+        return;
+      }
       const code = params.get("code") ?? "";
       const entry = this.oauthCodes.get(code);
       if (!entry) {
@@ -408,6 +478,8 @@ export class FakeGitHubServer {
         access_token: entry.accessToken,
         token_type: "bearer",
         scope: "",
+        ...(entry.refreshToken !== undefined ? { refresh_token: entry.refreshToken } : {}),
+        ...(entry.expiresInSeconds !== undefined ? { expires_in: entry.expiresInSeconds } : {}),
       });
       return;
     }

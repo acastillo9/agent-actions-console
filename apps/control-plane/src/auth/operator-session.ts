@@ -8,12 +8,22 @@ import { findAllowedRepository, roleFromGitHubPermission, type Role } from "./po
 export const OPERATOR_SESSION_COOKIE = "aac_operator_session";
 export const OAUTH_STATE_COOKIE = "aac_oauth_state";
 export const OPERATOR_SESSION_PREFIX = "aac_os_";
+export const DEFAULT_OAUTH_REFRESH_LEEWAY_MS = 5 * 60 * 1000;
+
+export class OperatorSessionExpiredError extends Error {
+  constructor(message: string = "Operator session has expired") {
+    super(message);
+    this.name = "OperatorSessionExpiredError";
+  }
+}
 
 export interface OperatorSessionRecord {
   id: string;
   githubUserId: number;
   githubLogin: string;
   oauthAccessToken: string;
+  oauthRefreshToken: string | null;
+  oauthExpiresAt: string | null;
   createdAt: string;
   expiresAt: string;
   revokedAt: string | null;
@@ -24,6 +34,8 @@ interface OperatorSessionRow {
   github_user_id: string | number;
   github_login: string;
   oauth_token_encrypted: string;
+  oauth_refresh_token_encrypted: string | null;
+  oauth_expires_at: Date | string | null;
   created_at: Date | string;
   expires_at: Date | string;
   revoked_at: Date | string | null;
@@ -55,37 +67,107 @@ export class OperatorSessionStore {
     githubUserId: number;
     githubLogin: string;
     oauthAccessToken: string;
+    oauthRefreshToken?: string | null;
+    oauthExpiresInSeconds?: number | null;
     rotatedFrom?: string | null;
-  }): Promise<{ id: string; token: string; expiresAt: string }> {
+    nowMs?: number;
+  }): Promise<{ id: string; token: string; expiresAt: string; oauthExpiresAt: string | null }> {
     const id = randomUUID();
     const token = `${OPERATOR_SESSION_PREFIX}${randomToken(32)}`;
-    const expiresAt = new Date(Date.now() + this.config.sessionTtlMs).toISOString();
+    const nowMs = input.nowMs ?? Date.now();
+    const refreshToken =
+      typeof input.oauthRefreshToken === "string" && input.oauthRefreshToken.length > 0
+        ? input.oauthRefreshToken
+        : null;
+    const oauthExpiresAtMs =
+      typeof input.oauthExpiresInSeconds === "number" &&
+      Number.isFinite(input.oauthExpiresInSeconds) &&
+      input.oauthExpiresInSeconds > 0
+        ? nowMs + Math.floor(input.oauthExpiresInSeconds) * 1000
+        : null;
+    const oauthExpiresAt = oauthExpiresAtMs !== null ? new Date(oauthExpiresAtMs).toISOString() : null;
+    // When GitHub issues an expiring token without a refresh token, cap the
+    // operator session TTL so it never outlives the underlying OAuth token.
+    const defaultExpiresAtMs = nowMs + this.config.sessionTtlMs;
+    const effectiveExpiresAtMs =
+      oauthExpiresAtMs !== null && refreshToken === null
+        ? Math.min(defaultExpiresAtMs, oauthExpiresAtMs)
+        : defaultExpiresAtMs;
+    const expiresAt = new Date(effectiveExpiresAtMs).toISOString();
     const encrypted = encryptSecret(input.oauthAccessToken, this.config.sessionSecret);
+    const encryptedRefresh =
+      refreshToken !== null ? encryptSecret(refreshToken, this.config.sessionSecret) : null;
     await this.pool.query(
       `INSERT INTO operator_sessions
-         (id, token_hash, github_user_id, github_login, oauth_token_encrypted, expires_at, rotated_from)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+         (id, token_hash, github_user_id, github_login, oauth_token_encrypted,
+          oauth_refresh_token_encrypted, oauth_expires_at, expires_at, rotated_from)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [
         id,
         this.hashSessionToken(token),
         input.githubUserId,
         input.githubLogin,
         encrypted,
+        encryptedRefresh,
+        oauthExpiresAt,
         expiresAt,
         input.rotatedFrom ?? null,
       ],
     );
-    return { id, token, expiresAt };
+    return { id, token, expiresAt, oauthExpiresAt };
+  }
+
+  async updateOAuthTokens(
+    id: string,
+    input: {
+      oauthAccessToken: string;
+      oauthRefreshToken?: string | null;
+      oauthExpiresInSeconds?: number | null;
+      nowMs?: number;
+    },
+  ): Promise<{ oauthExpiresAt: string | null }> {
+    const nowMs = input.nowMs ?? Date.now();
+    const encryptedAccess = encryptSecret(input.oauthAccessToken, this.config.sessionSecret);
+    const refreshToken =
+      typeof input.oauthRefreshToken === "string" && input.oauthRefreshToken.length > 0
+        ? input.oauthRefreshToken
+        : null;
+    const encryptedRefresh =
+      refreshToken !== null ? encryptSecret(refreshToken, this.config.sessionSecret) : null;
+    const oauthExpiresAt =
+      typeof input.oauthExpiresInSeconds === "number" &&
+      Number.isFinite(input.oauthExpiresInSeconds) &&
+      input.oauthExpiresInSeconds > 0
+        ? new Date(nowMs + Math.floor(input.oauthExpiresInSeconds) * 1000).toISOString()
+        : null;
+    await this.pool.query(
+      `UPDATE operator_sessions
+       SET oauth_token_encrypted = $2,
+           oauth_refresh_token_encrypted = COALESCE($3, oauth_refresh_token_encrypted),
+           oauth_expires_at = $4
+       WHERE id = $1 AND revoked_at IS NULL`,
+      [id, encryptedAccess, encryptedRefresh, oauthExpiresAt],
+    );
+    return { oauthExpiresAt };
   }
 
   private mapRow(row: OperatorSessionRow): OperatorSessionRecord | null {
     const oauthAccessToken = decryptSecret(row.oauth_token_encrypted, this.config.sessionSecret);
     if (oauthAccessToken === null) return null;
+    const oauthRefreshToken =
+      row.oauth_refresh_token_encrypted !== null && row.oauth_refresh_token_encrypted !== undefined
+        ? decryptSecret(row.oauth_refresh_token_encrypted, this.config.sessionSecret)
+        : null;
     return {
       id: row.id,
       githubUserId: Number(row.github_user_id),
       githubLogin: row.github_login,
       oauthAccessToken,
+      oauthRefreshToken,
+      oauthExpiresAt:
+        row.oauth_expires_at !== null && row.oauth_expires_at !== undefined
+          ? iso(row.oauth_expires_at)
+          : null,
       createdAt: iso(row.created_at),
       expiresAt: iso(row.expires_at),
       revokedAt: row.revoked_at === null ? null : iso(row.revoked_at),
@@ -202,20 +284,77 @@ function sleep(ms: number): Promise<void> {
 export class PermissionService {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<Role | null>>();
+  private readonly refreshInFlight = new Map<string, Promise<OperatorSessionRecord>>();
   private readonly retryDelayMs: number;
+  private readonly oauthRefreshLeewayMs: number;
 
   constructor(
     private readonly config: ControlPlaneConfig,
     private readonly github: GitHubClient,
     private readonly sessions: OperatorSessionStore,
     private readonly now: () => number = Date.now,
-    options: { retryDelayMs?: number } = {},
+    options: { retryDelayMs?: number; oauthRefreshLeewayMs?: number } = {},
   ) {
     this.retryDelayMs = options.retryDelayMs ?? 250;
+    this.oauthRefreshLeewayMs = options.oauthRefreshLeewayMs ?? DEFAULT_OAUTH_REFRESH_LEEWAY_MS;
   }
 
   clearCache(): void {
     this.cache.clear();
+  }
+
+  clearSessionCache(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+  }
+
+  private async expireSession(sessionId: string, reason: string): Promise<never> {
+    await this.sessions.revokeById(sessionId);
+    this.clearSessionCache(sessionId);
+    throw new OperatorSessionExpiredError(reason);
+  }
+
+  private async refreshSessionOAuthToken(
+    session: OperatorSessionRecord,
+  ): Promise<OperatorSessionRecord> {
+    const existing = this.refreshInFlight.get(session.id);
+    if (existing !== undefined) return existing;
+
+    const refresh = (async (): Promise<OperatorSessionRecord> => {
+      if (session.oauthRefreshToken === null) {
+        return this.expireSession(session.id, "GitHub OAuth token expired without refresh token");
+      }
+      let tokens;
+      try {
+        tokens = await this.github.refreshOAuthToken(session.oauthRefreshToken);
+      } catch (error) {
+        if (isTransientGitHubPermissionError(error)) {
+          throw error;
+        }
+        return this.expireSession(session.id, "GitHub OAuth token refresh failed");
+      }
+      const updated = await this.sessions.updateOAuthTokens(session.id, {
+        oauthAccessToken: tokens.accessToken,
+        oauthRefreshToken: tokens.refreshToken,
+        oauthExpiresInSeconds: tokens.expiresInSeconds,
+        nowMs: this.now(),
+      });
+      return {
+        ...session,
+        oauthAccessToken: tokens.accessToken,
+        oauthRefreshToken: tokens.refreshToken ?? session.oauthRefreshToken,
+        oauthExpiresAt: updated.oauthExpiresAt,
+      };
+    })().finally(() => {
+      if (this.refreshInFlight.get(session.id) === refresh) {
+        this.refreshInFlight.delete(session.id);
+      }
+    });
+
+    this.refreshInFlight.set(session.id, refresh);
+    return refresh;
   }
 
   private cacheKey(actor: OperatorActor, owner: string, name: string): string {
@@ -265,6 +404,21 @@ export class PermissionService {
     return refresh;
   }
 
+  private async fetchRepositoryAccessWithRetry(
+    accessToken: string,
+    owner: string,
+    name: string,
+    login: string,
+  ) {
+    try {
+      return await this.github.getRepositoryAccess(accessToken, owner, name, login);
+    } catch (firstError) {
+      if (!isTransientGitHubPermissionError(firstError)) throw firstError;
+      await sleep(this.retryDelayMs);
+      return await this.github.getRepositoryAccess(accessToken, owner, name, login);
+    }
+  }
+
   private async refreshRole(
     actor: OperatorActor,
     allowed: { owner: string; name: string; id?: number },
@@ -275,26 +429,78 @@ export class PermissionService {
     let role: Role | null = null;
     let transientError = false;
     try {
-      const session = await this.sessions.findValidById(actor.sessionId, nowMs);
-      if (session !== null && session.githubLogin.toLowerCase() === actor.login.toLowerCase()) {
+      let session = await this.sessions.findValidById(actor.sessionId, nowMs);
+      if (session === null) {
+        this.clearSessionCache(actor.sessionId);
+        throw new OperatorSessionExpiredError("Operator session is expired or revoked");
+      }
+      if (session.githubLogin.toLowerCase() === actor.login.toLowerCase()) {
+        let refreshedThisCall = false;
+        const oauthExpiresAtMs =
+          session.oauthExpiresAt !== null ? Date.parse(session.oauthExpiresAt) : null;
+        if (
+          oauthExpiresAtMs !== null &&
+          !Number.isNaN(oauthExpiresAtMs) &&
+          oauthExpiresAtMs - this.oauthRefreshLeewayMs <= nowMs
+        ) {
+          if (session.oauthRefreshToken !== null) {
+            try {
+              session = await this.refreshSessionOAuthToken(session);
+              refreshedThisCall = true;
+            } catch (refreshError) {
+              if (refreshError instanceof OperatorSessionExpiredError) throw refreshError;
+              // If refresh failed transiently and the current token hasn't expired yet,
+              // try the current token; otherwise propagate transient failure without revoking.
+              if (oauthExpiresAtMs <= nowMs) throw refreshError;
+            }
+          } else if (oauthExpiresAtMs <= nowMs) {
+            return await this.expireSession(
+              session.id,
+              "GitHub OAuth token expired without refresh token",
+            );
+          }
+        }
+
         let access;
         try {
-          access = await this.github.getRepositoryAccess(
+          access = await this.fetchRepositoryAccessWithRetry(
             session.oauthAccessToken,
             allowed.owner,
             allowed.name,
             session.githubLogin,
           );
-        } catch (firstError) {
-          if (!isTransientGitHubPermissionError(firstError)) throw firstError;
-          await sleep(this.retryDelayMs);
-          access = await this.github.getRepositoryAccess(
-            session.oauthAccessToken,
-            allowed.owner,
-            allowed.name,
-            session.githubLogin,
-          );
+        } catch (accessError) {
+          if (accessError instanceof GitHubApiError && accessError.status === 401) {
+            if (!refreshedThisCall && session.oauthRefreshToken !== null) {
+              session = await this.refreshSessionOAuthToken(session);
+              refreshedThisCall = true;
+              try {
+                access = await this.fetchRepositoryAccessWithRetry(
+                  session.oauthAccessToken,
+                  allowed.owner,
+                  allowed.name,
+                  session.githubLogin,
+                );
+              } catch (retryError) {
+                if (retryError instanceof GitHubApiError && retryError.status === 401) {
+                  return await this.expireSession(
+                    session.id,
+                    "GitHub OAuth token rejected after refresh",
+                  );
+                }
+                throw retryError;
+              }
+            } else {
+              return await this.expireSession(
+                session.id,
+                "GitHub OAuth token is expired or invalid",
+              );
+            }
+          } else {
+            throw accessError;
+          }
         }
+
         if (
           access.permission !== "none" &&
           (allowed.id === undefined ||
@@ -308,6 +514,7 @@ export class PermissionService {
         }
       }
     } catch (error) {
+      if (error instanceof OperatorSessionExpiredError) throw error;
       role = null;
       transientError = isTransientGitHubPermissionError(error);
     }

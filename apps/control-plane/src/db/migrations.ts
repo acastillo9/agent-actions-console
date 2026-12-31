@@ -1072,6 +1072,14 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE runs ADD COLUMN IF NOT EXISTS thinking_level text;
     `,
   },
+  {
+    id: 9,
+    name: "operator_sessions_oauth_refresh",
+    sql: `
+      ALTER TABLE operator_sessions ADD COLUMN IF NOT EXISTS oauth_refresh_token_encrypted text;
+      ALTER TABLE operator_sessions ADD COLUMN IF NOT EXISTS oauth_expires_at timestamptz;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;
