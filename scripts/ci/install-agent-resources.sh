@@ -7,6 +7,7 @@ set -euo pipefail
 
 PI_VERSION="1.12.0"
 PI_SUBAGENTS_VERSION="0.91.0"
+PNPM_VERSION="11.5.3"
 SUPERPOWERS_VERSION="7.1.0"
 SUPERPOWERS_COMMIT="522986dabe61efd8bee711a6ffe30df679cf6195"
 RESOURCE_DIR="${AGENT_RESOURCES_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/agent-resources}"
@@ -24,6 +25,8 @@ mkdir -p "${RESOURCE_DIR}"
 PI_DIR="${RESOURCE_DIR}/pi"
 PI_SUBAGENTS_DIR="${PI_DIR}/node_modules/pi-subagents"
 if [ ! -x "${PI_DIR}/node_modules/.bin/pi" ] \
+  || [ ! -x "${PI_DIR}/node_modules/.bin/pnpm" ] \
+  || ! grep -q "\"pnpm\": \"${PNPM_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null \
   || [ ! -f "${PI_SUBAGENTS_DIR}/bundle/index.js" ] \
   || ! grep -q "\"@earendil-works/pi-coding-agent\": \"${PI_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null \
   || ! grep -q "\"pi-subagents\": \"${PI_SUBAGENTS_VERSION}\"" "${PI_DIR}/package.json" 2>/dev/null; then
@@ -35,7 +38,8 @@ if [ ! -x "${PI_DIR}/node_modules/.bin/pi" ] \
   "private": true,
   "dependencies": {
     "@earendil-works/pi-coding-agent": "${PI_VERSION}",
-    "pi-subagents": "${PI_SUBAGENTS_VERSION}"
+    "pi-subagents": "${PI_SUBAGENTS_VERSION}",
+    "pnpm": "${PNPM_VERSION}"
   },
   "overrides": {
     "protobufjs": "7.6.6"

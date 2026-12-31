@@ -6,7 +6,7 @@ outline: deep
 
 # Threat Model and Production Decisions
 
-**Date:** 2026-12-20 (Phase 4), updated 2026-12-27 (Phase 5 operations)
+**Date:** 2026-12-20 (Phase 4), updated 2026-12-31 (hosted runner isolation)
 **Scope:** Production hardening and operations for the browser console that supervises
 `pi --mode rpc` + Superpowers on ephemeral GitHub Actions runners: Phase 4 auth/dispatch/audit/
 checkpoint hardening, Plans 1–4 factory bootstrap/publication/Jira intake and lifecycle sync, and
@@ -58,8 +58,11 @@ flowchart LR
 
   subgraph Runner["Ephemeral Actions runner"]
     Client["Outbound remote runner\nOIDC -> short-lived session"]
-    Pi["pi --mode rpc\nfixed argv, shell:false"]
-    SP["Pinned Superpowers + companion"]
+    Egress["Host proxy\nreal provider credentials"]
+    subgraph Guest["Linux sandbox: loopback only"]
+      Pi["pi --mode rpc\ndecoy credentials"]
+      SP["Pinned Superpowers + companion"]
+    end
     Session["Bounded checkpoint\ncapture/restore"]
   end
 
@@ -74,6 +77,8 @@ flowchart LR
   RWS -->|verify JWKS| OIDC
   API -->|login/permission check| OAuth
   Client --> Pi --> SP
+  Pi -->|Unix socket| Egress
+  Egress -->|verified HTTPS| Provider["Selected model API"]
   Client --> Session
   Client -->|runner-auth checkpoint API| TLS
 ```
@@ -183,11 +188,10 @@ flowchart LR
   no static runner token secret, no input/secret interpolation into run scripts, bounded redacted
   artifact upload, and timeout below six hours. It checks out its own trusted source first, builds
   before target checkout, obtains a brokered target read token, then checks out the allowlisted
-  target separately only after immutable identity checks. Model credentials are owned by the
-  central repository secret `PI_AUTH_JSON`, written mode 0600 into an ephemeral agent dir for the
-  job only; the runner never prints or streams environments/credentials. Untrusted repository/PR
-  code is not made safe by this system; only allowlisted trusted target repositories should be
-  configured, and changing the central workflow repository requires platform trust.
+  target separately only after immutable identity checks. A mandatory Linux canary precedes the
+  only step receiving `PI_AUTH_JSON`. The host bridge consumes that secret for its proxy. There is
+  no provider credential file on the checkout or in the agent environment. Only allowlist trusted
+  targets. Changing the central workflow repository requires platform trust.
 
 ### Boundary 3b — Jira Cloud intake (Plan 3)
 
@@ -288,14 +292,34 @@ flowchart LR
   `--no-session`; browser input never reaches argv or a shell. Prompts/dialogs are JSONL stdin only.
   Command lanes remain separated (`dialog_response` lane; clear_queue before abort). Prompt
   acceptance is not completion; only `agent_settled` ends active work.
-- The companion extension executes inside the trusted Pi process with OS permissions and is
-  defense-in-depth, not a sandbox. Workflow permissions remain read-only for contents; nothing
-  auto-pushes/creates PRs/merges during normal runs.
-- For a verified target whose immutable ID matches the central console repository, the hosted job
-  creates an empty PostgreSQL cluster in runner temp storage using the runner OS account. It accepts
-  only local peer authentication through a private Unix socket, with TCP disabled. Pi can administer
-  that disposable cluster. The setup uses no production connection, database password, or target
-  setup script. The cluster stays outside the checkout and the uploaded artifact directory.
+- **Hosted OS isolation:** The remote Actions CLI requires `--sandbox`. Bubblewrap starts Pi,
+  companion extensions, subagents and repository commands with no host network route, a separate
+  PID namespace and `/proc`, isolated IPC and mounts, dropped capabilities and nested user
+  namespaces disabled. The runner passes an explicit environment and mounts selected OS files,
+  tools and pinned extensions read-only. The runner home, general temp directory, host sockets,
+  checkout grant, Actions environment files, provider secrets and OIDC credentials stay outside.
+  Writes are confined to the target, session directory and private scratch space. The target
+  `.git/hooks` is covered by an empty read-only directory and `.git/config` is read-only. Host Git
+  helpers use a restricted environment with hooks and filesystem monitors disabled. The companion's
+  command checks remain defense in depth. A failed canary, missing namespace support, invalid
+  configuration or failed proxy startup stops execution. There is no unsandboxed retry.
+- **Egress and credential separation:** A guest loopback forwarder reaches a private Unix socket
+  outside the namespace. The proxy terminates CONNECT with a per-run certificate whose private key
+  stays on the host. It refuses plaintext traffic and arbitrary TCP tunnels. It rechecks the HTTP
+  authority, pins a public IPv4 DNS result for each upstream connection, rejects mixed public and
+  special-use answers (including loopback, RFC1918 and link-local `169.254.169.254`), and verifies
+  upstream TLS using the original DNS name. IP literals, IPv6, wildcards and redirects are denied.
+  The only authenticated guest operation is a POST matching the selected model, provider route and
+  random decoy in the guest's `auth.json`. Copilot OAuth refresh uses a fixed host-only GitHub
+  endpoint; an account token can select only a known Copilot API host. Credential-free reads are
+  limited to control-plane health checks and explicitly configured registries. The proxy rebuilds
+  headers, refuses encoded responses, suppresses upstream error bodies, and removes literal and
+  URL-encoded injected credentials across stream chunks. Denial events contain a fixed category
+  only. The authenticated runner relay continues directly from the host.
+- **Test database:** For the verified console repository only, the guest starts an empty PostgreSQL
+  cluster under its own `/tmp`, with local peer authentication over a private Unix socket and TCP
+  disabled. Tests can administer the cluster. The database process shares the agent's isolation and
+  exits with the PID namespace. There is no host database socket, production connection or password.
 - **Bootstrap and completion authority are host-owned.** Only the control plane generates the
   deterministic `start`/objective `prompt` commands after pending-run/runner correlation and
   registration; automatic runs require explicit stored `start_mode=automatic` (manual and external
@@ -440,7 +464,7 @@ flowchart LR
 | Stolen browser session cookie | HttpOnly SameSite Strict Secure cookie, bounded expiry/rotation, logout revocation, current repo permission re-check bounded cache, Origin/CSRF checks, no tokens in URLs/storage | Production auth/session tests, CSRF/Origin/fixation/expiry/revocation tests, e2e |
 | Stolen runner token / replay | Production rejects static runner tokens; OIDC signature/claims/audience/issuer/expiry/replay; hashed short-lived bound runner sessions; one writer per run; revocation + grace; tokens never logged/persisted/broadcast | Generated-key JWKS OIDC claim substitution tests, replay/expiry/takeover/revocation tests, redaction canaries |
 | Stolen GitHub App credential / broad token | App JWT short-lived; installation token least privilege/cached; fixed workflow/repo/ref/input validation; idempotent dispatch; never expose tokens to browser/logs; secrets from env only | App API fixture tests, invalid repo/fork/workflow/input rejection, dispatch idempotency/correlation/concurrency tests |
-| Stolen model provider credential | Secret only in runner job env; mode-0600 auth file in ephemeral agent dir; never printed/streamed/uploaded; redacted at runner/control plane | Redaction canary tests across assistant/tool/error/output/artifact paths, static workflow checks |
+| Stolen model provider credential or unauthorized egress | Host-only credential injection, decoy auth file, isolated network/PID/mounts, exact HTTPS routes, pinned public DNS answers and filtered responses | `tests/static/sandbox-canary.mjs` (real Linux namespaces, `--noproxy`, fake upstreams), `packages/runner-bridge/test/security/egress.test.ts`, static workflow checks |
 | Replayed OIDC / attempt takeover | `jti`/hash replay store, exp/nbf/audience/issuer checks, repo ID/owner/run ID/attempt/event/ref/SHA/workflow claims, allowlist, session binding, active writer, mismatch rejection | OIDC fixtures per claim substitution, repository A token registering B, wrong attempt/takeover tests |
 | Cross-run commands/subscriptions | Operator WS run binding checked against repo authorization; events validated against registered run ID; commands run-scoped/deduped; runner registered run ID binding; no cross-run broadcast | Cross-repo denial tests, runner A/B routing tests, WS event mismatch tests |
 | Malicious repository instructions/output/Markdown/paths | Text-only rendering/no raw HTML/remote images/https links; Zod schemas; safe repo-relative paths (traversal/absolute/backslash/NUL/symlink rejection); artifact/checkpoint bounds; agent text cannot authorize; trusted workflow/ref only; untrusted PR code out of scope | XSS/URL/remote-image tests, artifact/symlink/traversal tests, authorization tests, static workflow checks |
@@ -462,12 +486,14 @@ flowchart LR
   values and common patterns; a model or malicious repository can encode secrets it learned or
   print unknown formats. Treat runner outputs/artifacts/checkpoint session data as sensitive private
   data protected by access control and encryption, not as safely publishable.
-- **Arbitrary untrusted target repository code is not made safe to run with credentials.** The
-  central trusted workflow builds its own source first and uses a one-time read-only token to check
-  out an allowlisted target into a separate directory; Pi then runs with model credentials and the
-  job's OS permissions. Operators must only allowlist target repositories/refs they trust. Pull
-  request code is never checked out by the trusted workflow. Central workflow repository
-  maintainers must be trusted because they can change the reviewed workflow.
+- **Allowed destinations can receive repository content.** Code in the sandbox can use its decoy to
+  spend the selected model's quota and send prompts, and can make reads at any enabled registry.
+  Review those destinations and leave registries disabled unless needed. Isolation depends on the
+  host kernel, trusted workflow, runner bridge, proxy, provider and selected toolchain. A compromised
+  upstream could transform secrets; the response filter handles known values, not arbitrary encodings.
+  Resource exhaustion, prompt injection, and malicious changes in the writable checkout still require
+  operator controls. Allowlist only trusted repositories/refs. The default local bridge runs with
+  the developer's own permissions and normal Pi credentials.
 - **In-flight state is never restored.** A checkpoint cannot capture an active tool, subagent, RPC
   command, or blocking dialog; those runs either wait/abort to a safe boundary or fail explicitly.
   A live runner process cannot be resumed.
@@ -481,10 +507,10 @@ flowchart LR
 - **GitHub-hosted job lifetime** remains bounded by Actions limits; the runner enforces a shorter
   deadline with finalization reserve. A human wait beyond the deadline is checkpointed (if safe) or
   fails closed, not kept alive by suspending a process.
-- **Factory gates are host policy, not a sandbox; publication is not repository-code safe.**
+- **Factory approvals and publication remain separate from isolation.**
   `factory_v1` enforces structured decisions and verification evidence at lifecycle/finalization,
   but a trusted operator can still record an authorized verification exception, and agent/companion
-  code runs with job OS permissions. Plan 2 adds a fixed control-plane publisher using a separate
+  code can modify the sandboxed target. Plan 2 adds a fixed control-plane publisher using a separate
   Publisher App and persists independently verified PR receipts before `push_pr` can be treated as
   published; the publisher validates bundle ancestry/diff/tree without executing repository code,
   requires a branch-like base ref, and default-denies only `.github/workflows/**` (other sensitive

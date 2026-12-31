@@ -148,8 +148,9 @@ Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
 
 | Name | Kind | Required | Purpose |
 |---|---|---|---|
-| `PI_AUTH_JSON` | Secret | Yes | Pi provider auth JSON written to an ephemeral file with mode `0600`. Each configured model requires access through its provider, including the GitHub Copilot subscription for GPT-6.3 Astra. |
-| `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS URL. |
+| `PI_AUTH_JSON` | Secret | Yes | [Host proxy credentials](/deployment/github-setup#repository-secret) for the selected provider. The sandbox receives a decoy in `auth.json`. |
+| `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS `PUBLIC_URL`. The sandbox can read only public health endpoints. |
+| `SANDBOX_REGISTRY_HOSTS` | Variable | No | Up to eight exact public registry DNS names, comma-separated. Empty disables registry access. HTTPS GET/HEAD only, e.g. `registry.npmjs.org`. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Variable | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
 | `INACTIVITY_TIMEOUT_MS` | Variable | No | Default 30 minutes. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | Variable | No | Default 30 minutes; never auto-approves. |

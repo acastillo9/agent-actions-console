@@ -294,6 +294,10 @@ jobs:
         working-directory: .agent-runner
         run: pnpm build:packages
 
+      - name: Require Linux bubblewrap and the host egress proxy
+        working-directory: .agent-runner
+        run: bash scripts/ci/prepare-runner-sandbox.sh
+
       - name: Install pinned Pi and Superpowers resources
         working-directory: .agent-runner
         env:
@@ -395,44 +399,29 @@ jobs:
           NODE
           echo "RESOLVED_TARGET_SHA=${TARGET_SHA}" >> "$GITHUB_ENV"
 
-      - name: Prepare PostgreSQL for console tests
+      - name: Select PostgreSQL tools for sandboxed console tests
         if: inputs.target_repository_id == github.repository_id
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          # Use the hosted runner's server and matching pg_dump/pg_restore.
+          # The server and socket are created inside the agent namespace.
           # The development headers can belong to a client-only installation.
           if ! pg_bin="$(pg_config --bindir)" || [ ! -x "${pg_bin}/initdb" ]; then
             servers=(/usr/lib/postgresql/*/bin/initdb)
             pg_bin="$(dirname "${servers[-1]}")"
           fi
-          cluster="${RUNNER_TEMP}/aac-pg"
-          "${pg_bin}/initdb" -D "${cluster}" --auth-local=peer --auth-host=reject
-          "${pg_bin}/pg_ctl" -D "${cluster}" -l "${cluster}/server.log" \
-            -o "-h '' -k '${cluster}'" -w -t 30 start
-          test_url="postgres:///postgres?host=${cluster}&user=$(id -un)"
-          "${pg_bin}/psql" -X -w -d "${test_url}" -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
-          printf '%s\n' "${pg_bin}" >> "$GITHUB_PATH"
-          printf 'TEST_DATABASE_URL=%s\n' "${test_url}" >> "$GITHUB_ENV"
+          test -x "${pg_bin}/initdb"
+          printf 'SANDBOX_PG_BIN=%s\n' "${pg_bin}" >> "$GITHUB_ENV"
 
-      - name: Configure Pi credentials from secrets
-        env:
-          PI_AUTH_JSON: ${{ secrets.PI_AUTH_JSON }}
-        run: |
-          set -euo pipefail
-          umask 077
-          if [ -z "${PI_AUTH_JSON:-}" ]; then
-            echo "PI_AUTH_JSON secret is required" >&2
-            exit 1
-          fi
-          PI_AGENT_DIR="${RUNNER_TEMP}/pi-agent"
-          mkdir -p "${PI_AGENT_DIR}"
-          printf '%s' "${PI_AUTH_JSON}" > "${PI_AGENT_DIR}/auth.json"
-          chmod 600 "${PI_AGENT_DIR}/auth.json"
-          echo "PI_CODING_AGENT_DIR=${PI_AGENT_DIR}" >> "$GITHUB_ENV"
+      - name: Verify sandbox isolation before provider access
+        working-directory: .agent-runner
+        timeout-minutes: 2
+        run: node --test tests/static/sandbox-canary.mjs
 
       - name: Start remote Pi bridge
         env:
+          PI_AUTH_JSON: ${{ secrets.PI_AUTH_JSON }}
+          SANDBOX_REGISTRY_HOSTS: ${{ vars.SANDBOX_REGISTRY_HOSTS }}
           AGENT_RESOURCES_DIR: ${{ runner.temp }}/agent-resources
           RUN_ARTIFACT_DIR: ${{ runner.temp }}/runner-artifacts
           CONTROL_PLANE_URL: ${{ vars.CONTROL_PLANE_URL }}
@@ -461,6 +450,8 @@ jobs:
           RUN_DEADLINE_MS: ${{ vars.RUN_DEADLINE_MS }}
         run: |
           set -euo pipefail
+          umask 077
+          test -n "${PI_AUTH_JSON:-}" || { echo "PI_AUTH_JSON secret is required" >&2; exit 1; }
           INACTIVITY="${INPUT_INACTIVITY_TIMEOUT_MS:-${INACTIVITY_TIMEOUT_MS:-1800000}}"
           case "${INACTIVITY}" in
             *[!0-9]*|"") echo "Invalid INACTIVITY_TIMEOUT_MS" >&2; exit 1 ;;
@@ -483,7 +474,6 @@ jobs:
           SUPERPOWERS_DIR="${AGENT_RESOURCES_DIR}/superpowers"
           COMPANION_EXTENSION="${GITHUB_WORKSPACE}/.agent-runner/packages/pi-extension/src/index.ts"
           TARGET_DIR="${GITHUB_WORKSPACE}/target"
-          export PATH="${PI_BIN_DIR}:${PATH}"
           EXTRA_ARGS=()
           if [ -n "${RUN_THINKING_LEVEL:-}" ] && [ "${RUN_THINKING_LEVEL}" != "default" ]; then
             EXTRA_ARGS+=(--thinking "${RUN_THINKING_LEVEL}")
@@ -495,10 +485,11 @@ jobs:
             fi
             EXTRA_ARGS+=(--extension "${SUBAGENTS_DIR}" --execution-mode subagent)
           fi
-          node "${GITHUB_WORKSPACE}/.agent-runner/packages/runner-bridge/dist/cli.js" --remote \
+          exec node "${GITHUB_WORKSPACE}/.agent-runner/packages/runner-bridge/dist/cli.js" --remote --sandbox \
             --cwd "${TARGET_DIR}" \
             --pi-bin "${PI_BIN_PATH}" \
             --session-dir "${RUNNER_TEMP}/pi-sessions" \
+            --startup-timeout-ms 90000 \
             --extension "${SUPERPOWERS_DIR}" \
             --extension "${COMPANION_EXTENSION}" \
             --model "$RUN_MODEL" \
@@ -509,16 +500,6 @@ jobs:
             --run-sha "$RESOLVED_TARGET_SHA" \
             --start-mode "${RUN_START_MODE}" \
             --supervision-policy "${RUN_SUPERVISION_POLICY}"
-
-      - name: Stop PostgreSQL for console tests
-        if: always() && inputs.target_repository_id == github.repository_id
-        timeout-minutes: 1
-        run: |
-          set -euo pipefail
-          cluster="${RUNNER_TEMP}/aac-pg"
-          if [ -f "${cluster}/postmaster.pid" ]; then
-            pg_ctl -D "${cluster}" -m fast -w -t 30 stop
-          fi
 
       - name: Upload bounded redacted run artifacts
         if: always()

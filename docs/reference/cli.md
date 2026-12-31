@@ -23,6 +23,7 @@ The bridge listens only on loopback. `--host` rejects anything except `127.0.0.1
 | `--port` | `4310` | `0` chooses an ephemeral loopback port. |
 | `--cwd` | Process cwd | Target repository directory; must exist. |
 | `--pi-bin` | `$PI_BIN` or `pi` | Bare command or path-like executable. |
+| `--sandbox` | Off locally | Linux bubblewrap and a host HTTPS proxy. Requires a supported model, separate session directory, local Pi path and `PI_AUTH_JSON`. |
 | `--session-dir` | `./.agent-actions-console/sessions` | Explicit Pi session directory; Pi is never started with `--no-session`. |
 | `--extension` | None | Repeatable. Local path or pinned `npm:`/`git:`/`https:` spec. |
 | `--skill` | None | Repeatable local skill file or directory. |
@@ -62,9 +63,10 @@ CONTROL_PLANE_OIDC_AUDIENCE=agent-actions-console-production \
 RUN_WORKFLOW_REF=refs/heads/main RUN_WORKFLOW_SHA=<40-hex> \
 RUN_REPOSITORY_OWNER=acme RUN_REPOSITORY_NAME=target RUN_REPOSITORY_ID=42 \
 RUN_GITHUB_RUN_ID=123 RUN_GITHUB_RUN_ATTEMPT=1 RUN_REF=main RUN_SHA=<40-hex> \
-node packages/runner-bridge/dist/cli.js --remote \
+node packages/runner-bridge/dist/cli.js --remote --sandbox \
   --cwd /path/to/checked-out-ref \
-  --pi-bin /path/to/pinned/pi \
+  --pi-bin "$AGENT_RESOURCES_DIR/pi/node_modules/.bin/pi" \
+  --model opencode-go/kimi-k3.1-pro \
   --session-dir "$RUNNER_TEMP/pi-sessions" \
   --extension /path/to/pinned/superpowers \
   --extension packages/pi-extension/src/index.ts \
@@ -76,6 +78,9 @@ node packages/runner-bridge/dist/cli.js --remote \
 | Flag | Environment | Default | Notes |
 |---|---|---|---|
 | `--remote` | — | Off | Enables outbound mode. |
+| `--sandbox` | — | Required on Actions | Isolate Pi and its tools. No unsandboxed fallback. |
+| — | `PI_AUTH_JSON` | Required for sandbox | Host provider credentials. The CLI rejects this secret outside sandbox mode. |
+| — | `SANDBOX_REGISTRY_HOSTS` | None | [Optional public registry hosts](/operations#runner-isolation) for HTTPS GET/HEAD. |
 | `--control-plane-url` | `CONTROL_PLANE_URL` | Required | HTTPS/WSS required for non-loopback. |
 | `--oidc-audience` | `CONTROL_PLANE_OIDC_AUDIENCE` | Required with OIDC request env | Matches control-plane audience. |
 | — | `RUNNER_OIDC_TOKEN` | None | Static OIDC token for manual/tests; env only. |

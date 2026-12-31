@@ -16,6 +16,7 @@ import {
   type PublicationDiffStatus,
   type PublicationFailureCode,
 } from "@agent-actions-console/protocol";
+import { runnerGitEnv } from "./git-env.js";
 
 export class PublicationCaptureError extends Error {
   constructor(
@@ -65,19 +66,6 @@ interface GitResult {
   truncated: boolean;
 }
 
-const GIT_READ_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  GIT_EXTERNAL_DIFF: "",
-  GIT_PAGER: "cat",
-  PAGER: "cat",
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_OPTIONAL_LOCKS: "0",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_ATTR_NOSYSTEM: "1",
-  GIT_NO_REPLACE_OBJECTS: "1",
-  LC_ALL: "C",
-};
-
 function execGit(
   cwd: string,
   args: string[],
@@ -94,7 +82,7 @@ function execGit(
         timeout: options.timeoutMs ?? 30_000,
         maxBuffer: maxBytes + 1_048_576,
         encoding: "buffer",
-        env: GIT_READ_ENV,
+        env: runnerGitEnv,
         windowsHide: true,
       },
       (error, stdout, stderr) => {

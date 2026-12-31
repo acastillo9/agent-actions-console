@@ -167,11 +167,11 @@ templates in `deploy/`).
    WebSocket/audit/metrics routes require a GitHub-authenticated operator session; `/api/session`
    is auth-mode discovery and the Jira webhook is HMAC-authenticated. Do not bypass ingress or
    publish shared tokens or database/metrics/audit ports.
-5. **Allow only trusted workflow/target repositories/refs.** Production is not a sandbox for
-   untrusted repository code: the central workflow builds trusted console source first, brokers a
-   one-time read-only target token, then runs Pi in the allowlisted target checkout with model
-   credentials. Configure `GITHUB_WORKFLOW_REPOSITORY`, exact target allowlist, and allowed central
-   workflow refs deliberately. Target repositories need no console files.
+5. **Allow only trusted workflow/target repositories/refs.** The central workflow builds trusted
+   console source first, brokers a one-time read-only target token, then runs Pi in a Linux sandbox
+   with access to the selected model via the host proxy. Configure `GITHUB_WORKFLOW_REPOSITORY`,
+   exact target allowlist, and allowed central workflow refs deliberately. Target repositories need
+   no console files.
 
 ### Production control-plane configuration
 
@@ -485,6 +485,7 @@ Run `node packages/runner-bridge/dist/cli.js --help` for the authoritative list.
 | `--port` | `4310` | `0` picks an ephemeral loopback port |
 | `--cwd` | process cwd | Target repository; must exist and be a directory |
 | `--pi-bin` | `$PI_BIN` or `pi` | Bare command or path-like executable |
+| `--sandbox` | off locally | Linux only; requires a Git checkout, a Pi executable path, a separate session directory, a supported model and host `PI_AUTH_JSON`. See [runner isolation](#runner-isolation). |
 | `--session-dir` | `./.agent-actions-console/sessions` | Explicit Pi session directory (never `--no-session`) |
 | `--extension` | none | Repeatable. Local path or pinned `npm:`/`git:`/`https:` spec |
 | `--skill` | none | Repeatable local skill file/dir |
@@ -595,8 +596,8 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
 
 ## Remote runner mode
 
-The runner bridge adds `--remote` for outbound-only operation (no inbound listener) used by the
-Actions workflow:
+The hosted bridge uses `--remote --sandbox`. Only the host connects to the authenticated relay.
+The workflow supplies `PI_AUTH_JSON` to this step through its secret environment.
 
 ```bash
 CONTROL_PLANE_URL=https://console.example.com \
@@ -605,9 +606,10 @@ RUN_CONTROL_PLANE_RUN_ID=<optional dispatch correlation UUID> \
 RUN_WORKFLOW_REF=refs/heads/main RUN_WORKFLOW_SHA=<40-hex> \
 RUN_REPOSITORY_OWNER=acme RUN_REPOSITORY_NAME=target RUN_REPOSITORY_ID=42 \
 RUN_GITHUB_RUN_ID=123 RUN_GITHUB_RUN_ATTEMPT=1 RUN_REF=main RUN_SHA=<40-hex> \
-node packages/runner-bridge/dist/cli.js --remote \
+node packages/runner-bridge/dist/cli.js --remote --sandbox \
   --cwd /path/to/checked-out-ref \
-  --pi-bin /path/to/pinned/pi \
+  --pi-bin "$AGENT_RESOURCES_DIR/pi/node_modules/.bin/pi" \
+  --model opencode-go/kimi-k3.1-pro \
   --session-dir "$RUNNER_TEMP/pi-sessions" \
   --extension /path/to/pinned/superpowers \
   --extension packages/pi-extension/src/index.ts \
@@ -626,6 +628,7 @@ or URLs).
 | Flag / env | Default | Notes |
 |---|---|---|
 | `--remote` | off | Enables outbound remote mode |
+| `--sandbox` | required on Actions | Run Pi and its descendants in a private Linux namespace with host-mediated HTTPS |
 | `CONTROL_PLANE_URL` / `--control-plane-url` | required | Base URL; `wss://`/`https://` required for non-loopback |
 | `CONTROL_PLANE_OIDC_AUDIENCE` / `--oidc-audience` | required for OIDC request env | Matches control plane audience |
 | `RUNNER_OIDC_TOKEN` | none | Opt-in/manual/test static OIDC token (env only) |
@@ -731,8 +734,8 @@ endpoints; restore/download follow the same boundary.
   `factoryState/factoryStateReason`, gates, approvals, and verification failures; `GET
   /api/runs/:id/events` shows the durable command/event trail; `GET /api/audit?runId=...` shows
   bootstrap/exception/command actions. A `workflow_incomplete` result means required gates were
-  missing at normal shutdown, not that the process crashed. The companion pattern guard and host
-  gates are not a sandbox; Pi still runs with the trusted job's OS permissions.
+  missing at normal shutdown. The host checks completion independently of the companion command
+  guard and the Linux sandbox.
 
 ## Secure GitHub PR publication (Plan 2)
 
@@ -898,20 +901,23 @@ The reviewed workflow performs two separate checkouts:
 4. Checkpoint, publication, Jira synchronization, and audit continue to use the target repository;
    workflow dispatch and cancellation use the persisted central workflow repository.
 
-When the verified target is the console repository itself, the workflow initializes a job-local
-PostgreSQL cluster with the hosted runner's installed tools. It checks the connection with `SELECT 1`,
-exports `TEST_DATABASE_URL` for the private Unix socket, and puts the matching client tools on `PATH`.
-Run `pnpm test` and `pnpm test:integration` directly. The job stops the cluster during cleanup.
-If this step fails, check the hosted image's `initdb`, `pg_ctl` and `psql` installation. Other target
-repositories keep their own test setup.
+When the verified target is the console repository itself, the workflow selects the installed
+PostgreSQL tools (`SANDBOX_PG_BIN`). Inside the sandbox, the launcher starts an empty cluster,
+checks `SELECT 1`, exports `TEST_DATABASE_URL` for its private Unix socket and puts the matching
+client tools on `PATH`. The cluster disappears when the PID namespace ends. Check `initdb`,
+`pg_ctl` and `psql` on the hosted image if startup fails. Other targets keep their own test setup.
 
 Repository configuration (central workflow repository):
 
-- Secret `PI_AUTH_JSON`: Pi provider auth JSON written mode `0600` into an ephemeral agent dir
-  (`PI_CODING_AGENT_DIR`) without printing values. Supports multi-provider `auth.json` (for example
-  `opencode-go` + `github-copilot` OAuth); when multiple providers are present, use explicit
-  `provider/model` entries in `ALLOWED_MODELS` to avoid Pi provider ambiguity.
-- Variable `CONTROL_PLANE_URL`: private TLS control-plane base URL (`https://...`).
+- Secret `PI_AUTH_JSON`: Pi provider JSON for the host proxy. Supply literal `api_key` credentials
+  for OpenCode Go or Copilot, or GitHub.com Copilot `oauth` credentials with `refresh`. Multiple
+  entries can coexist. Only the selected provider gets a decoy in the guest. Prefer explicit
+  `provider/model` entries; the two bare workflow names select OpenCode Go.
+- Variable `CONTROL_PLANE_URL`: use the control plane's HTTPS `PUBLIC_URL`.
+- Optional variable `SANDBOX_REGISTRY_HOSTS`: up to eight comma-separated exact DNS names for
+  unauthenticated HTTPS GET/HEAD on port 443. Empty disables registry access. To install public
+  npm dependencies inside the target, review and enable `registry.npmjs.org`. Wildcards, URLs,
+  IPs, custom registry ports, redirects, private endpoints and registry credentials are unsupported.
 - Variable `CONTROL_PLANE_OIDC_AUDIENCE`: must match control-plane `GITHUB_OIDC_AUDIENCE`; the
   workflow requests GitHub OIDC with `id-token: write`; there is no `CONTROL_PLANE_RUNNER_TOKEN`
   secret.
@@ -938,6 +944,32 @@ Repository configuration (central workflow repository):
   uploaded with `retention-days: 7`, `if-no-files-found: ignore`, and a unique run/attempt name.
   Raw Pi session files are not uploaded as Actions artifacts; checkpoint session JSONL goes only
   into the control-plane encrypted private artifact store.
+
+### Runner isolation
+
+`scripts/ci/prepare-runner-sandbox.sh` installs the Ubuntu packages for bubblewrap, OpenSSL and
+curl. On ephemeral Actions VMs where AppArmor blocks unprivileged namespaces, the script loads a
+temporary user-namespace grant scoped to `/usr/bin/bwrap` when needed. It leaves the system-wide
+restriction in place. Both CI and the trusted workflow run `node --test tests/static/sandbox-canary.mjs`
+after building packages. A failed check stops the job before the step that receives provider keys.
+Never remove `--sandbox` to recover a failed run.
+
+The host proxy accepts only the active provider's exact HTTPS inference route, `/healthz` and
+`/readyz` reads at `CONTROL_PLANE_URL`, and optional registry reads. The authenticated WebSocket,
+checkout, checkpoint and publication flows stay on the host. The guest has no route to the host's
+loopback or an external DNS server. Its HTTP proxy variables point to a private loopback bridge.
+`NO_PROXY` covers only guest loopback so tests can reach services they start in the namespace.
+The extra trust certificate expires after one day and is confined to that run. A tool that ignores
+these settings cannot connect directly. Limits include 32 concurrent connections, 16 MiB model
+requests, 128 MiB streamed responses, a five-minute idle timeout and a 15-minute request deadline.
+
+In **Diagnostics**, `Sandbox egress denied` includes one fixed category per affected run:
+`destination` (unknown host/port or plaintext), `address` (non-public DNS answer), `request`
+(wrong route, model or placeholder), `limit` (size), or `upstream` (connection, TLS, token exchange
+or unsupported response). Check the selected model and provider access, exact registry list, public
+IPv4 DNS and TLS configuration. Do not print the environment, `auth.json` or provider responses.
+When adding a model, review the exact host, request path and credential scheme in
+`packages/runner-bridge/src/sandbox/provider.ts` alongside the dispatch choices.
 
 ### Enable GPT-6.3 Astra for factory runs
 
@@ -1127,10 +1159,9 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   complete secret detection; a malicious model/repository can encode or invent unknown secret
   formats. Treat outputs/artifacts/session data as sensitive private data protected by access
   control/encryption.
-- The system does not make arbitrary untrusted repository/PR code safe to run with model
-  credentials; trust the allowlisted repositories/refs. Checkpoint/restore does not execute
-  artifact content and fails closed on conflicts/corruption/version/repository mismatch, but Pi/
-  extensions run with the job's OS permissions inside the trusted repo.
+- Trust the allowlisted repositories/refs. Guest code can change the working tree, use model
+  quota and send data to the selected model or permitted registries. Checkpoint/restore fails
+  closed on conflicts, corruption, version or repository mismatch.
 - Single control-plane instance/PostgreSQL/artifact volume with no multi-instance HA or
   multi-region failover; accepted limits are single-node/no HA, one Jira site initially, best-effort
   redaction (not complete secret detection), trusted repositories/refs only, explicit human
@@ -1160,10 +1191,10 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
 - Phases/tasks/verification remain best-effort model/event driven; evidence sources never imply
   authority, and unrelated successful commands/documents never prove approval or green tests.
   Baseline execution is inline; subagent/task capability is reported unavailable unless observed.
-  `factory_v1` completion gates are host-owned durable policy, but Pi/Superpowers and the companion
-  extension still execute inside the trusted job with OS permissions; the pattern guard is not a
-  sandbox. Plans 1–4 implement automatic bootstrap/`factory_v1`, secure hosted publication via a
-  separate fixed Publisher App and verified receipts, signed Jira intake, and transactional Jira
+  `factory_v1` completion gates are host-owned durable policy. Pi/Superpowers and the companion
+  extension share the sandboxed checkout. Plans 1–4 implement automatic bootstrap/`factory_v1`,
+  secure hosted publication via a separate fixed Publisher App and verified receipts, signed Jira
+  intake, and transactional Jira
   lifecycle outbox sync; only verified correlated publication receipts move issues to In Review
   (never auto-merge/Done). Publication requires a branch-like base ref and default-denies only
   `.github/workflows/**`; other sensitive paths need operator policy/manual handling. Publisher

@@ -22,6 +22,7 @@ import {
   type ExecutionMode,
   type ThinkingLevel,
 } from "@agent-actions-console/protocol";
+import { runnerGitEnv } from "./git-env.js";
 
 export const BRIDGE_VERSION = "0.1.0";
 
@@ -121,6 +122,7 @@ function execGit(
       {
         cwd,
         shell: false,
+        env: runnerGitEnv,
         timeout: options.timeoutMs ?? 30_000,
         maxBuffer: maxBytes + 1_048_576,
         encoding: "buffer",

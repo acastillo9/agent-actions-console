@@ -119,7 +119,9 @@ The reviewed workflow lives at `.github/workflows/superpowers-agent.yml` in the 
   allowlisted model, execution mode, `start_mode`, `supervision_policy`, control-plane run ID,
   one-time dispatch nonce, optional resume source run ID, and optional bounded inactivity timeout;
   330-minute job timeout.
-- Ephemeral model credentials from the central `PI_AUTH_JSON` repository secret, written mode 0600.
+- A mandatory [Linux sandbox](/architecture#linux-runner-sandbox). The host proxy uses the central
+  `PI_AUTH_JSON` secret; Pi receives only a temporary placeholder. Direct internet access is blocked.
+  Package downloads require explicitly allowlisted registry hosts.
 - Bounded, redacted `run-summary.json` and `events.jsonl` artifacts retained for seven days.
 - No automatic push, pull request, merge, or agent-side finish-publish option. For hosted
   `factory_v1` runs, only the separate fixed control-plane Publisher App may push the exact

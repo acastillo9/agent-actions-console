@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { EVENT_LIMITS } from "@agent-actions-console/protocol";
+import type { PiSandbox } from "../sandbox/launch.js";
 import {
   StrictJsonlDecoder,
   encodeJsonlRecord,
@@ -10,6 +11,7 @@ import {
 
 export interface PiProcessOptions {
   executable: string;
+  sandbox?: PiSandbox;
   args: string[] | (() => string[]);
   cwd: string;
   env?: NodeJS.ProcessEnv;
@@ -106,9 +108,12 @@ export class PiProcess {
     try {
       const args =
         typeof this.options.args === "function" ? this.options.args() : this.options.args;
-      child = spawn(this.options.executable, args, {
-        cwd: this.options.cwd,
-        env: { ...process.env, ...this.options.env },
+      const launch = this.options.sandbox
+        ? this.options.sandbox.command(args, this.options.env ?? {})
+        : { executable: this.options.executable, args, cwd: this.options.cwd, env: { ...process.env, ...this.options.env } };
+      child = spawn(launch.executable, launch.args, {
+        cwd: launch.cwd,
+        env: launch.env,
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -385,6 +390,7 @@ export class PiProcess {
   ): void {
     if (this.finalized) return;
     this.finalized = true;
+    this.options.sandbox?.close();
     const info: PiExitInfo = {
       code,
       signal,

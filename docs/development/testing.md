@@ -22,7 +22,8 @@ Control-plane unit tests, integration tests and application E2E require PostgreS
 temporary databases. Backup-drill tests also need `pg_dump` and `pg_restore`. Hosted agent runs
 targeting this console inherit `TEST_DATABASE_URL` for a disposable local cluster.
 
-The `tests/ops` suite runs the Linux deployment scripts against local fixtures. Use a Linux
+Runner proxy tests need `/usr/bin/openssl` with `req -addext`. The `tests/ops` suite runs the
+Linux deployment scripts against local fixtures. Use a Linux
 environment with Bash, GNU coreutils and findutils, GnuPG, Python 3, `jq`, curl 8.5 or newer, and
 `tar` for the full `pnpm test` gate. macOS ships different `stat`, `touch` and regex implementations.
 
@@ -42,6 +43,16 @@ pnpm --filter @agent-actions-console/web test:e2e
 
 Pull requests and deployments run the checks in `.github/workflows/verify.yml`. Run the local gate
 before submitting changes.
+
+### Linux isolation canary
+
+On a Linux host with bubblewrap, working unprivileged user and network namespaces, OpenSSL, Git
+and curl, run `pnpm build:packages` followed by `node --test tests/static/sandbox-canary.mjs`.
+This is a separate required step in CI and in the hosted workflow before provider credentials are
+available. It checks the guest environment, decoy auth file, filesystem, Git hooks, direct traffic
+with `--noproxy`, HTTPS through the Unix socket and content-free diagnostics. It uses fake Pi and
+in-memory upstreams. To include the disposable database, set `SANDBOX_PG_BIN` to the installed
+server tools directory, for example `/usr/lib/postgresql/16/bin`. Run as a regular user.
 
 ## What each command covers
 

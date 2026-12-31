@@ -63,6 +63,7 @@ export class PiSession {
     this.config = options.config;
     this.client = new PiRpcClient({
       executable: this.config.piBin,
+      sandbox: this.config.sandbox,
       args: () =>
         buildPiArgs(
           this.config,

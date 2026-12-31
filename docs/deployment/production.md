@@ -18,8 +18,8 @@ ready before startup.
 ::: warning Production trust boundary
 Only allowlist central workflow and target repositories/refs you trust. The central workflow
 builds trusted console source first, brokers one-time read-only target checkout access, and runs Pi
-only in the target checkout with model credentials and the job's OS permissions. The system does not
-make untrusted target repository or pull-request code safe.
+in a [Linux sandbox](/architecture#linux-runner-sandbox). The host holds the provider credentials.
+Guest code can still modify the checkout and send content to allowed services.
 :::
 
 ## Prerequisites
@@ -291,7 +291,7 @@ the host).
 - One Jira Cloud site initially; multi-site support is future work.
 - Redaction is best-effort, not complete secret detection; treat outputs/artifacts/checkpoint data
   as sensitive private data protected by access control/encryption.
-- Trusted repositories/refs only; production is not a sandbox for untrusted code.
+- Trusted repositories/refs only; restrict optional package registry access to reviewed hosts.
 - Human approval is required for design/plan/finish/publish; no auto-merge, Jira Done/resolved, PR
   review automation, auto-requeue, or auto-resume.
 - No automatic artifact-store garbage collection beyond scheduled retention cleanup.
@@ -302,4 +302,4 @@ the host).
   Phases 2–5. Other operating systems and multi-instance topologies require independent validation.
 - GitHub-hosted job lifetime is limited; the runner enforces a shorter deadline with a finalization
   reserve.
-- Production is not a sandbox for untrusted code. See the [threat model](/threat-model#out-of-scope-residual-risks-to-accept).
+- Review the [residual risks](/threat-model#out-of-scope-residual-risks-to-accept) before adding targets.

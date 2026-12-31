@@ -73,8 +73,12 @@ flowchart LR
     LocalRun["LocalRun\nPhase 1 lanes/replay/dialogs/safe-boundary checkpoint"]
     Checkpoint["Checkpoint capture/restore\nbounded Git/session/untracked"]
     Lifecycle["LifecycleController\ndeadline/awaiting-human/settled finalization"]
-    Pi["pi --mode rpc\nfixed argv, shell:false"]
-    SP["Pinned Superpowers + companion extension"]
+    Egress["Host HTTPS proxy\nprovider credentials"]
+    subgraph Sandbox["bubblewrap: private network, PID and mounts"]
+      Pi["pi --mode rpc\ndecoy auth.json"]
+      SP["Pinned Superpowers + companion extension"]
+      Bridge["Loopback proxy bridge"]
+    end
   end
 
   BrowserFlow[" "] -.-> List
@@ -106,11 +110,45 @@ flowchart LR
   LocalRun --> Lifecycle
   LocalRun --> Pi
   Pi -. "temporary package -e" .-> SP
+  Pi --> Bridge
+  Bridge -- "Unix socket" --> Egress
+  Egress -- "Authenticated HTTPS" --> Model["Selected model API"]
   Lifecycle --> LocalRun
   OpWS -- "WSS BridgeEvent tail" --> Socket
   API -- "history + run list/detail + checkpoint metadata" --> Hydrate
   Lifecycle --> Actions
 ```
+
+## Linux runner sandbox
+
+The trusted workflow runs the built bridge with `--remote --sandbox`. The host process owns the
+control-plane connection, OIDC and session tokens, checkpoint and publication clients, and the
+per-run egress proxy in `packages/runner-bridge/src/sandbox/`. It reads `PI_AUTH_JSON` once and
+removes it from the environment before creating the run. Only the selected provider is configured
+in Pi's read-only `auth.json`, with a fresh random placeholder. The host retains the real key in
+memory. The local loopback bridge uses its normal Pi configuration unless `--sandbox` is requested.
+
+1. `launch.ts` prepares a private Unix socket and an ephemeral TLS certificate for the exact
+   allowed names. `PiProcess` launches `/usr/bin/bwrap` with an empty environment, explicit
+   mounts, `--unshare-net`, a private PID namespace and a new `/proc`. The checkout and session
+   paths stay identical for checkpoint/restore. Tools and extensions are read-only, the target's
+   `.git/hooks` is masked and `.git/config` is read-only. Scratch space and home live in tmpfs.
+2. `guest.ts` checks for loopback alone, checks the socket and starts the in-namespace loopback
+   bridge. It launches Pi with fixed RPC arguments and inherited JSONL streams. The pinned client
+   uses its offline model catalog, `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`. Subagents and shell
+   tools share the same namespaces. Disabling client proxy settings leaves no direct internet route.
+3. `proxy.ts` terminates HTTPS CONNECT on the host. It checks both CONNECT authority and HTTP Host,
+   matches the provider POST path, model and decoy bearer, and constructs a new HTTPS request.
+   `provider.ts` maps the pinned catalog to OpenCode Go or Copilot and handles Copilot token refresh
+   entirely on the host. `upstream.ts` pins a checked public IPv4 address for each connection and
+   verifies TLS against the configured host name. The proxy drops upstream error bodies, redirects
+   and sensitive headers, and filters injected credentials even across streamed response chunks.
+4. The only other routes are unauthenticated health reads at the configured control-plane URL
+   and optional registry reads. Denials use the existing `diagnostic` event with a fixed reason,
+   at most once per reason per run. Closing Pi closes the proxy and removes its temporary files.
+
+See [runner configuration](operations.md#github-actions-workflow) and the
+[trust boundary](threat-model.md#boundary-4-—-bridge-and-pi-on-the-runner) for limits and residual risks.
 
 ## Trust boundaries and non-negotiable rules
 
@@ -191,13 +229,11 @@ flowchart LR
    then checks out the requested allowlisted target into a separate `target/` directory after
    verifying immutable repository identity. The runner uses the central source paths and target
    `--cwd`; target repositories need no workflow or runner files. When the verified target ID equals
-   the central repository ID, the job starts a disposable PostgreSQL cluster under `RUNNER_TEMP`
+   the central repository ID, the sandbox starts a disposable PostgreSQL cluster in its own `/tmp`
    before Pi starts. Tests inherit `TEST_DATABASE_URL` for its private Unix socket and matching
-   `pg_dump`/`pg_restore` binaries. Other repositories skip this setup. Bounded redacted artifact upload
-   retains 7 days and the job timeout is 330 minutes. Model credentials are owned by the central
-   repository `PI_AUTH_JSON` secret, written mode 0600 into an ephemeral agent dir for the job only;
-   environments are never streamed and values are redacted best-effort. Untrusted repository/PR
-   code is not made safe by this system; only allowlisted trusted targets should be configured.
+   `pg_dump`/`pg_restore` binaries. Other repositories skip this setup. The job requires a passing
+   Linux isolation canary before the host receives provider credentials. Bounded redacted artifact
+   upload retains 7 days and the job timeout is 330 minutes. Only allowlist trusted targets.
 6. **Bridge ↔ Pi process (Phase 1 preserved):** Pi is spawned with an explicit executable and fixed
    argument array (`shell: false`), explicit `cwd`, and explicit `--session-dir` (never
    `--no-session`); prompts/dialogs are JSONL stdin only and browser input never reaches argv or a

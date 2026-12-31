@@ -1,9 +1,37 @@
 #!/usr/bin/env node
-import { ConfigError, getUsage, loadConfigFromArgv } from "./config.js";
+import { ConfigError, getUsage, loadConfigFromArgv, type BridgeConfig } from "./config.js";
 import { BridgeServer } from "./server.js";
-import { RemoteConfigError, createRemoteConfig, splitRemoteArgv } from "./remote/registration.js";
+import { RemoteConfigError, createRemoteConfig, splitRemoteArgv, type RemoteRunnerConfig } from "./remote/registration.js";
 import { RemoteRunner } from "./remote/runner.js";
 import { runCheckoutGrantCli } from "./remote/checkout-grant.js";
+import { openSandbox } from "./sandbox/launch.js";
+
+async function bridgeFromArgv(argv: string[], remote?: RemoteRunnerConfig): Promise<BridgeConfig> {
+  const authJson = process.env.PI_AUTH_JSON;
+  delete process.env.PI_AUTH_JSON;
+  const config = loadConfigFromArgv(argv.filter((arg) => arg !== "--sandbox"));
+  if (!argv.includes("--sandbox")) {
+    if ((remote && process.env.GITHUB_ACTIONS === "true") || authJson !== undefined) {
+      throw new ConfigError("Remote Actions and PI_AUTH_JSON require --sandbox");
+    }
+    return config;
+  }
+  if (process.platform !== "linux") throw new ConfigError("--sandbox requires Linux");
+  const model = remote?.registration.model ?? config.model;
+  try {
+    config.sandbox = await openSandbox(config, {
+      model: config.provider ? `${config.provider}/${model}` : model,
+      authJson,
+      publicUrl: remote?.controlPlaneUrl ?? process.env.PUBLIC_URL,
+      registryHosts: process.env.SANDBOX_REGISTRY_HOSTS,
+      pgBin: process.env.SANDBOX_PG_BIN,
+    });
+  } catch {
+    throw new ConfigError("Sandbox setup failed. Check bubblewrap, OpenSSL, checkout, paths and provider configuration");
+  }
+  process.once("exit", config.sandbox.close);
+  return config;
+}
 
 async function runRemote(argv: string[]): Promise<void> {
   let bridgeConfig;
@@ -11,7 +39,7 @@ async function runRemote(argv: string[]): Promise<void> {
   try {
     const split = splitRemoteArgv(argv);
     remoteConfig = createRemoteConfig(split.input, process.env, process.cwd());
-    bridgeConfig = loadConfigFromArgv(split.remaining, process.cwd());
+    bridgeConfig = await bridgeFromArgv(split.remaining, remoteConfig);
   } catch (error) {
     const message =
       error instanceof RemoteConfigError || error instanceof ConfigError
@@ -40,6 +68,7 @@ async function runRemote(argv: string[]): Promise<void> {
 
   runner.start();
   const result = await runner.stopped;
+  bridgeConfig.sandbox?.close();
   process.exitCode = result.exitCode;
 }
 
@@ -67,7 +96,7 @@ async function main(): Promise<void> {
 
   let config;
   try {
-    config = loadConfigFromArgv(argv);
+    config = await bridgeFromArgv(argv);
   } catch (error) {
     const message = error instanceof ConfigError ? error.message : String(error);
     process.stderr.write(`Configuration error: ${message}\n\n${getUsage()}`);
