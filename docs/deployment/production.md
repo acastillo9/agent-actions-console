@@ -100,16 +100,20 @@ docker compose --env-file .env.production ps
 
 What starts:
 
-- `postgres` on the private `internal` network with a health check and persistent `pgdata` volume.
-- `control-plane` built from the local Dockerfile (Node 22.23.1 plus `git` and a baked executable
-  Publisher askpass helper, required by the fixed publisher's isolated temp repositories), with a
-  read-only root filesystem, dropped capabilities, tmpfs `/tmp` (kept `noexec`), and the private
-  `artifacts` volume. It waits for PostgreSQL health.
-- `console-ingress` (selected production overlay): loopback-only Caddy container on
-  `127.0.0.1:4330 -> 8080`, read-only, `cap_drop: ALL`, `no-new-privileges`, security headers,
-  proxying to `control-plane:4320` behind Cloudflare Tunnel; base Compose `caddy` is not started.
-- `caddy` (reference direct-TLS variant only): publishing ports 80/443, obtaining TLS certificates,
-  adding HSTS and security headers, and proxying to `control-plane:4320`.
+- `postgres` on the private `internal` network with a health check, memory/CPU/PID caps, and
+  persistent `pgdata` volume.
+- `control-plane` built from the multi-stage `Dockerfile` (prod-only Node 22.23.1 Alpine runtime
+  `< 300 MB` with `git`, `ca-certificates`, and the baked executable Publisher askpass helper; zero
+  devDependencies), with a Docker `/healthz` healthcheck, memory/CPU/PID caps, read-only root
+  filesystem, dropped capabilities, tmpfs `/tmp` (kept `noexec`), and the private `artifacts`
+  volume. It waits for PostgreSQL health.
+- `console-ingress` (selected production overlay): pinned `caddy:2.10.2-alpine` loopback-only Caddy
+  container on `127.0.0.1:4330 -> 8080`, healthcheck, memory/CPU/PID caps, read-only,
+  `cap_drop: ALL`, `no-new-privileges`, security headers, proxying to `control-plane:4320` behind
+  Cloudflare Tunnel; base Compose `caddy` is not started.
+- `caddy` (reference direct-TLS variant only): pinned `caddy:2.10.2-alpine` publishing ports 80/443,
+  memory/CPU/PID caps, obtaining TLS certificates, adding HSTS and security headers, and proxying
+  to `control-plane:4320`.
 
 Migrations run automatically under an advisory lock and are idempotent.
 
@@ -222,25 +226,34 @@ integration tests, VitePress docs tests, and Playwright E2E, with zero paid mode
 production secrets). Direct pushes to `main` are blocked by branch protection; every merge to
 `main` triggers `.github/workflows/deploy.yml`:
 
-1. Re-runs the full `.github/workflows/verify.yml` gate (skips the VPS swap on `docs/`-only edits).
-2. Connects from the `main`-only GitHub **`production`** environment over OpenSSH with pinned host
+1. Re-runs the full `.github/workflows/verify.yml` gate (skips image push and VPS swap on
+   `docs/`-only edits).
+2. Builds and publishes the slim multi-stage `control-plane` OCI image to GHCR
+   (`ghcr.io/acastillo9/agent-actions-console-control-plane:sha-<40-hex-sha>`) with the exact
+   `org.opencontainers.image.revision` label (the only job in `deploy.yml` with `packages: write`).
+3. Connects from the `main`-only GitHub **`production`** environment over OpenSSH with pinned host
    keys (`StrictHostKeyChecking=yes`) and a dedicated Ed25519 deploy key restricted by OpenSSH
    `command="/home/acastillo/.local/bin/aac-deploy-trigger",restrict` (`scripts/ops/deploy-trigger.sh`).
-3. The host wrapper verifies the 40-char commit SHA is an ancestor of `origin/main` and executes
+4. The host wrapper verifies the 40-char commit SHA is an ancestor of `origin/main` and executes
    `scripts/ops/deploy.sh deploy <sha>`, which:
    - Acquires an exclusive `deploy` lock and triggers a verified pre-change paired backup
      (`agent-actions-console-backup.service`).
    - Tags the current `:local` image as `rollback-<UTC>-<shortsha>`, fast-forwards `/opt/agent-actions-console`
-     to `<sha>`, and builds only `control-plane` while the live container keeps serving.
+     to `<sha>`, and pulls `ghcr.io/acastillo9/agent-actions-console-control-plane:sha-<sha>` after
+     verifying `org.opencontainers.image.revision == <sha>` (falling back to a local multi-stage
+     build in default `auto` mode if the registry image is unreachable) while the live container
+     keeps serving.
    - Drains any active publication leases (bounded), recreates only `control-plane` with
-     `--env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml up -d --no-deps --force-recreate control-plane`,
-     and verifies loopback `127.0.0.1:4320`/`4330` and public `https://console.acastillo.dev`
-     `/healthz` + `/readyz` plus unauthenticated `401` on `/api/runs`.
+     `--env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml up -d --no-deps --no-build --force-recreate control-plane`,
+     and verifies Docker health status plus loopback `127.0.0.1:4320`/`4330` and public
+     `https://console.acastillo.dev` `/healthz` + `/readyz` plus unauthenticated `401` on `/api/runs`.
    - Automatically rolls back to `rollback-<UTC>-<shortsha>` and resets the checkout if verification
      fails (without touching PostgreSQL data or migrations), emits a content-free alert, and fails
      the workflow.
    - Refreshes the approved Phase-5 baseline (`scripts/ops/install-user-units.sh`), runs
-     `scripts/ops/monitor.sh`, and prunes older auto-created `rollback-*` tags (keeping the latest 5).
+     `scripts/ops/monitor.sh`, prunes older auto-created/legacy rollback tags and stale GHCR
+     `sha-*` tags (keeping the latest 5 rollback tags), and prunes dangling images plus BuildKit
+     cache beyond `AAC_DEPLOY_BUILDER_CACHE_KEEP_STORAGE` (default `2GB`).
 
 To roll back manually, trigger `.github/workflows/deploy.yml` via `workflow_dispatch` with
 `action: rollback` and an existing `rollback_tag` (or run `scripts/ops/deploy.sh rollback <tag>` on

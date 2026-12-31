@@ -111,16 +111,65 @@ jobs:
     if: needs.changes.outputs.action == 'deploy'
     uses: ./.github/workflows/verify.yml
 
+  build-image:
+    name: Build and publish control-plane image
+    needs: [changes, verify]
+    if: >-
+      needs.changes.outputs.should_deploy == 'true' &&
+      needs.changes.outputs.action == 'deploy' &&
+      needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out verified commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push slim control-plane image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/acastillo9/agent-actions-console-control-plane:sha-${{ github.sha }}
+            ghcr.io/acastillo9/agent-actions-console-control-plane:main
+          build-args: |
+            VCS_REF=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/acastillo9/agent-actions-console
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   deploy:
     name: Deploy to production VPS
-    needs: [changes, verify]
+    needs: [changes, verify, build-image]
     if: >-
       always() &&
       needs.changes.result == 'success' &&
       needs.changes.outputs.should_deploy == 'true' &&
       (
-        (needs.changes.outputs.action == 'deploy' && needs.verify.result == 'success') ||
-        (needs.changes.outputs.action == 'rollback' && needs.verify.result == 'skipped')
+        (needs.changes.outputs.action == 'deploy' && needs.verify.result == 'success' && needs.build-image.result == 'success') ||
+        (needs.changes.outputs.action == 'rollback' && needs.verify.result == 'skipped' && needs.build-image.result == 'skipped')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 20
