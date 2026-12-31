@@ -25,6 +25,13 @@ describe("redaction", () => {
     expect(result.text.endsWith("…[truncated]")).toBe(true);
   });
 
+  it("hides database credentials in shell tool arguments without losing the test command", () => {
+    const command = "TEST_DATABASE_URL=postgresql://fixture:db-retry-canary@localhost/test pnpm test";
+    expect(redactValue({ command }, 500, {})).toBe(
+      '{"command":"TEST_DATABASE_URL=postgresql://[REDACTED]@localhost/test pnpm test"}',
+    );
+  });
+
   it("redacts JSON values and errors", () => {
     const env = { DATA_TOKEN: "token-value-12345" } as NodeJS.ProcessEnv;
     expect(redactValue({ token: "token-value-12345", ok: true }, 100, env)).toBe(

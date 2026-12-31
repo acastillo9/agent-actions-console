@@ -661,6 +661,38 @@ describe("automatic factory_v1 dispatch and runner end-to-end", () => {
     });
   }, 60_000);
 
+  it("completes after an observed database-configured test retry and a named report", async () => {
+    const harness = await createHarness();
+    const objective = "factory:retry-verification";
+    const { runId } = await dispatchFactoryRun(harness, { objective, idempotencyKey: "factory-retry" });
+    const operator = await connectOperator(harness, runId);
+    attachDialogResponder(operator);
+    const runner = createRemoteRunner(harness, { controlPlaneRunId: runId, githubRunId: 8102, objective });
+    runner.start();
+    await operator.waitFor((event) => event.type === "agent_settled");
+    const checks = operator.events.flatMap((event) =>
+      event.type === "workflow_report" && event.payload.reportType === "verification"
+        ? [event.payload] : [],
+    );
+    expect(checks).toMatchObject([
+      { command: "pnpm test", source: "observed", outcome: "failed", suite: null },
+      { command: "pnpm test", source: "observed", outcome: "passed", suite: null },
+      { command: "pnpm test", source: "reported", outcome: "passed", suite: "unit-and-ops-tests" },
+    ]);
+    expect(JSON.stringify(operator.events)).not.toContain("db-retry-canary");
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
+      payload: { status: "completed", reason: "normal_completion" },
+    });
+    expect((await runner.stopped).exitCode).toBe(0);
+    expect(await harness.server.orchestrationRepo.snapshot(runId)).toMatchObject({
+      factoryState: "completed",
+      gates: { verification: "passed" },
+      verificationFailures: [],
+      verificationException: null,
+    });
+  });
+
   it("returns workflow_incomplete for unmet verification and keeps an authorized exception visibly distinct", async () => {
     const harness = await createHarness();
     const incomplete = await dispatchFactoryRun(harness, {

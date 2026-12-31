@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import {
   ARTIFACT_LIMITS,
   WORKFLOW_LIMITS,
   WORKFLOW_PHASES,
   isSafeRepoRelativePath,
+  verificationKey,
   type ApprovalChoice,
   type ApprovalDialogMethod,
   type ApprovalOutcome,
@@ -70,8 +72,8 @@ function verificationKeyId(
   command: string,
   suite: string | null,
 ): string {
-  const raw = `verification:${source}:${command.trim().toLowerCase()}:${(suite ?? "").trim().toLowerCase()}`;
-  return raw.slice(0, 512);
+  const key = verificationKey(command, suite);
+  return `verification:${source}:${createHash("sha256").update(key).digest("hex")}`;
 }
 
 interface ApprovalInternal {
@@ -474,7 +476,10 @@ export function buildWorkflowProjection(
               [existing.sequence, event.sequence],
             );
           }
-          verificationInternals.set(id, { record, sequence: event.sequence });
+          // An inconclusive retry cannot erase failure evidence from the projection.
+          if (existing?.record.outcome !== "failed" || record.outcome !== "unknown") {
+            verificationInternals.set(id, { record, sequence: event.sequence });
+          }
         }
         break;
       }
@@ -799,11 +804,11 @@ export function buildWorkflowProjection(
   // honestly instead of letting an unrelated or later claim hide a failure.
   const verificationList = [...verificationInternals.values()].sort(
     (a, b) =>
-      a.record.timestamp.localeCompare(b.record.timestamp) || a.record.id.localeCompare(b.record.id),
+      a.record.timestamp.localeCompare(b.record.timestamp) || a.sequence - b.sequence,
   );
   const byCommand = new Map<string, VerificationInternal[]>();
   for (const item of verificationList) {
-    const key = `${item.record.command.trim().toLowerCase()}\0${(item.record.suite ?? "").trim().toLowerCase()}`;
+    const key = verificationKey(item.record.command, item.record.suite);
     const group = byCommand.get(key) ?? [];
     group.push(item);
     byCommand.set(key, group);

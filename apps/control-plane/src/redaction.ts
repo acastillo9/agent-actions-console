@@ -5,6 +5,7 @@ const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE
 const REDACTED = "[REDACTED]";
 
 const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
+  { pattern: /\b(postgres(?:ql)?:\/\/)[^\s/"'\\@]+@/gi, replacement: `$1${REDACTED}@` },
   { pattern: /\bsk-[A-Za-z0-9_-]{8,}\b/g, replacement: REDACTED },
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: REDACTED },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: REDACTED },

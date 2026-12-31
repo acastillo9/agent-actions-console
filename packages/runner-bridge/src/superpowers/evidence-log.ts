@@ -1,6 +1,7 @@
 import {
   ARTIFACT_LIMITS,
   isSafeRepoRelativePath,
+  verificationKey,
   type ApprovalDialogMethod,
   type ApprovalKind,
   type BridgeEvent,
@@ -236,7 +237,7 @@ export class WorkflowEvidenceLog {
     for (const event of this.verificationReports) {
       const report = event.payload;
       if (report.reportType !== "verification") continue;
-      const key = `${report.source}\0${report.command.trim().toLowerCase()}\0${(report.suite ?? "").trim().toLowerCase()}`;
+      const key = `${report.source}\0${verificationKey(report.command, report.suite)}`;
       const previous = latestByKey.get(key);
       if (previous && previous.outcome !== report.outcome) {
         priorDistinctOutcomeByKey.set(key, previous.sequence);

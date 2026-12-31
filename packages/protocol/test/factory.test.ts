@@ -7,6 +7,7 @@ import {
   evaluateFactoryCompletion,
   evaluateFactoryPolicy,
   type BridgeEvent,
+  type VerificationReportRecord,
   type WorkflowProjectionSnapshot,
 } from "../src/index.js";
 
@@ -447,6 +448,95 @@ describe("factory_v1 policy evaluation", () => {
     const evaluation = evaluateFactoryPolicy(evidence);
     expect(evaluation.allowed).toBe(false);
     expect(evaluation.unmetGates).toContain("verification");
+  });
+
+  describe("verification retries in runner history and control-plane projections", () => {
+    const failed = {
+      command: "pnpm test",
+      suite: null,
+      outcome: "failed",
+      source: "observed",
+    } as const;
+    const retry = {
+      command: "TEST_DATABASE_URL=postgres://127.0.0.1:5432/postgres pnpm test",
+      suite: "unit-and-ops-tests",
+      outcome: "passed",
+      source: "reported",
+    } as const;
+    type Check = Pick<VerificationReportRecord, "command" | "suite" | "outcome" | "source">;
+
+    function verify(checks: Check[]) {
+      const events = checks.map((check, i) => ev(i + 1, "workflow_report", {
+        ...check,
+        reportType: "verification",
+        toolCallId: `test-${i}`,
+        evidence: check.outcome,
+        independentlyVerified: check.source === "observed",
+      }));
+      const projection = minimalProjection({
+        verifications: checks.map((check, i) => ({
+          ...check,
+          id: `test-${i}`,
+          timestamp: events[i]!.timestamp,
+          evidence: check.outcome,
+          independentlyVerified: check.source === "observed",
+        })).reverse(),
+      });
+      const runner = deriveFactoryPolicyEvidence([...events].reverse()).verification;
+      expect(deriveFactoryPolicyEvidenceFromProjection(projection).verification).toEqual(runner);
+      return runner;
+    }
+
+    it("accepts a later database-configured run of the same command with a suite label", () => {
+      expect(verify([failed, retry])).toEqual({ state: "passed", unresolvedFailures: [] });
+      const observed = {
+        ...failed, command: 'TEST_DATABASE_URL="$TEST_DATABASE_URL" pnpm test', outcome: "passed",
+      } as const;
+      expect(verify([failed, observed]).state).toBe("passed");
+      const socketRetry = {
+        ...retry, command: 'TEST_DATABASE_URL="postgres:///postgres?host=/tmp/aac-pg&user=runner" pnpm test',
+      };
+      expect(verify([failed, socketRetry]).state).toBe("passed");
+      expect(verify([retry, failed])).toEqual({ state: "failed", unresolvedFailures: ["pnpm test"] });
+    });
+
+    it("keeps different file names separate even if they differ only in case", () => {
+      const result = verify([
+        { ...failed, command: "node --test A.test.js" },
+        { ...retry, command: "node --test a.test.js", suite: null },
+      ]);
+      expect(result.unresolvedFailures).toEqual(["node --test A.test.js"]);
+    });
+
+    it("keeps named failures separate and requires a passing retry of each failed suite", () => {
+      const unit = { ...failed, suite: "unit", source: "reported" } as const;
+      expect(verify([failed, unit, retry, { ...retry, suite: null }])).toEqual({
+        state: "failed", unresolvedFailures: ["pnpm test (unit)"],
+      });
+      expect(verify([unit, { ...retry, suite: "unit" }]).state).toBe("passed");
+    });
+
+    it.each([
+      "pnpm test:integration",
+      "pnpm test -- tests/ops",
+      "TEST_DATABASE_URL=postgres://localhost/test pnpm test --filter web",
+      "TEST_DATABASE_URL=postgres://localhost/test pnpm test || true",
+      "TEST_DATABASE_URL=postgres://localhost/test; pnpm test",
+      "TEST_SHARD=1 pnpm test",
+    ])("keeps an unrelated success separate: %s", (command) => {
+      expect(verify([failed, { ...retry, command }]).unresolvedFailures).toEqual(["pnpm test"]);
+    });
+
+    it("does not clear failures with uncertain or inferred results even alongside other passes", () => {
+      expect(verify([retry, { ...retry, outcome: "unknown" }]).state).toBe("none");
+      for (const result of [
+        { ...failed, outcome: "unknown" },
+        { ...failed, source: "inferred", outcome: "passed" },
+        { ...failed, source: "unknown", outcome: "passed" },
+      ] as const) {
+        expect(verify([failed, result, { ...retry, command: "pnpm lint" }]).state).toBe("failed");
+      }
+    });
   });
 
   it("keeps an authorized verification exception visibly distinct from green reports", () => {

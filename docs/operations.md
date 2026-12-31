@@ -682,6 +682,12 @@ endpoints; restore/download follow the same boundary.
   verified publication receipt described in the next section. Clean shutdown with unmet gates finalizes
   `failed/workflow_incomplete`; cancellation, checkpointing, provider/process errors, and timeouts
   keep their own outcomes.
+- **Retrying verification:** Check `orchestration.verificationFailures` before finishing. After fixing
+  the cause, rerun the same command with the same arguments and report the result under the original
+  suite name. A pass may add a label to an observed command that had no suite. For example, a retry
+  of `pnpm test` with a leading `TEST_DATABASE_URL` assignment can resolve the earlier failure;
+  `pnpm test:integration` or a filtered subset leaves it open. Keep connection strings out of reports.
+  A later CI run does not change a finalized console run.
 - **Authorized exception:** approver/admin `POST /api/runs/:id/verification-exception` with a
   bounded reason records an audited exception and sends `runner_policy` to the active runner. The
   orchestration snapshot/UI labels it `verification.exception` distinctly from reported/observed
@@ -856,6 +862,13 @@ The reviewed workflow performs two separate checkouts:
    checkout token and dispatch nonce are not present in the Pi bridge environment or artifacts.
 4. Checkpoint, publication, Jira synchronization, and audit continue to use the target repository;
    workflow dispatch and cancellation use the persisted central workflow repository.
+
+When the verified target is the console repository itself, the workflow initializes a job-local
+PostgreSQL cluster with the hosted runner's installed tools. It checks the connection with `SELECT 1`,
+exports `TEST_DATABASE_URL` for the private Unix socket, and puts the matching client tools on `PATH`.
+Run `pnpm test` and `pnpm test:integration` directly. The job stops the cluster during cleanup.
+If this step fails, check the hosted image's `initdb`, `pg_ctl` and `psql` installation. Other target
+repositories keep their own test setup.
 
 Repository configuration (central workflow repository):
 

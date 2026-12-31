@@ -7,7 +7,9 @@ import {
   EVENT_LIMITS,
   LIMITS,
   PROTOCOL_VERSION,
+  WORKFLOW_LIMITS,
   isThinkingLevel,
+  normalizeVerificationCommand,
   parseCommandBytes,
   type BridgeEvent,
   type BridgeEventFor,
@@ -1472,6 +1474,18 @@ export class LocalRun implements CommandHost {
   }
 
   private emitWorkflowReport(report: WorkflowReportPayload): void {
+    if (report.reportType === "verification") {
+      const command = normalizeVerificationCommand(report.command);
+      if (!command) return;
+      report = {
+        ...report,
+        command: redactText(command, WORKFLOW_LIMITS.maxCommandChars, this.redactEnv).text,
+        suite: report.suite === null
+          ? null
+          : redactText(report.suite, WORKFLOW_LIMITS.maxSuiteChars, this.redactEnv).text,
+        evidence: redactText(report.evidence, WORKFLOW_LIMITS.maxEvidenceChars, this.redactEnv).text,
+      };
+    }
     this.appendEvent("workflow_report", report);
     this.syncWorkflowProjection();
   }

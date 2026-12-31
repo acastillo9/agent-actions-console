@@ -289,6 +289,11 @@ flowchart LR
 - The companion extension executes inside the trusted Pi process with OS permissions and is
   defense-in-depth, not a sandbox. Workflow permissions remain read-only for contents; nothing
   auto-pushes/creates PRs/merges during normal runs.
+- For a verified target whose immutable ID matches the central console repository, the hosted job
+  creates an empty PostgreSQL cluster in runner temp storage using the runner OS account. It accepts
+  only local peer authentication through a private Unix socket, with TCP disabled. Pi can administer
+  that disposable cluster. The setup uses no production connection, database password, or target
+  setup script. The cluster stays outside the checkout and the uploaded artifact directory.
 - **Bootstrap and completion authority are host-owned.** Only the control plane generates the
   deterministic `start`/objective `prompt` commands after pending-run/runner correlation and
   registration; automatic runs require explicit stored `start_mode=automatic` (manual and external
@@ -299,6 +304,10 @@ flowchart LR
   and free text are never approval. `factory_v1` completion requires host gates and clean shutdown
   with unmet gates yields typed `failed/workflow_incomplete`; authorization exceptions require an
   approver/admin with append-only audit/durable record and are visibly distinct from green tests.
+  Only an observed or reported pass can clear a failed check. A suite label can be added to an
+  unlabeled shell observation of the same command. Retry matching recognizes a leading test database
+  assignment as configuration without evaluating shell text; changed arguments and distinct named
+  suites remain separate checks. A reported pass retains its reported evidence source.
   Plan 2 makes finish host-candidate-bound and one-shot: the runner captures a committed clean
   candidate from Git rather than agent-proposed branch/head text, the UI response carries the
   displayed request/candidate binding (server revalidates), only explicit authorized `push_pr`

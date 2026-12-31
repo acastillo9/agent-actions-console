@@ -9,12 +9,15 @@ import {
   ApprovalKindSchema,
   ApprovalOutcomeSchema,
   FinishOptionIdSchema,
+  normalizeVerificationCommand,
+  verificationKey,
   VerificationOutcomeSchema,
   WORKFLOW_LIMITS,
   type ApprovalKind,
   type ApprovalOutcome,
   type WorkflowApprovalProjection,
   type WorkflowPhaseStatus,
+  type WorkflowVerification,
 } from "./workflow.js";
 
 // ---------------------------------------------------------------------------
@@ -471,6 +474,42 @@ export interface FactoryPolicyDerivationOptions {
   publication?: FactoryPublicationState;
 }
 
+type VerificationCheck = Pick<WorkflowVerification, "command" | "suite" | "outcome" | "source">;
+
+/** Both the runner and control plane supply checks in execution order. */
+function deriveVerification(
+  checks: readonly VerificationCheck[],
+  exception = false,
+): FactoryPolicyVerificationEvidence {
+  const results = new Map<string, VerificationCheck>();
+  for (const check of checks) {
+    const key = verificationKey(check.command, check.suite);
+    if (check.outcome === "failed") {
+      results.set(key, check);
+    } else if (
+      check.outcome === "passed" && (check.source === "observed" || check.source === "reported")
+    ) {
+      results.set(key, check);
+      // Shell observations have no suite. A subsequent report may label the
+      // same invocation, but a named failure always needs its own suite to pass.
+      if (check.suite?.trim()) {
+        const unnamed = verificationKey(check.command, null);
+        const previous = results.get(unnamed);
+        if (previous?.source === "observed" && previous.outcome === "failed") results.delete(unnamed);
+      }
+    } else if (results.get(key)?.outcome !== "failed") {
+      results.delete(key);
+    }
+  }
+  const failures = [...results.values()].filter((check) => check.outcome === "failed");
+  return {
+    state: exception ? "exception" : failures.length > 0 ? "failed" : results.size > 0 ? "passed" : "none",
+    unresolvedFailures: failures.slice(0, 20).map(({ command, suite }) =>
+      `${normalizeVerificationCommand(command)}${suite ? ` (${suite})` : ""}`.slice(0, 256),
+    ),
+  };
+}
+
 export function deriveFactoryPolicyEvidence(
   events: BridgeEvent[],
   options: FactoryPolicyDerivationOptions = {},
@@ -499,16 +538,7 @@ export function deriveFactoryPolicyEvidence(
 
   const phaseState = new Map<string, { status: WorkflowPhaseStatus; sequence: number }>();
   const phaseSources = new Map<string, EvidenceSource>();
-  const verifications = new Map<
-    string,
-    {
-      command: string;
-      suite: string | null;
-      outcome: "passed" | "failed" | "unknown";
-      source: EvidenceSource;
-      sequence: number;
-    }
-  >();
+  const verifications: VerificationCheck[] = [];
 
   for (const event of ordered) {
     switch (event.type) {
@@ -521,16 +551,7 @@ export function deriveFactoryPolicyEvidence(
           });
           phaseSources.set(report.phase, report.source);
         } else if (report.reportType === "verification") {
-          const key = `${report.command.trim().toLowerCase()}\0${(report.suite ?? "")
-            .trim()
-            .toLowerCase()}`;
-          verifications.set(key, {
-            command: report.command,
-            suite: report.suite,
-            outcome: report.outcome,
-            source: report.source,
-            sequence: event.sequence,
-          });
+          verifications.push(report);
         } else if (report.reportType === "approval") {
           let record = approvals.get(report.approvalId);
           if (!record) {
@@ -667,32 +688,6 @@ export function deriveFactoryPolicyEvidence(
     return entry.status === "completed" ? "completed" : "pending";
   };
 
-  const unresolvedFailures: string[] = [];
-  let acceptablePassed = false;
-  for (const verification of verifications.values()) {
-    if (verification.outcome === "failed") {
-      unresolvedFailures.push(
-        `${verification.command}${verification.suite ? ` (${verification.suite})` : ""}`.slice(
-          0,
-          256,
-        ),
-      );
-    } else if (
-      verification.outcome === "passed" &&
-      (verification.source === "reported" || verification.source === "observed")
-    ) {
-      acceptablePassed = true;
-    }
-  }
-  const exception = options.verificationException === true;
-  const verificationState: FactoryVerificationState = exception
-    ? "exception"
-    : unresolvedFailures.length > 0
-      ? "failed"
-      : acceptablePassed
-        ? "passed"
-        : "none";
-
   let bootstrapSucceeded: boolean;
   if (options.bootstrapSucceeded !== undefined) {
     bootstrapSucceeded = options.bootstrapSucceeded;
@@ -716,10 +711,7 @@ export function deriveFactoryPolicyEvidence(
     review: phaseFor("review"),
     finish: finish.state,
     finishOption: finish.option,
-    verification: {
-      state: verificationState,
-      unresolvedFailures: unresolvedFailures.slice(0, 20),
-    },
+    verification: deriveVerification(verifications, options.verificationException),
     publication: options.publication ?? "not_required",
   };
 }
@@ -809,41 +801,9 @@ export function deriveFactoryPolicyEvidenceFromProjection(
     if (entry.source !== "reported" && entry.source !== "observed") return "pending";
     return entry.status === "completed" ? "completed" : "pending";
   };
-  const byKey = new Map<
-    string,
-    { command: string; suite: string | null; outcome: string; source: string; timestamp: string }
-  >();
-  for (const record of projection?.verifications ?? []) {
-    const key = `${record.command.trim().toLowerCase()}\0${(record.suite ?? "")
-      .trim()
-      .toLowerCase()}`;
-    const existing = byKey.get(key);
-    if (!existing || record.timestamp >= existing.timestamp) {
-      byKey.set(key, record);
-    }
-  }
-  const unresolvedFailures: string[] = [];
-  let acceptablePassed = false;
-  for (const record of byKey.values()) {
-    if (record.outcome === "failed") {
-      unresolvedFailures.push(
-        `${record.command}${record.suite ? ` (${record.suite})` : ""}`.slice(0, 256),
-      );
-    } else if (
-      record.outcome === "passed" &&
-      (record.source === "reported" || record.source === "observed")
-    ) {
-      acceptablePassed = true;
-    }
-  }
-  const exception = options.verificationException === true;
-  const verificationState: FactoryVerificationState = exception
-    ? "exception"
-    : unresolvedFailures.length > 0
-      ? "failed"
-      : acceptablePassed
-        ? "passed"
-        : "none";
+  const verifications = [...(projection?.verifications ?? [])].sort((a, b) =>
+    a.timestamp.localeCompare(b.timestamp),
+  );
   const finish = finishFromProjection();
   return {
     bootstrapRequired: options.startMode === "automatic",
@@ -854,10 +814,7 @@ export function deriveFactoryPolicyEvidenceFromProjection(
     review: phaseFor("review"),
     finish: finish.state,
     finishOption: finish.option,
-    verification: {
-      state: verificationState,
-      unresolvedFailures: unresolvedFailures.slice(0, 20),
-    },
+    verification: deriveVerification(verifications, options.verificationException),
     publication: options.publication ?? "not_required",
   };
 }

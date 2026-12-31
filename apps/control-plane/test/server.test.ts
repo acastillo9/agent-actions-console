@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
@@ -1073,46 +1074,34 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
       runnerOfflineTimeoutMs: 10_000,
     });
     const runner = await connectRunner(ctx);
-    const opened = await openSocket<BridgeEvent>(
-      `${ctx.wsUrl}?runId=${encodeURIComponent(runner.runId)}`,
-      { Authorization: `Bearer ${OPERATOR_TOKEN}` },
-    );
-    const slow = opened.socket;
-    slow.sendJson({
-      protocolVersion: PROTOCOL_VERSION,
-      commandId: "slow-resume",
-      type: "resume",
-      afterSequence: 0,
-    });
-    await slow.waitFor(
-      (event) => event.type === "command_ack" && event.payload.commandId === "slow-resume",
-    );
-    // Stop reading from the client socket so server-side buffering builds up.
-    const rawSocket = (opened.ws as unknown as { _socket?: { pause: () => void; resume: () => void } })._socket;
-    cleanups.push(() => {
-      rawSocket?.resume();
-      opened.ws.terminate();
-    });
-    rawSocket?.pause();
-
-    const payload = "y".repeat(150_000);
-    for (let i = 1; i <= 25; i += 1) {
-      const event = makeEvent(runner.runId, i, "message_completed", {
-        messageId: `m-${i}`,
+    const slow = await connectOperator(ctx, runner.runId);
+    const [operator] = ctx.server.registry.allOperators();
+    if (!operator || !("socket" in operator)) throw new Error("Missing operator socket");
+    const socket = operator.socket as WebSocket & { _socket: Socket };
+    const send = (sequence: number) => sendRunnerEvent(runner,
+      makeEvent(runner.runId, sequence, "message_completed", {
+        messageId: `m-${sequence}`,
         role: "assistant",
-        text: payload,
-      });
-      await sendRunnerEvent(runner, event);
+        text: "y".repeat(2_048),
+      }),
+    );
+    // Hold a real frame in the server's write queue. Pausing client reads alone
+    // can leave bufferedAmount at zero on hosts with large TCP buffers.
+    socket._socket.cork();
+    try {
+      await send(1);
+      expect(socket.bufferedAmount).toBeGreaterThan(ctx.server.config.maxOperatorBufferBytes);
+      await send(2);
+    } finally {
+      socket._socket.uncork();
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    rawSocket?.resume();
-    const closed = await slow.waitClose(3_000);
-    expect(closed.code).toBe(1013);
+    expect(await slow.waitClose()).toMatchObject({ code: 1013, reason: "slow consumer; reconnect with resume" });
+    await send(3);
     const stored = await fetchJson<{ latestSequence: number }>(
       `${ctx.url}/api/runs/${runner.runId}/events?after=0&limit=1`,
       { Authorization: `Bearer ${OPERATOR_TOKEN}` },
     );
-    expect(stored.body.latestSequence).toBe(25);
+    expect(stored.body.latestSequence).toBe(3);
   });
 
   it("detects silent half-open runner connections and rejects conflicting sequences", async () => {

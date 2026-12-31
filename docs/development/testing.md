@@ -17,9 +17,14 @@ pnpm install
 pnpm --filter @agent-actions-console/web exec playwright install chromium
 ```
 
-Integration tests require PostgreSQL reachable at `postgres://127.0.0.1:5432/postgres` (override
-with `TEST_DATABASE_URL`) and permission to create/drop temporary databases. Backup-drill tests also
-need `pg_dump` and `pg_restore`.
+Control-plane unit tests, integration tests and application E2E require PostgreSQL reachable at
+`postgres://127.0.0.1:5432/postgres` (override with `TEST_DATABASE_URL`) and permission to create/drop
+temporary databases. Backup-drill tests also need `pg_dump` and `pg_restore`. Hosted agent runs
+targeting this console inherit `TEST_DATABASE_URL` for a disposable local cluster.
+
+The `tests/ops` suite runs the Linux deployment scripts against local fixtures. Use a Linux
+environment with Bash, GNU coreutils and findutils, GnuPG, Python 3, `jq`, curl 8.5 or newer, and
+`tar` for the full `pnpm test` gate. macOS ships different `stat`, `touch` and regex implementations.
 
 ## Full gate
 
@@ -35,7 +40,8 @@ pnpm test:integration
 pnpm --filter @agent-actions-console/web test:e2e
 ```
 
-There is no CI or pre-commit configuration in the repository; run the gate yourself.
+Pull requests and deployments run the checks in `.github/workflows/verify.yml`. Run the local gate
+before submitting changes.
 
 ## What each command covers
 

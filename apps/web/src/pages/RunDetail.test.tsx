@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RunsModule from "../api/runs";
 import { ApiError, type RunDetail as RunDetailRecord } from "../api/runs";
@@ -76,6 +76,13 @@ function createMockMatchMedia(): MediaQueryList {
   } as unknown as MediaQueryList;
 }
 
+async function advancePolling(ms: number): Promise<void> {
+  // Let React commit state updates from the async poll before reading the DOM.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
 describe("RunDetail polling lifecycle", () => {
   let visibility: DocumentVisibilityState = "visible";
   let originalVisibility: PropertyDescriptor | undefined;
@@ -119,15 +126,15 @@ describe("RunDetail polling lifecycle", () => {
       />,
     );
 
-    await vi.advanceTimersByTimeAsync(0);
+    await advancePolling(0);
     expect(mocks.getRun).toHaveBeenCalledTimes(1);
 
     // First 1s poll returns completed -> polling halts
-    await vi.advanceTimersByTimeAsync(1_000);
+    await advancePolling(1_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
     expect(mocks.socketMarkTerminal).toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(5_000);
+    await advancePolling(5_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
   });
 
@@ -144,15 +151,15 @@ describe("RunDetail polling lifecycle", () => {
       />,
     );
 
-    await vi.advanceTimersByTimeAsync(0);
+    await advancePolling(0);
     expect(mocks.getRun).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(1_000);
+    await advancePolling(1_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
     expect(mocks.socketClose).toHaveBeenCalled();
     expect(screen.getByText(/not authorized to view this run/i)).toBeTruthy();
 
-    await vi.advanceTimersByTimeAsync(5_000);
+    await advancePolling(5_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
   });
 
@@ -170,11 +177,11 @@ describe("RunDetail polling lifecycle", () => {
       />,
     );
 
-    await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(1_000);
+    await advancePolling(0);
+    await advancePolling(1_000);
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(5_000);
+    await advancePolling(5_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
   });
 
@@ -189,23 +196,23 @@ describe("RunDetail polling lifecycle", () => {
       />,
     );
 
-    await vi.advanceTimersByTimeAsync(0);
+    await advancePolling(0);
     expect(mocks.getRun).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(1_000);
+    await advancePolling(1_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
 
     visibility = "hidden";
     document.dispatchEvent(new Event("visibilitychange"));
-    await vi.advanceTimersByTimeAsync(5_000);
+    await advancePolling(5_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(2);
 
     visibility = "visible";
     document.dispatchEvent(new Event("visibilitychange"));
-    await vi.advanceTimersByTimeAsync(0);
+    await advancePolling(0);
     expect(mocks.getRun).toHaveBeenCalledTimes(3);
 
-    await vi.advanceTimersByTimeAsync(1_000);
+    await advancePolling(1_000);
     expect(mocks.getRun).toHaveBeenCalledTimes(4);
   });
 });

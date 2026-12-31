@@ -190,7 +190,10 @@ flowchart LR
    trusted console source first, installs/builds from that lockfile, obtains a brokered read token,
    then checks out the requested allowlisted target into a separate `target/` directory after
    verifying immutable repository identity. The runner uses the central source paths and target
-   `--cwd`; target repositories need no workflow or runner files. Bounded redacted artifact upload
+   `--cwd`; target repositories need no workflow or runner files. When the verified target ID equals
+   the central repository ID, the job starts a disposable PostgreSQL cluster under `RUNNER_TEMP`
+   before Pi starts. Tests inherit `TEST_DATABASE_URL` for its private Unix socket and matching
+   `pg_dump`/`pg_restore` binaries. Other repositories skip this setup. Bounded redacted artifact upload
    retains 7 days and the job timeout is 330 minutes. Model credentials are owned by the central
    repository `PI_AUTH_JSON` secret, written mode 0600 into an ephemeral agent dir for the job only;
    environments are never streamed and values are redacted best-effort. Untrusted repository/PR
@@ -463,6 +466,13 @@ flowchart LR
   clean factory shutdown with unmet gates finalizes `failed/workflow_incomplete`, while
   cancellation/checkpoint/provider/process/timeout outcomes remain distinct. Plan 2 requires a
   persisted verified publication receipt for `factory_v1` `push_pr` completion.
+- **Verification retries:** The runner evaluates reports in event sequence order. The control plane
+  uses the same policy on projected evidence ordered by timestamp, with event order breaking ties.
+  A later reported or observed pass can resolve the same command and suite. A shell observation
+  has no suite, so a later pass for the identical command may supply a suite label. Named failures
+  require the matching suite. The comparison ignores a simple leading `TEST_DATABASE_URL` assignment
+  and preserves command arguments, path case, filters and other environment variables. Prior attempts
+  remain in the event history.
 - **Companion/UI:** companion context instructions carry factory_v1 expectations across compaction
   without auto-approval or autonomous continuation prompts; idle factory runs with unmet gates
   surface `waiting_for_human_input`/`waiting_for_approval`/`ready_for_finish` host states. The

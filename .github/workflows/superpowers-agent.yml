@@ -393,6 +393,26 @@ jobs:
           NODE
           echo "RESOLVED_TARGET_SHA=${TARGET_SHA}" >> "$GITHUB_ENV"
 
+      - name: Prepare PostgreSQL for console tests
+        if: inputs.target_repository_id == github.repository_id
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          # Use the hosted runner's server and matching pg_dump/pg_restore.
+          # The development headers can belong to a client-only installation.
+          if ! pg_bin="$(pg_config --bindir)" || [ ! -x "${pg_bin}/initdb" ]; then
+            servers=(/usr/lib/postgresql/*/bin/initdb)
+            pg_bin="$(dirname "${servers[-1]}")"
+          fi
+          cluster="${RUNNER_TEMP}/aac-pg"
+          "${pg_bin}/initdb" -D "${cluster}" --auth-local=peer --auth-host=reject
+          "${pg_bin}/pg_ctl" -D "${cluster}" -l "${cluster}/server.log" \
+            -o "-h '' -k '${cluster}'" -w -t 30 start
+          test_url="postgres:///postgres?host=${cluster}&user=$(id -un)"
+          "${pg_bin}/psql" -X -w -d "${test_url}" -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
+          printf '%s\n' "${pg_bin}" >> "$GITHUB_PATH"
+          printf 'TEST_DATABASE_URL=%s\n' "${test_url}" >> "$GITHUB_ENV"
+
       - name: Configure Pi credentials from secrets
         env:
           PI_AUTH_JSON: ${{ secrets.PI_AUTH_JSON }}
@@ -487,6 +507,16 @@ jobs:
             --run-sha "$RESOLVED_TARGET_SHA" \
             --start-mode "${RUN_START_MODE}" \
             --supervision-policy "${RUN_SUPERVISION_POLICY}"
+
+      - name: Stop PostgreSQL for console tests
+        if: always() && inputs.target_repository_id == github.repository_id
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          cluster="${RUNNER_TEMP}/aac-pg"
+          if [ -f "${cluster}/postmaster.pid" ]; then
+            pg_ctl -D "${cluster}" -m fast -w -t 30 stop
+          fi
 
       - name: Upload bounded redacted run artifacts
         if: always()

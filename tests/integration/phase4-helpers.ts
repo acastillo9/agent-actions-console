@@ -409,6 +409,7 @@ export async function openRunnerSocket(
 }
 
 export interface ProductionHarnessOptions {
+  now?: () => number;
   configOverrides?: Partial<ControlPlaneConfigInput>;
   codes?: Record<string, { accessToken: string; user: FakeOAuthUser }>;
 }
@@ -504,7 +505,7 @@ export async function createProductionHarness(
     },
     process.cwd(),
   );
-  const server = new ControlPlaneServer({ config, pool: db.pool });
+  const server = new ControlPlaneServer({ config, pool: db.pool, now: options.now });
   await server.listen();
   const cleanups: Array<() => Promise<void> | void> = [
     async () => server.close().catch(() => undefined),

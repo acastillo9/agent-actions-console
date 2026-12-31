@@ -1045,7 +1045,17 @@ function runFactoryScenario(message: string): void {
       });
     }
     if (!skip("factory:no-verification")) {
-      if (skip("factory:bad-verification")) {
+      if (skip("factory:retry-verification")) {
+        emitToolStartEnd("tc-first-test", "bash", { command: "pnpm test" }, {}, true);
+        const command = "TEST_DATABASE_URL=postgres://fixture:db-retry-canary@localhost/test pnpm test";
+        emitToolStartEnd("tc-retry-test", "bash", { command }, {});
+        reportVerificationTool("tc-retry-report", {
+          command,
+          suite: "unit-and-ops-tests",
+          outcome: "passed",
+          evidence: "All test files passed on retry",
+        });
+      } else if (skip("factory:bad-verification")) {
         reportVerificationTool("tc-factory-verify-fail", {
           command: "node --test failing.test.mjs",
           outcome: "failed",

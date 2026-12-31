@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
   type BridgeEvent,
+  type ControlToRunnerFrame,
   type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 import { EncryptedArtifactStore, Redactor, createPool } from "@agent-actions-console/control-plane";
@@ -868,7 +869,12 @@ describe("Phase 4 GitHub OIDC runner identity, replay, takeover, reconnect, and 
 });
 
 describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and limits", () => {
-  it("validates/dispatches idempotently via least-privilege App, correlates runners, times out missing runners, separates cancel from abort, and audits actors", async () => {
+  function expectRegistered(frame: ControlToRunnerFrame, runId: string) {
+    if (frame.type === "runner_error") throw new Error(`Runner registration failed: ${frame.code}`);
+    expect(frame).toMatchObject({ type: "runner_registered", runId });
+  }
+
+  it("validates/dispatches idempotently via least-privilege App, correlates runners, separates cancel from abort, and audits actors", async () => {
     const harness = await createProductionHarness({
       codes: {
         "code-admin": { accessToken: "oauth-admin-token", user: { id: 4, login: "admin" } },
@@ -876,7 +882,7 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
         "code-approver": { accessToken: "oauth-approver-token", user: { id: 3, login: "approver" } },
       },
       configOverrides: {
-        dispatchTimeoutMs: 150,
+        dispatchTimeoutMs: 60_000,
         maxRunsPerRepository: 10,
         maxDispatchesPerUserPerHour: 50,
         permissionCacheTtlMs: 150,
@@ -999,7 +1005,6 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
     expect(concurrentB.status).toBe(202);
     const concurrentRunId = (concurrentA.body as typeof firstBody).run.id;
     expect((concurrentB.body as typeof firstBody).run.id).toBe(concurrentRunId);
-    await new Promise((resolve) => setTimeout(resolve, 80));
     expect(harness.github.dispatchRequests).toHaveLength(2);
 
     // Second explicit dispatch correlates to a runner via controlPlaneRunId + OIDC.
@@ -1023,7 +1028,7 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
       controlPlaneRunId: secondRunId,
     });
     const registered2 = await runner2.register(registration2);
-    expect(registered2).toMatchObject({ type: "runner_registered", runId: secondRunId });
+    expectRegistered(registered2, secondRunId);
     await runner2.sendEvent(makeEvent(secondRunId, 1, "run_state", readyState()));
     const secondDetail = await harness.fetchWithCookie<{ run: { status: string; githubRunId: number | null } }>(
       `/api/runs/${secondRunId}`,
@@ -1043,27 +1048,6 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
     );
     expect(wrongBindFrame).toMatchObject({ type: "runner_error", code: "INVALID_REGISTRATION" });
     await wrongBindSocket.close();
-
-    // Missing runner times out deterministically.
-    await waitForCondition(
-      async () => {
-        const detail = await harness.fetchWithCookie<{
-          run: { status: string; result: { reason: string } | null; dispatchState: string };
-        }>(`/api/runs/${firstBody.run.id}`, adminCookie);
-        return (
-          detail.body.run.status === "failed" &&
-          detail.body.run.result?.reason === "dispatch_timeout" &&
-          detail.body.run.dispatchState === "failed"
-        );
-      },
-      3_000,
-      "dispatch timeout",
-    );
-    const timeoutAudit = await collectAudit(
-      harness.db,
-      `SELECT * FROM audit_log WHERE action = 'run_dispatch_timeout' AND run_id = '${firstBody.run.id}' ORDER BY id DESC LIMIT 1`,
-    );
-    expect(timeoutAudit[0]).toMatchObject({ actor_type: "system", result: "failure" });
 
     // Cancel requires admin; GitHub API cancel is distinct from operator RPC abort.
     expect(
@@ -1148,7 +1132,7 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
         controlPlaneRunId: fourthRunId,
       }),
     );
-    expect(reg4).toMatchObject({ type: "runner_registered", runId: fourthRunId });
+    expectRegistered(reg4, fourthRunId);
     const failedCancel = await harness.fetchWithCookie(
       `/api/runs/${fourthRunId}/cancel`,
       adminCookie,
@@ -1192,6 +1176,41 @@ describe("Phase 4 browser dispatch, idempotency, correlation, cancellation, and 
     await operatorSocket.close();
     await runner2.close();
     await runner4.close();
+  });
+
+  it("times out a missing runner once after the dispatch deadline and audits the failure", async () => {
+    let now = Date.now();
+    const harness = await createProductionHarness({
+      now: () => now,
+      codes: {
+        "code-admin": { accessToken: "oauth-admin-token", user: { id: 4, login: "admin" } },
+      },
+      configOverrides: { dispatchTimeoutMs: 60_000 },
+    });
+    cleanups.push(harness.cleanup);
+    harness.github.setPermissionResolver(() => ({ repositoryId: 12345, permission: "admin" }));
+    const cookie = await harness.login("code-admin");
+    const dispatch = await harness.fetchWithCookie<{ run: { id: string } }>("/api/runs", cookie, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "missing-runner" },
+      body: JSON.stringify({ repository: "acastillo9/demo", targetRef: "main", objective: "Missing runner" }),
+    });
+    expect(dispatch.status).toBe(202);
+    const runId = dispatch.body.run.id;
+    now += harness.config.dispatchTimeoutMs - 1;
+    expect(await harness.server.dispatchService.sweepPendingDispatches()).toBe(0);
+    now += 2;
+    expect(await harness.server.dispatchService.sweepPendingDispatches()).toBe(1);
+    expect(await harness.server.dispatchService.sweepPendingDispatches()).toBe(0);
+    const detail = await harness.fetchWithCookie(`/api/runs/${runId}`, cookie);
+    expect(detail.body).toMatchObject({
+      run: { status: "failed", dispatchState: "failed", result: { reason: "dispatch_timeout" } },
+    });
+    const audit = await collectAudit(
+      harness.db,
+      `SELECT * FROM audit_log WHERE action = 'run_dispatch_timeout' AND run_id = '${runId}'`,
+    );
+    expect(audit).toMatchObject([{ actor_type: "system", result: "failure" }]);
   });
 
   it("enforces per-user dispatch rate limits and repository concurrency limits", async () => {
