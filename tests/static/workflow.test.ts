@@ -39,6 +39,21 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).not.toMatch(/npm\s+install\s+-g/);
   });
 
+  it("starts a private test database only for the verified console target before Pi runs", () => {
+    const start = workflow.indexOf("- name: Prepare PostgreSQL for console tests");
+    const credentials = workflow.indexOf("- name: Configure Pi credentials");
+    expect(start).toBeGreaterThan(workflow.indexOf("Target repository identity did not match"));
+    expect(start).toBeLessThan(credentials);
+    const setup = workflow.slice(start, credentials);
+    expect(setup).toContain("if: inputs.target_repository_id == github.repository_id");
+    expect(setup).toContain("--auth-local=peer --auth-host=reject");
+    expect(setup).toContain("-h '' -k");
+    expect(setup).toContain("SELECT 1");
+    expect(setup).toMatch(/TEST_DATABASE_URL=.*>> "\$GITHUB_ENV"/);
+    expect(setup).not.toMatch(/\btarget\/|secrets\.|POSTGRES_PASSWORD|PGPASSWORD/);
+    expect(workflow).toMatch(/Stop PostgreSQL for console tests\s+if: always\(\) && inputs.target_repository_id == github.repository_id/);
+  });
+
   it("validates dispatch inputs and never interpolates them or secrets into shell scripts", () => {
     expect(workflow).toMatch(/target_ref:/);
     expect(workflow).toMatch(/objective:/);

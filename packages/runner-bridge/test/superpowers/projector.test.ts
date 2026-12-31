@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
   WorkflowProjectionSnapshotSchema,
+  deriveFactoryPolicyEvidenceFromProjection,
   type ApprovalReportRecord,
   type BridgeEvent,
   type WorkflowArtifactSnapshot,
@@ -9,6 +10,7 @@ import {
   type WorkflowReportPayload,
 } from "@agent-actions-console/protocol";
 import {
+  detectObservedVerification,
   parseCompanionToolEnd,
   parseCompanionToolStart,
 } from "../../src/superpowers/companion.js";
@@ -405,6 +407,39 @@ describe("workflow projector", () => {
       "passed",
     ]);
     expect(conflictProjection.conflicts.some((conflict) => conflict.summary.includes("disagree"))).toBe(true);
+  });
+
+  it("observes a database-configured test retry without recording the connection string", () => {
+    const command = "TEST_DATABASE_URL='postgres://localhost/test' pnpm test -- tests/ops";
+    expect(detectObservedVerification("bash", { command })).toEqual({ command: "pnpm test -- tests/ops" });
+    expect(detectObservedVerification("bash", { command: "TEST_SHARD=2 pnpm test" })).toBeNull();
+    expect(detectObservedVerification("bash", { command: `${command} || true` })).toBeNull();
+    expect(detectObservedVerification("bash", { command: `echo ${command}` })).toBeNull();
+    expect(detectObservedVerification("read", { command })).toBeNull();
+  });
+
+  it("preserves execution order across sources within one millisecond and retains unresolved failures", () => {
+    const check = {
+      reportType: "verification",
+      command: "pnpm test",
+      suite: null,
+      source: "observed",
+      outcome: "failed",
+      toolCallId: "obs",
+      evidence: "test result",
+      independentlyVerified: true,
+    } as const;
+    const passed = report({
+      ...check, toolCallId: "reported", source: "reported", independentlyVerified: false, outcome: "passed",
+    });
+    const failed = { ...report(check), timestamp: passed.timestamp };
+    const unknown = report({ ...check, toolCallId: "unknown", outcome: "unknown" });
+    for (const history of [[passed, failed], [passed, failed, unknown]]) {
+      const snapshot = buildWorkflowProjection(history, caps());
+      expect(deriveFactoryPolicyEvidenceFromProjection(snapshot).verification).toEqual({
+        state: "failed", unresolvedFailures: ["pnpm test"],
+      });
+    }
   });
 
   it("projects ledger completions, rulings, parked, and deferred findings as inferred evidence", () => {

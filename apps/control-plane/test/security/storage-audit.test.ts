@@ -95,6 +95,8 @@ describe("append-only audit and central redaction", () => {
     expect(redactedText).not.toContain("abcdefgh12345678");
     expect(redactedText).not.toContain("aac_rs_abcdefgh");
     expect(redactedText).toContain("[REDACTED]");
+    expect(redactor.redactText("TEST_DATABASE_URL=postgres://fixture:db-retry-canary@localhost/test pnpm test"))
+      .toBe("TEST_DATABASE_URL=postgres://[REDACTED]@localhost/test pnpm test");
 
     const audit = new AuditRepository(db.pool, redactor);
     await audit.record({

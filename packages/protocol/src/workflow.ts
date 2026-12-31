@@ -271,6 +271,19 @@ export interface WorkflowVerification {
   timestamp: string;
 }
 
+// Only ignore a simple test database assignment. Other environment variables,
+// arguments, and even file name case can change which tests run.
+const TEST_DATABASE_PREFIX =
+  /^(?:env[ \t]+)?TEST_DATABASE_URL=(?:'[^'\r\n]+'|"[^"`\\()\r\n]+"|[^\s'"`\\;&|()<>]+)[ \t]+(?=[\w./-]+(?:[ \t]|$))/;
+
+export function normalizeVerificationCommand(command: string): string {
+  return command.trim().replace(TEST_DATABASE_PREFIX, "");
+}
+
+export function verificationKey(command: string, suite: string | null): string {
+  return JSON.stringify([normalizeVerificationCommand(command), (suite ?? "").trim().toLowerCase()]);
+}
+
 export const WorkflowExecutionProjectionSchema = z
   .object({
     selectedMode: z.enum(["inline", "subagent"]),

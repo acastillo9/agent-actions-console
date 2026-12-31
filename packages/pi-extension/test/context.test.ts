@@ -53,6 +53,8 @@ describe("companion context injection", () => {
   it("instructs honesty, explicit approvals, non-auto-approval, and finish safety", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("report_superpowers_phase");
     expect(COMPANION_INSTRUCTIONS).toContain("report_verification");
+    expect(COMPANION_INSTRUCTIONS).toContain("reuse its suite name");
+    expect(COMPANION_INSTRUCTIONS).toContain("omit connection strings");
     expect(COMPANION_INSTRUCTIONS).toContain("request_superpowers_approval");
     expect(COMPANION_INSTRUCTIONS).toContain("todo_write");
     expect(COMPANION_INSTRUCTIONS).toContain("Cancellation, dismissal, or timeout is never approval");

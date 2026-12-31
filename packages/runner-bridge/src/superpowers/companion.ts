@@ -8,6 +8,7 @@ import {
   CompanionVerificationResultDetailsSchema,
   CompanionVerificationToolArgsSchema,
   WORKFLOW_LIMITS,
+  normalizeVerificationCommand,
   type ApprovalChoice,
   type ApprovalReportRecord,
   type PhaseReportRecord,
@@ -293,8 +294,11 @@ export function detectObservedVerification(
         ? args.cmd
         : null;
   if (raw === null) return null;
-  const command = raw.trim();
-  if (command.length === 0 || command.length > WORKFLOW_LIMITS.maxCommandChars) return null;
+  const input = raw.trim();
+  if (input.length === 0 || input.length > WORKFLOW_LIMITS.maxCommandChars) return null;
+  const command = toolName === "bash" ? normalizeVerificationCommand(input) : input;
+  // A shell pipeline or fallback can succeed even when the test process failed.
+  if (command !== input && /[;&|<>`\r\n()]/.test(command)) return null;
   if (!TEST_COMMAND_RE.test(command)) return null;
   return { command };
 }
