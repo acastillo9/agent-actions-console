@@ -1,29 +1,23 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type * as RunsModule from "../api/runs";
-import { ApiError, type RunDetail as RunDetailRecord } from "../api/runs";
+import { StrictMode } from "react";
+import { RunStore, type BridgeEventFor, type RunUiState } from "@agent-actions-console/protocol";
+import type { ConsoleSocketOptions } from "../api/socket";
+import type { RunDetail as RunDetailRecord } from "../api/runs";
 import { RunDetail } from "./RunDetail";
 
 const mocks = vi.hoisted(() => ({
   getRun: vi.fn(),
-  hydrateRunEvents: vi.fn(),
+  socketOptions: vi.fn<(options: ConsoleSocketOptions) => void>(),
   socketConnect: vi.fn(),
   socketClose: vi.fn(),
   socketMarkTerminal: vi.fn(),
 }));
 
-vi.mock("../api/runs", async (importOriginal) => {
-  const actual = await importOriginal<typeof RunsModule>();
-  return {
-    ...actual,
-    getRun: mocks.getRun,
-    hydrateRunEvents: mocks.hydrateRunEvents,
-  };
-});
-
 vi.mock("../api/socket", () => ({
   ConsoleSocket: class MockConsoleSocket {
+    constructor(options: ConsoleSocketOptions) { mocks.socketOptions(options); }
     connect = mocks.socketConnect;
     close = mocks.socketClose;
     markTerminal = mocks.socketMarkTerminal;
@@ -63,6 +57,15 @@ function makeRunDetail(overrides: Partial<RunDetailRecord> = {}): RunDetailRecor
   };
 }
 
+const finalEvent: BridgeEventFor<"run_finalized"> = {
+  protocolVersion: 1, runId: makeRunDetail().id, sequence: 1,
+  timestamp: "2026-12-30T10:02:00.000Z", type: "run_finalized",
+  payload: {
+    status: "completed", reason: "normal_completion", summary: "finished", branch: null,
+    pullRequest: null, error: null, artifacts: [],
+  },
+};
+
 function createMockMatchMedia(): MediaQueryList {
   return {
     media: "(prefers-color-scheme: dark)",
@@ -85,12 +88,21 @@ async function advancePolling(ms: number): Promise<void> {
 
 describe("RunDetail polling lifecycle", () => {
   let visibility: DocumentVisibilityState = "visible";
+  let initialState: RunUiState;
   let originalVisibility: PropertyDescriptor | undefined;
 
   beforeEach(() => {
     vi.useFakeTimers();
     mocks.getRun.mockReset();
-    mocks.hydrateRunEvents.mockReset().mockResolvedValue([]);
+    mocks.socketOptions.mockReset();
+    initialState = new RunStore().getSnapshot();
+    vi.stubGlobal("fetch", async (url: string) => {
+      const run = await mocks.getRun(url) as RunDetailRecord | Response;
+      if (run instanceof Response) return run;
+      return Response.json(url.endsWith("/snapshot")
+        ? { run, state: initialState, atSequence: initialState.lastSequence }
+        : { run });
+    });
     mocks.socketConnect.mockReset();
     mocks.socketClose.mockReset();
     mocks.socketMarkTerminal.mockReset();
@@ -110,7 +122,50 @@ describe("RunDetail polling lifecycle", () => {
     } else {
       delete (document as unknown as Record<string, unknown>).visibilityState;
     }
+    vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("hydrates a terminal run once, without a detail refresh, and resumes at its exact cursor", async () => {
+    const store = new RunStore();
+    store.applyEvent(finalEvent);
+    initialState = store.getSnapshot();
+    const run = makeRunDetail({
+      status: "completed", endedAt: finalEvent.timestamp, result: finalEvent.payload, latestSequence: 1,
+    });
+    mocks.getRun.mockResolvedValue(run);
+    render(<StrictMode><RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} /></StrictMode>);
+    await advancePolling(2_000);
+    expect(screen.getByTestId("result-status").textContent).toBe("completed");
+    expect(mocks.getRun).toHaveBeenCalledExactlyOnceWith(`/api/runs/${run.id}/snapshot`);
+    expect(mocks.socketOptions.mock.calls[0]?.[0].initialCursor).toBe(1);
+    expect(mocks.socketConnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes detail when a finalization arrives after hydration", async () => {
+    const run = makeRunDetail();
+    mocks.getRun.mockResolvedValueOnce(run).mockResolvedValueOnce({
+      ...run, latestSequence: 1, result: finalEvent.payload, status: "completed", endedAt: finalEvent.timestamp,
+    });
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(0);
+    act(() => mocks.socketOptions.mock.calls[0]?.[0].onEvent(finalEvent));
+    await advancePolling(2_000);
+    expect(mocks.getRun.mock.calls).toEqual([[`/api/runs/${run.id}/snapshot`], [`/api/runs/${run.id}`]]);
+    expect(screen.getByTestId("result-status").textContent).toBe("completed");
+  });
+
+  it("does not poll during a slow initial request or connect after unmount", async () => {
+    const run = makeRunDetail();
+    let resolve!: (value: RunDetailRecord) => void;
+    mocks.getRun.mockReturnValue(new Promise<RunDetailRecord>((done) => { resolve = done; }));
+    const view = render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(3_000);
+    expect(mocks.getRun).toHaveBeenCalledTimes(1);
+    view.unmount();
+    resolve(run);
+    await advancePolling(0);
+    expect(mocks.socketConnect).not.toHaveBeenCalled();
   });
 
   it("stops 1s polling once a run reaches a terminal status", async () => {
@@ -141,7 +196,7 @@ describe("RunDetail polling lifecycle", () => {
   it("stops polling and closes socket on HTTP 403", async () => {
     mocks.getRun
       .mockResolvedValueOnce(makeRunDetail({ status: "running" }))
-      .mockRejectedValueOnce(new ApiError(403, "Forbidden"));
+      .mockResolvedValueOnce(Response.json({ error: "FORBIDDEN" }, { status: 403 }));
 
     render(
       <RunDetail
@@ -167,7 +222,7 @@ describe("RunDetail polling lifecycle", () => {
     const onUnauthorized = vi.fn();
     mocks.getRun
       .mockResolvedValueOnce(makeRunDetail({ status: "running" }))
-      .mockRejectedValueOnce(new ApiError(401, "Session expired"));
+      .mockResolvedValueOnce(Response.json({ error: "SESSION_EXPIRED" }, { status: 401 }));
 
     render(
       <RunDetail

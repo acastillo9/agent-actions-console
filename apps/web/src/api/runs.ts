@@ -1,4 +1,7 @@
 import {
+  CONTROL_RUN_STATUSES,
+  RunSnapshotStateSchema,
+  RunStore,
   isThinkingLevel,
   validateBridgeEvent,
   type BootstrapState,
@@ -12,6 +15,7 @@ import {
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type RunSourceRef,
+  type RunUiState,
   type StartMode,
   type SupervisionPolicy,
   type JiraSyncRunSnapshot,
@@ -363,6 +367,32 @@ export async function getRun(id: string): Promise<RunDetail> {
   return body.run;
 }
 
+export interface RunSnapshot {
+  run: RunDetail;
+  state: RunUiState;
+  atSequence: number;
+}
+
+// Keep the original JSON (including key order), just as the event reader does.
+function validSnapshot(id: string, { run, state, atSequence }: RunSnapshot): boolean {
+  return (
+    Number.isSafeInteger(atSequence) && atSequence >= 0 &&
+    run?.id === id && run.runId === id && run.latestSequence === atSequence &&
+    CONTROL_RUN_STATUSES.includes(run.status) &&
+    typeof run.repository?.owner === "string" && typeof run.repository.name === "string" &&
+    state?.lastSequence === atSequence && state.runId === (atSequence === 0 ? null : id) &&
+    RunSnapshotStateSchema.safeParse(state).success
+  );
+}
+
+export async function getRunSnapshot(id: string): Promise<RunSnapshot> {
+  const body = await requestJson<RunSnapshot>(`/api/runs/${encodeURIComponent(id)}/snapshot`);
+  if (!body || !validSnapshot(id.toLowerCase(), body)) {
+    throw new ApiError(502, "Invalid run snapshot", "INVALID_SNAPSHOT");
+  }
+  return body;
+}
+
 export async function getRunEvents(
   id: string,
   options: { after: number; limit?: number },
@@ -373,10 +403,17 @@ export async function getRunEvents(
   const body = await requestJson<RunEventPage>(
     `/api/runs/${encodeURIComponent(id)}/events?${params.toString()}`,
   );
-  return {
-    ...body,
-    events: body.events.filter((candidate) => validateBridgeEvent(candidate).ok),
-  };
+  const runId = id.toLowerCase();
+  if (
+    body?.runId !== runId || body.after !== options.after || !Array.isArray(body.events) ||
+    typeof body.hasMore !== "boolean" || (body.hasMore && body.events.length === 0) ||
+    body.events.some((event, i) =>
+      !validateBridgeEvent(event).ok || event.runId !== runId || event.sequence !== options.after + i + 1,
+    )
+  ) {
+    throw new ApiError(502, "Invalid or incomplete run history", "INVALID_HISTORY");
+  }
+  return body;
 }
 
 export interface HydratedRunHistory {
@@ -394,6 +431,7 @@ export async function hydrateRunEvents(
   options: {
     pageSize?: number;
     maxPages?: number;
+    collectEvents?: boolean;
     onBatch?: (events: BridgeEvent[]) => void;
     isCancelled?: () => boolean;
   } = {},
@@ -406,18 +444,51 @@ export async function hydrateRunEvents(
   let latestSequence = 0;
   for (;;) {
     if (options.isCancelled?.()) break;
-    if (pages >= maxPages) break;
+    if (pages >= maxPages) throw new ApiError(413, "Run history exceeds page limit", "HISTORY_LIMIT");
     const page = await getRunEvents(id, { after, limit: pageSize });
+    if (options.isCancelled?.()) break;
     pages += 1;
     latestSequence = Math.max(latestSequence, page.latestSequence);
     if (page.events.length > 0) {
-      events.push(...page.events);
+      if (options.collectEvents !== false) events.push(...page.events);
       options.onBatch?.(page.events);
       after = page.events.at(-1)?.sequence ?? after;
-    } else {
-      after = Math.max(after, page.after);
     }
-    if (!page.hasMore || page.events.length === 0) break;
+    if (!page.hasMore) break;
   }
   return { events, latestSequence, pages };
+}
+
+/** Older servers and over-budget histories use bounded HTTP replay. Never
+ * turn an authorization failure, missing run or rate limit into more requests. */
+export async function hydrateRun(
+  id: string,
+  isCancelled: () => boolean = () => false,
+): Promise<RunSnapshot | null> {
+  try {
+    return await getRunSnapshot(id);
+  } catch (error) {
+    if (error instanceof ApiError) {
+      const unavailable = error.status >= 500 || [0, 404, 405, 409, 413].includes(error.status);
+      if (!unavailable || error.code === "RUN_NOT_FOUND") throw error;
+    } else if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+  }
+  if (isCancelled()) return null;
+  const run = await getRun(id);
+  const replay = new RunStore();
+  await hydrateRunEvents(id, {
+    isCancelled,
+    collectEvents: false,
+    onBatch: (events) => {
+      for (const event of events) replay.applyEvent(event);
+    },
+  });
+  if (isCancelled()) return null;
+  const state = replay.getSnapshot();
+  if (run.id !== id.toLowerCase() || state.lastSequence < run.latestSequence) {
+    throw new ApiError(502, "Incomplete run history", "INVALID_HISTORY");
+  }
+  return { run, state, atSequence: state.lastSequence };
 }

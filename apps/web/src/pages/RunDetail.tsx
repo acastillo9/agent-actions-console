@@ -13,7 +13,7 @@ import {
   cancelRun,
   dispatchRun,
   getRun,
-  hydrateRunEvents,
+  hydrateRun,
   retryJiraSync,
   type OperatorSessionInfo,
   type RunDetail as RunDetailRecord,
@@ -127,26 +127,15 @@ export function RunDetail({
 
     const load = async (): Promise<void> => {
       try {
-        const detail = await getRun(runId);
-        if (cancelled) return;
+        const snapshot = await hydrateRun(runId, () => cancelled);
+        if (cancelled || !snapshot) return;
+        const { run: detail, state: initialState, atSequence } = snapshot;
+        store.hydrate(initialState);
         setRunRecord(detail);
-        if (isTerminalRunStatus(detail.status)) {
-          terminalRef.current = true;
-        }
-        const history = await hydrateRunEvents(runId, {
-          isCancelled: () => cancelled,
-          onBatch: (events) => {
-            for (const event of events) store.applyEvent(event);
-          },
-        });
-        if (cancelled) return;
-        void history;
-        // Resume from the last hydrated sequence; the socket replays anything
-        // that arrived between HTTP pagination and this subscription.
-        const resumeCursor = store.getSnapshot().lastSequence;
+        terminalRef.current = isTerminalRunStatus(initialState.runFinalized?.status ?? detail.status);
         socket = new ConsoleSocket({
-          runId,
-          initialCursor: resumeCursor,
+          runId: detail.id,
+          initialCursor: atSequence,
           onEvent: (event) => store.applyEvent(event),
           onConnectionChange: (status) => store.setConnectionStatus(status),
           onUnauthorized: () => {
@@ -155,7 +144,7 @@ export function RunDetail({
           },
           isTerminal: () => terminalRef.current,
         });
-        if (isTerminalRunStatus(detail.status)) {
+        if (terminalRef.current) {
           socket.markTerminal();
         }
         socketRef.current = socket;
@@ -166,7 +155,9 @@ export function RunDetail({
         if (!cancelled) handleError(caught, "Failed to load run");
       }
     };
-    void load();
+    // Strict Mode can immediately dispose and recreate this effect. Avoid
+    // issuing a request for a load that's already been cancelled.
+    void Promise.resolve().then(() => { if (!cancelled) return load(); });
 
     return () => {
       cancelled = true;
@@ -183,7 +174,7 @@ export function RunDetail({
   }, [terminalStatus]);
 
   useEffect(() => {
-    if (terminalStatus || pollingStopped) return;
+    if (!hydrated || terminalStatus || pollingStopped) return;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -245,10 +236,12 @@ export function RunDetail({
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [runId, terminalStatus, pollingStopped, onUnauthorized]);
+  }, [runId, hydrated, terminalStatus, pollingStopped, onUnauthorized]);
 
   useEffect(() => {
-    if (!state.runFinalized) return;
+    // A terminal snapshot already includes final detail. Only refresh if the
+    // final event came later (live, or during legacy HTTP pagination).
+    if (!hydrated || !state.runFinalized || !runRecord || runRecord.latestSequence >= state.lastSequence) return;
     let cancelled = false;
     void getRun(runId)
       .then((detail) => {
@@ -258,7 +251,7 @@ export function RunDetail({
     return () => {
       cancelled = true;
     };
-  }, [runId, state.runFinalized]);
+  }, [runId, hydrated, state.runFinalized, state.lastSequence, runRecord?.latestSequence]);
 
   const sendCommand = useCallback((input: BrowserCommandInput): boolean => {
     const socket = socketRef.current;
