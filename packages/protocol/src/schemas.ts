@@ -28,6 +28,7 @@ export const EVENT_LIMITS = {
   maxThinkingChars: 100_000,
   maxToolNameChars: 128,
   maxToolValueChars: 12_000,
+  maxToolPreviewBytes: 1_024,
   maxDiagnosticChars: 4_000,
   maxDialogFieldChars: 20_000,
   maxDialogOptions: 100,

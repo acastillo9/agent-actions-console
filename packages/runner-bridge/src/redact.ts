@@ -88,6 +88,25 @@ export function redactValue(
   return redactText(serialized, maxChars, env).text;
 }
 
+/** Redact the entire value first: a slice through a secret can defeat matching. */
+export function redactToolPreview(value: unknown, env: NodeJS.ProcessEnv): string {
+  const text = redactValue(value, Number.MAX_SAFE_INTEGER, env);
+  const limit = EVENT_LIMITS.maxToolPreviewBytes;
+  if (text.length <= limit && Buffer.byteLength(JSON.stringify(text)) <= limit) return text;
+
+  // At most `limit` code units can fit. Count escaped JSON bytes by code point
+  // from the end, reserving the marker and the enclosing quotes.
+  const tail = Array.from(text.slice(-limit));
+  let remaining = limit - Buffer.byteLength(JSON.stringify(TRUNCATION_MARKER));
+  let start = tail.length;
+  while (start > 0) {
+    remaining -= Buffer.byteLength(JSON.stringify(tail[start - 1])) - 2;
+    if (remaining < 0) break;
+    start--;
+  }
+  return TRUNCATION_MARKER + tail.slice(start).join("");
+}
+
 export function redactError(
   error: unknown,
   maxChars: number = EVENT_LIMITS.maxDiagnosticChars,
