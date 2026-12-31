@@ -37,6 +37,11 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
   const hydrationRequests: string[] = [];
   const snapshotPath = `/api/runs/${runId}/snapshot`;
   let hydrating = true;
+  // The previous document can still poll run detail while reload is starting.
+  // Count all run requests from the new document's commit until its socket opens.
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) hydrating = true;
+  });
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
     if (hydrating && path.startsWith(`/api/runs/${runId}`)) hydrationRequests.push(path);
@@ -80,7 +85,6 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
     page.getByTestId("message-assistant").last().getByTestId("assistant-text"),
   ).toContainText("tick");
 
-  hydrating = true;
   await page.reload();
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
   expect(hydrationRequests).toEqual([snapshotPath, snapshotPath]);
@@ -122,7 +126,6 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
 
   // Refresh after completion hydrates the durable result and history exactly once.
-  hydrating = true;
   await page.reload();
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
   expect(hydrationRequests).toEqual([snapshotPath, snapshotPath, snapshotPath]);

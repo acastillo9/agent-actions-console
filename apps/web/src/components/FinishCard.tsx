@@ -1,8 +1,9 @@
 import { useState } from "react";
-import type {
-  DialogResponse,
-  PublicationSnapshot,
-  WorkflowProjectionSnapshot,
+import {
+  inferFinishOptionIdFromChoice,
+  type DialogResponse,
+  type PublicationSnapshot,
+  type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
 import { CopyButton } from "./CopyButton";
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   XCircle,
 } from "./Icons";
+import { publicationEvidence, safeHttpsUrl } from "./publicationEvidence";
 
 export interface DialogResponseBinding {
   publicationRequestId: string;
@@ -36,6 +38,7 @@ export interface FinishCardProps {
   onSendPrompt: (message: string) => boolean;
   publication?: PublicationSnapshot | null;
   publicationBindingRequired?: boolean;
+  finishBlockedReason?: string;
 }
 
 export type DiffLineKind = "header" | "hunk" | "add" | "del" | "context";
@@ -70,15 +73,10 @@ export function classifyDiffLine(line: string): DiffLineKind {
   return "context";
 }
 
-export function inferFinishOptionId(label: string): string | null {
-  if (/merge/i.test(label)) return "merge_local";
-  if (/keep|as[- ]is|no push|branch only/i.test(label)) return "keep_branch";
-  if (/push|pull\s*request|\bpr\b|publish|create\s+pr/i.test(label)) return "push_pr";
-  return null;
-}
+export const inferFinishOptionId = inferFinishOptionIdFromChoice;
 
-function safeHttpsUrl(url: string): boolean {
-  return url.startsWith("https://");
+export function pendingFinishApproval(projection: WorkflowProjectionSnapshot | null) {
+  return projection?.approvals.findLast((approval) => approval.kind === "finish" && approval.status === "pending") ?? null;
 }
 
 function publicationStateBadgeClass(state: PublicationSnapshot["state"]): string {
@@ -117,16 +115,15 @@ export function FinishCard({
   onSendPrompt,
   publication: suppliedPublication,
   publicationBindingRequired,
+  finishBlockedReason,
 }: FinishCardProps) {
   const [sentRequestId, setSentRequestId] = useState<string | null>(null);
   const [sentPrompt, setSentPrompt] = useState(false);
 
   if (projection === null) return null;
-  const finishApprovals = projection.approvals.filter((approval) => approval.kind === "finish");
-  const pendingApproval =
-    [...finishApprovals].reverse().find((approval) => approval.status === "pending") ?? null;
+  const pendingApproval = pendingFinishApproval(projection);
   const showCard =
-    finishApprovals.length > 0 ||
+    projection.approvals.some((approval) => approval.kind === "finish") ||
     projection.currentPhase === "finishing" ||
     projection.currentPhase === "complete" ||
     projection.finish.selectedChoice !== null;
@@ -146,7 +143,7 @@ export function FinishCard({
   // publication prop opts into the hosted binding check.
   const publicationCheckApplies =
     publicationBindingRequired ?? suppliedPublication !== undefined;
-  const publication = publicationCheckApplies ? suppliedPublication : undefined;
+  const publication = publicationCheckApplies ? suppliedPublication ?? null : undefined;
   const publicationReady =
     publication !== undefined &&
     publication !== null &&
@@ -155,18 +152,21 @@ export function FinishCard({
     publication.candidateHash !== null &&
     publication.candidate !== null;
   const optionAvailable = (id: string): boolean => {
+    if (finishBlockedReason) return false;
     const meta = optionMeta(id);
     if (meta && !meta.available) return false;
     if (id === "push_pr" && publication !== undefined) return publicationReady;
     return true;
   };
   const optionReason = (id: string): string | undefined => {
+    if (finishBlockedReason) return finishBlockedReason;
     const meta = optionMeta(id);
     if (meta && !meta.available) return meta.reason;
     if (id === "push_pr" && publication !== undefined && !publicationReady) {
       if (publication === null) {
         return "Host-observed publication candidate is not available yet.";
       }
+      if (publication.receipt) return `The host already verified PR #${publication.receipt.prNumber}.`;
       if (publication.state !== "awaiting_approval") {
         return `Publication candidate is ${publication.state}; fresh candidate-bound approval is required.`;
       }
@@ -201,11 +201,9 @@ export function FinishCard({
     if (sent) setSentPrompt(true);
   };
 
-  const branch = projection.finish.branch;
-  const commit = projection.finish.commit;
-  const pr = projection.finish.pullRequest;
-  const prSafe = pr !== null && pr.url.startsWith("https://");
   const receipt = publication?.receipt ?? null;
+  const { branch, commit, prUrl, verified } = publicationEvidence(projection.finish, receipt);
+  const question = pendingDialog?.message || pendingApproval?.summary;
   const candidate = publication?.candidate ?? null;
   const showPublicationPreview =
     publication !== undefined && (publication !== null || pendingApproval !== null);
@@ -235,10 +233,13 @@ export function FinishCard({
         </div>
       </header>
 
+      {finishBlockedReason ? (
+        <p className="warning-banner" data-testid="finish-blocked">Finish decision unavailable. {finishBlockedReason}</p>
+      ) : null}
       <ul className="finish-options" data-testid="finish-options">
         {projection.finish.options.map((option) => {
           const available = optionAvailable(option.id);
-          const reason = !available ? optionReason(option.id) : undefined;
+          const reason = !available && !finishBlockedReason ? optionReason(option.id) : undefined;
           return (
             <li
               key={option.id}
@@ -574,11 +575,23 @@ export function FinishCard({
               {pendingDialog.title}
             </p>
           ) : null}
+          {question && !pendingDialog.title?.includes(question) ? (
+            <p className="approval-summary">{question}</p>
+          ) : null}
+          {pendingApproval.artifactPath ? (
+            <div className="approval-artifact">
+              <span className="approval-artifact-label">Artifact</span>
+              <code className="approval-artifact-path">{pendingApproval.artifactPath}</code>
+              <CopyButton value={pendingApproval.artifactPath} label="Copy finish artifact path" />
+            </div>
+          ) : null}
           <div className="finish-actions">
             {pendingDialog.method === "select" ? (
               (pendingDialog.options ?? []).map((option, index) => {
                 const optionId = inferFinishOptionId(option);
-                const unavailable = optionId !== null ? !optionAvailable(optionId) : false;
+                const unavailable = optionId !== null
+                  ? !optionAvailable(optionId)
+                  : !!finishBlockedReason && pendingApproval.choices.some((choice) => choice.label === option && choice.approved);
                 const buttonClass =
                   optionId === "push_pr" && !unavailable ? "primary-button" : "btn-secondary";
                 return (
@@ -594,7 +607,7 @@ export function FinishCard({
                       sentRequestId === pendingDialog.requestId ||
                       unavailable
                     }
-                    title={optionId !== null ? optionReason(optionId) : undefined}
+                    title={optionId !== null ? optionReason(optionId) : unavailable ? finishBlockedReason : undefined}
                     onClick={() => {
                       const binding: DialogResponseBinding | undefined =
                         optionId === "push_pr" &&
@@ -624,7 +637,8 @@ export function FinishCard({
                   type="button"
                   className="primary-button"
                   data-testid="finish-confirm-approve"
-                  disabled={!connected || sentRequestId === pendingDialog.requestId}
+                  disabled={!connected || !!finishBlockedReason || sentRequestId === pendingDialog.requestId}
+                  title={finishBlockedReason}
                   onClick={() =>
                     respondDialog(pendingDialog.requestId, { confirmed: true })
                   }
@@ -748,31 +762,27 @@ export function FinishCard({
           </p>
           <p className="finish-summary-pr-row" data-testid="finish-pr">
             <span className="finish-summary-label">Pull request:</span>{" "}
-            {pr === null ? (
+            {!prUrl ? (
               <span className="muted">none</span>
-            ) : prSafe ? (
+            ) : safeHttpsUrl(prUrl) ? (
               <a
-                href={pr.url}
+                href={prUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="finish-pr-link"
               >
-                {pr.url}
+                {prUrl}
               </a>
             ) : (
-              <span data-testid="finish-pr-unsafe">{pr.url}</span>
+              <span data-testid="finish-pr-unsafe">{prUrl}</span>
             )}
-            {pr !== null ? (
+            {prUrl ? (
               <span
-                className={
-                  pr.verified === true
-                    ? "badge badge-success"
-                    : "badge badge-info"
-                }
+                className={verified ? "badge badge-success" : "badge badge-info"}
                 data-testid="finish-pr-source"
               >
-                {pr.verified === true ? <ShieldCheck size={12} /> : null}
-                {pr.verified === true ? "verified" : "reported"}
+                {verified ? <ShieldCheck size={12} /> : null}
+                {verified ? "verified" : "reported"}
               </span>
             ) : null}
           </p>

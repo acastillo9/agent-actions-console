@@ -96,6 +96,24 @@ describe("RunResult", () => {
       verificationSource: "github_api" as const,
       verifiedAt: "2026-12-21T00:00:00.000Z",
     };
+    const verified: PublicationSnapshot = {
+      requestId: receipt.requestId,
+      runId: receipt.runId,
+      repository: receipt.repository,
+      state: "verified",
+      publishable: true,
+      issues: [],
+      candidate: null,
+      candidateHash: receipt.candidateHash,
+      idempotencyKey: receipt.idempotencyKey,
+      approval: null,
+      artifact: null,
+      receipt,
+      failure: null,
+      externalRef: null,
+      createdAt: receipt.verifiedAt,
+      updatedAt: receipt.verifiedAt,
+    };
     const { rerender } = render(
       <RunResult
         status="completed"
@@ -106,24 +124,7 @@ describe("RunResult", () => {
           pullRequest: { url: receipt.prUrl, number: 12, verified: true, source: "verified", receiptId: receipt.receiptId },
           publicationReceipt: receipt,
         })}
-        publication={{
-          requestId: receipt.requestId,
-          runId: receipt.runId,
-          repository: receipt.repository,
-          state: "verified",
-          publishable: true,
-          issues: [],
-          candidate: null,
-          candidateHash: receipt.candidateHash,
-          idempotencyKey: receipt.idempotencyKey,
-          approval: null,
-          artifact: null,
-          receipt,
-          failure: null,
-          externalRef: null,
-          createdAt: "2026-12-21T00:00:00.000Z",
-          updatedAt: "2026-12-21T00:00:00.000Z",
-        }}
+        publication={verified}
       />,
     );
     expect(screen.getByTestId("result-pr").getAttribute("data-pr-source")).toBe("verified");
@@ -135,13 +136,41 @@ describe("RunResult", () => {
       receipt.prUrl,
     );
 
+    // The failure payload deliberately omits Git fields. The separate publication
+    // receipt still describes what the host actually published.
+    const failed = result({
+      status: "failed", reason: "workflow_incomplete", finishOption: "push_pr",
+      error: "Factory policy v1 incomplete: missing execution", publicationReceipt: null,
+    });
+    rerender(<RunResult status="failed" result={failed} errorSummary={null} publication={verified} />);
+    expect(screen.getByTestId("result-status").textContent).toBe("failed");
+    expect(screen.getByTestId("result-error").textContent).toContain("missing execution");
+    expect(screen.queryByTestId("result-branch-none")).toBeNull();
+    expect(screen.queryByTestId("result-pr-none")).toBeNull();
+    expect(screen.getByTestId("result-pr").getAttribute("data-pr-source")).toBe("verified");
+    expect(screen.getByTestId("result-pr-url").getAttribute("href")).toBe(receipt.prUrl);
+    expect(screen.getByTestId("result-branch").textContent).toContain(receipt.branch);
+    expect(screen.getByTestId("result-commit").textContent).toContain(receipt.headSha);
+
+    const reported = { url: "https://github.com/acme/target/pull/99", verified: true };
+    rerender(
+      <RunResult
+        status="failed"
+        result={{ ...failed, pullRequest: reported, branch: "other" }}
+        errorSummary={null}
+        publication={verified}
+      />,
+    );
+    expect(screen.getByTestId("result-pr-url").getAttribute("href")).toBe(receipt.prUrl);
+    expect(screen.getByTestId("result-branch").textContent).toContain(receipt.branch);
+
     rerender(
       <RunResult
         status="completed"
         errorSummary={null}
         result={result({
           finishOption: "push_pr",
-          pullRequest: { url: "https://github.com/acme/target/pull/99" },
+          pullRequest: reported,
         })}
       />,
     );

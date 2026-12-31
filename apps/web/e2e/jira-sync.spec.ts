@@ -128,6 +128,12 @@ test("Jira-linked run list/detail shows waiting, sync, dead-letter, verified PR 
     "data-state",
     "waiting_for_approval",
   );
+  await page.getByTestId("shutdown-button").click();
+  await expect(page.getByTestId("shutdown-warning")).toContainText("execution completion report");
+  await expect(page.getByRole("button", { name: "Finish anyway" })).toBeVisible();
+  await page.getByRole("button", { name: "Keep working" }).click();
+  await expect(page.getByRole("button", { name: "Finish anyway" })).toHaveCount(0);
+  await expect(page.getByTestId("shutdown-button")).toBeEnabled();
 
   // Dead-letter run: admin retry recovers via durable outbox idempotency.
   await page.getByTestId("back-to-runs").click();
@@ -166,6 +172,10 @@ test("Jira-linked run list/detail shows waiting, sync, dead-letter, verified PR 
     VERIFIED_PR,
   );
   await expect(verifiedCard).not.toContainText(REPORTED_PR);
+  await expect(page.getByTestId("result-pr-url")).toHaveAttribute("href", VERIFIED_PR);
+  await expect(page.getByTestId("result-pr")).toHaveAttribute("data-pr-source", "verified");
+  await expect(page.getByTestId("run-result")).not.toContainText(REPORTED_PR);
+  await expect(page.getByTestId("shutdown-warning")).toHaveCount(0);
   const bodyText = await page.locator("body").innerText();
   const bodyHtml = await page.content();
   expect(bodyText).not.toContain(JIRA_WEBHOOK_SECRET);

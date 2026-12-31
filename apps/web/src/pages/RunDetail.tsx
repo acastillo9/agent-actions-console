@@ -25,6 +25,7 @@ import { RolloutBadge } from "../components/RolloutBadge";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { ThemeToggle } from "../components/ThemeToggle";
+import { safeHttpsUrl } from "../components/publicationEvidence";
 import { RunStore, type RunUiState } from "../state/run";
 
 export interface RunDetailProps {
@@ -375,7 +376,7 @@ export function RunDetail({
           {runRecord.source ? (
             <span className="workspace-source-chip" data-testid="run-source">
               <Ticket size={12} />
-              {runRecord.source.issueUrl.startsWith("https://") ? (
+              {safeHttpsUrl(runRecord.source.issueUrl) ? (
                 <a
                   href={runRecord.source.issueUrl}
                   target="_blank"
@@ -491,6 +492,7 @@ export function RunDetail({
         runnerConnected: runRecord?.runnerConnected ?? null,
       }}
       orchestration={runRecord?.orchestration ?? null}
+      supervisionPolicy={runRecord?.supervisionPolicy}
       publication={runRecord?.publication ?? null}
       jiraSyncPanel={
         runRecord?.jiraSync ? (

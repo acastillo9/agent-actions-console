@@ -25,7 +25,7 @@ Control-plane runs end in one of four terminal states:
 | Status | Meaning |
 |---|---|
 | `completed` | The agent settled normally and the runner finalized the run. |
-| `failed` | A provider error, Pi exit, timeout, runner loss, dispatch failure, unsafe checkpoint, or resume failure ended the run. |
+| `failed` | The run ended with missing workflow evidence, a publication failure, provider error, Pi exit, timeout, runner loss, dispatch failure, unsafe checkpoint, or resume failure. |
 | `cancelled` | An operator cancelled the workflow or pending dispatch, or the job was cancelled. |
 | `checkpointed` | The run ended at a safe boundary after storing a checkpoint; it is not `completed`. |
 
@@ -77,8 +77,17 @@ Artifact paths in finalization payloads must be safe relative paths. Pull-reques
 performed a push or merge. The result panel labels agent-reported PR links as reported/unverified
 and renders a separate **verified publication receipt** (request/candidate/base/head/PR number,
 `github_api` source, timestamp) only from the control plane's persisted host/GitHub verification.
+If finalization fails after publication, the receipt still supplies the verified branch, commit,
+and PR link in **Run result**. The failure reason explains which requirement was unmet. Check this
+receipt before considering another publication. The **Completed** filter uses the run's final
+status. A failed run with a verified PR stays in **Failed**.
 
 ## Finish decisions
+
+For `factory_v1`, the agent must complete the work and report `execution` and `review` separately
+with status `completed`. Completing all tasks or reporting the overall `complete` phase leaves any
+missing phase reports open. An early finish request returns the missing requirements to the agent.
+Once those requirements are met, the agent can ask for a fresh decision.
 
 When Superpowers reaches finishing, the companion can request a finish approval. The finish card
 maps dialog choices to three option IDs:

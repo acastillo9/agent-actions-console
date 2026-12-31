@@ -447,6 +447,39 @@ async function waitForPublication(
 }
 
 describe("secure hosted GitHub PR publication end-to-end", () => {
+  it("blocks a premature finish before candidate capture, then publishes once after the missing execution report", async () => {
+    const harness = await createIntegrationHarness();
+    const objective = "factory:active-execution";
+    const runId = await dispatchFactoryRun(harness, { objective, idempotencyKey: "publication-retry-execution" });
+    const operator = await connectOperator(harness, runId);
+    await attachApprovalResponder(harness, operator, runId, { finishChoice: "push_pr" });
+    const runner = createRunner(harness, { controlPlaneRunId: runId, githubRunId: 9005, objective });
+    runner.start();
+    const first = await operator.waitFor((event) => event.type === "agent_settled", 20_000);
+    const dialogs = () => operator.events.flatMap((event) =>
+      event.type === "extension_ui_request" && event.payload.title ? [event.payload.title] : [],
+    );
+    expect(dialogs()).toEqual(["Design approval: Approve factory design", "Plan approval: Approve factory plan"]);
+    expect(operator.events.some((event) => event.type === "tool_end" &&
+      event.payload.toolCallId === "tc-factory-finish" && String(event.payload.result).includes("missing:execution"))).toBe(true);
+    expect(await harness.server.publications.snapshotForRun(runId)).toBeNull();
+    expect(await harness.server.orchestrationRepo.snapshot(runId)).toMatchObject({
+      gates: { execution: "pending", review: "completed", verification: "passed", finish: "none" },
+    });
+    expect(harness.github.pullCreateRequests).toHaveLength(0);
+
+    operator.send({ type: "prompt", message: "factory:retry-finish factory:complete-execution" }, nextCommandId("retry"));
+    await operator.waitFor((event) => event.type === "agent_settled" && event.sequence > first.sequence, 20_000);
+    expect(dialogs().filter((title) => title.startsWith("Finish approval"))).toHaveLength(1);
+    await waitForPublication(harness, runId, "verified");
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
+      payload: { status: "completed", reason: "normal_completion", finishOption: "push_pr" },
+    });
+    expect((await runner.stopped).exitCode).toBe(0);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+  }, 105_000);
+
   it("publishes one verified PR after candidate-bound push_pr approval and finalizes with verified receipt", async () => {
     const harness = await createIntegrationHarness();
     const runId = await dispatchFactoryRun(harness, {

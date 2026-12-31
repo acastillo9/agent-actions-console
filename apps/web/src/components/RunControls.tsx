@@ -10,6 +10,8 @@ export interface RunControlsProps {
   lastSettled: { aborted: boolean; timestamp: string } | null;
   connectionLabel?: string;
   shutdownLabel?: string;
+  shutdownDisabled?: boolean;
+  shutdownDescriptionId?: string;
   onStart: () => void;
   onAbort: (clearQueue: boolean) => void;
   onShutdown: () => void;
@@ -68,6 +70,8 @@ export function RunControls({
   lastSettled,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
+  shutdownDisabled = false,
+  shutdownDescriptionId,
   onStart,
   onAbort,
   onShutdown,
@@ -172,7 +176,8 @@ export function RunControls({
             type="button"
             className="btn-secondary workspace-control-btn"
             data-testid="shutdown-button"
-            disabled={!connected || status === "stopping" || status === "stopped"}
+            disabled={!connected || shutdownDisabled || status === "stopping" || status === "stopped"}
+            aria-describedby={shutdownDescriptionId}
             onClick={onShutdown}
           >
             {shutdownLabel}

@@ -282,6 +282,12 @@ export class RemoteRunner {
       config: effectiveBridgeConfig,
       runId: info.runId,
       env: piEnv,
+      ...(publishSettings.hosted || this.supervisionPolicy === "factory_v1" ? {
+        factoryPolicy: () => ({
+          startMode: this.remoteConfig.registration.startMode ?? "manual",
+          verificationException: this.verificationException !== null,
+        }),
+      } : {}),
       workflow: {
         detachedCi: true,
         executionMode: this.remoteConfig.registration.executionMode ?? "inline",

@@ -16,6 +16,7 @@ import {
   Ticket,
   XCircle,
 } from "./Icons";
+import { safeHttpsUrl } from "./publicationEvidence";
 
 const CATEGORY_LABELS: Record<JiraSyncCategory, string> = {
   queued: "Agent Queued",
@@ -106,15 +107,6 @@ export interface JiraSyncCardProps {
   onRetry?: () => void | Promise<void>;
   busy?: boolean;
   error?: string | null;
-}
-
-function safeHttpsUrl(url: string): boolean {
-  if (!url.startsWith("https://")) return false;
-  for (const char of url) {
-    const code = char.charCodeAt(0);
-    if (code <= 0x20 || code === 0x7f) return false;
-  }
-  return true;
 }
 
 function SyncLink({

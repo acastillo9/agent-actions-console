@@ -5,10 +5,14 @@ import {
   COMMAND_TYPES,
   CONNECTION_SCOPED_EVENTS,
   EVENT_LIMITS,
+  FACTORY_FINISH_CHECK_TITLE,
   LIMITS,
   PROTOCOL_VERSION,
   WORKFLOW_LIMITS,
+  deriveFactoryPolicyEvidence,
+  factoryGatesFromEvidence,
   isThinkingLevel,
+  missingFactoryPrerequisites,
   normalizeVerificationCommand,
   parseCommandBytes,
   type BridgeEvent,
@@ -24,6 +28,7 @@ import {
   type EventPayloads,
   type EventType,
   type ExtensionUiRequestPayload,
+  type FactoryPolicyDerivationOptions,
   type QueueSnapshot,
   type RunFinalizedPayload,
   type RunPullRequestRef,
@@ -114,6 +119,8 @@ export interface RunOptions {
   runId?: string;
   env?: NodeJS.ProcessEnv;
   workflow?: Partial<WorkflowCapabilities>;
+  /** Read live factory policy, including any exception granted after Pi started. */
+  factoryPolicy?: () => FactoryPolicyDerivationOptions;
   onShutdownRequested?: () => void;
   /**
    * Optional hook run before LocalRun closes Pi. Remote runners use it to
@@ -233,6 +240,7 @@ export class LocalRun implements CommandHost {
   private settledCount = 0;
   private shutdownCompleted = false;
   private readonly workflowCapabilities: WorkflowCapabilities;
+  private readonly factoryPolicy: RunOptions["factoryPolicy"];
   private readonly workflowSnapshots = new Map<string, WorkflowArtifactSnapshot>();
   private readonly pendingCompanionCalls = new Map<string, PendingCompanionCall>();
   private readonly pendingToolCalls = new Map<string, { toolName: string; args: unknown }>();
@@ -242,6 +250,7 @@ export class LocalRun implements CommandHost {
 
   constructor(options: RunOptions) {
     this.config = options.config;
+    this.factoryPolicy = options.factoryPolicy;
     this.runId = options.runId ?? randomUUID();
     this.env = options.env ?? {};
     this.redactEnv = { ...process.env, ...this.env };
@@ -309,6 +318,7 @@ export class LocalRun implements CommandHost {
       config: this.config,
       env: {
         ...this.env,
+        RUN_SUPERVISION_POLICY: this.factoryPolicy ? "factory_v1" : "legacy",
         RUN_FINISH_PUBLISH_POLICY: policyEnv,
         RUN_FINISH_PUBLISH_ENABLED: finishPublishEnabled ? "true" : "false",
       },
@@ -1547,6 +1557,15 @@ export class LocalRun implements CommandHost {
     if (companion !== null) {
       this.pendingCompanionCalls.set(toolCallId, companion);
       if (companion.tool === "request_superpowers_approval") {
+        if (companion.args.kind === "finish" && this.factoryPolicy) {
+          const evidence = deriveFactoryPolicyEvidence(this.workflowEvidenceSnapshot(), this.factoryPolicy());
+          const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence));
+          if (missing.length) {
+            companion.missingPrerequisites = missing;
+            this.appendDiagnostic("extension", "warn", `Finish approval blocked. Missing: ${missing.join(", ")}.`);
+            return;
+          }
+        }
         this.emitWorkflowReport(companion.pendingReport);
         if (
           companion.args.kind === "finish" &&
@@ -2077,8 +2096,6 @@ export class LocalRun implements CommandHost {
     }
 
     const requestId = request.id.slice(0, LIMITS.maxRequestIdLength);
-    const payload = this.buildUiPayload(requestId, request);
-
     if (DIALOG_METHODS.has(request.method)) {
       const existing = this.dialogs.get(requestId);
       if (existing) {
@@ -2099,6 +2116,36 @@ export class LocalRun implements CommandHost {
         return;
       }
 
+      // The companion uses a reserved, tool-correlated RPC input to read gate
+      // names. It is never broadcast, logged as a dialog, or used as approval.
+      if (request.method === "input" && request.title === FACTORY_FINISH_CHECK_TITLE) {
+        const call = typeof request.placeholder === "string"
+          ? this.pendingCompanionCalls.get(request.placeholder)
+          : undefined;
+        const paired = this.factoryPolicy && call?.tool === "request_superpowers_approval" &&
+          call.args.kind === "finish";
+        const missing = paired ? call.missingPrerequisites : undefined;
+        void this.session.sendDialogResponse({
+          type: "extension_ui_response",
+          id: requestId,
+          ...(paired ? { value: missing ? `missing:${missing.join(",")}` : "ready" } : { cancelled: true }),
+        }).catch(() => undefined);
+        return;
+      }
+
+      // Older companions may attempt the dialog directly. A premature finish
+      // cannot be paired with an operator response or a publication candidate.
+      if (this.factoryPolicy && typeof request.title === "string" && request.title.startsWith("Finish approval")) {
+        for (const call of this.pendingCompanionCalls.values()) {
+          if (call.tool !== "request_superpowers_approval" || !call.missingPrerequisites) continue;
+          if (request.title === `Finish approval: ${call.args.summary}` || request.title === "Finish approval") {
+            void this.session.sendDialogResponse({ type: "extension_ui_response", id: requestId, cancelled: true })
+              .catch(() => undefined);
+            return;
+          }
+        }
+      }
+
       if (this.pendingDialogIds().length >= LIMITS.maxPendingDialogs) {
         this.appendDiagnostic(
           "extension",
@@ -2116,6 +2163,7 @@ export class LocalRun implements CommandHost {
       }
 
       const method = request.method as DialogMethod;
+      const payload = this.buildUiPayload(requestId, request);
       const record: DialogRecord = { requestId, method, status: "pending" };
       if (
         typeof payload.timeout === "number" &&
@@ -2134,7 +2182,7 @@ export class LocalRun implements CommandHost {
       return;
     }
 
-    this.appendEvent("extension_ui_request", payload);
+    this.appendEvent("extension_ui_request", this.buildUiPayload(requestId, request));
   }
 
   private buildUiPayload(

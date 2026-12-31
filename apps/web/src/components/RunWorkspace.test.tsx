@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RunOrchestrationSnapshot } from "@agent-actions-console/protocol";
 import { RunWorkspace } from "./RunWorkspace";
 import { RunStore } from "../state/run";
 import { makeArtifact, makeDialog, makeProjection } from "./workflowTestFixtures";
@@ -39,6 +40,74 @@ describe("RunWorkspace dashboard layout", () => {
       value: originalMatchMedia,
     });
     vi.restoreAllMocks();
+  });
+
+  it("warns before incomplete factory shutdown, allows cancellation and requires an explicit override", () => {
+    const store = new RunStore();
+    const state = {
+      ...store.getSnapshot(), runId: "run-1", connection: { status: "connected" as const, clients: 1 },
+      run: { ...store.getSnapshot().run, status: "ready" as const },
+      lastSettled: { aborted: false, timestamp: "2026-12-31T16:53:35Z" },
+    };
+    const orchestration: RunOrchestrationSnapshot = {
+      schemaVersion: 1, startMode: "automatic", supervisionPolicy: "factory_v1", policyVersion: 1,
+      bootstrapState: "prompt_accepted", bootstrapStartCommandId: null, bootstrapPromptCommandId: null,
+      objectiveHash: null, bootstrapError: null, factoryState: "waiting_for_human_input", factoryStateReason: null,
+      gates: {
+        bootstrap: "satisfied", designApproval: "approved", planApproval: "approved", execution: "pending",
+        review: "completed", verification: "passed", finish: "approved", finishOption: "push_pr", publication: "verified",
+      },
+      verificationFailures: [], approvals: [], verificationException: null,
+      createdAt: state.lastSettled.timestamp, updatedAt: state.lastSettled.timestamp,
+    };
+    const sendCommand = vi.fn(() => true);
+    const props = { store, state, sendCommand, socketReady: true, shutdownLabel: "Finish run" };
+    const { rerender } = render(<RunWorkspace {...props} orchestration={orchestration} />);
+    expect(screen.getByTestId("shutdown-warning").textContent).toContain("execution completion report");
+    fireEvent.click(screen.getByTestId("shutdown-button"));
+    expect(screen.getByTestId("shutdown-warning").textContent).toContain("failed");
+    fireEvent.click(screen.getByRole("button", { name: "Keep working" }));
+    expect(sendCommand).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("shutdown-button"));
+    fireEvent.click(screen.getByRole("button", { name: "Finish anyway" }));
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith({ type: "shutdown" });
+
+    const finishDialog = makeDialog({
+      requestId: "finish", method: "select", options: ["Push branch and create pull request", "Keep branch (no push)"],
+    });
+    const pending = makeProjection({
+      currentPhase: "finishing",
+      approvals: [{
+        id: "approval:finish", kind: "finish", status: "pending", summary: "Publish branch?", source: "reported",
+        dialogRequestId: finishDialog.requestId, selectedChoice: null, approved: null,
+        choices: [{ label: "Push branch and create pull request", approved: true }],
+        createdAt: state.lastSettled.timestamp, updatedAt: state.lastSettled.timestamp,
+      }],
+    });
+    const pendingState = { ...state, workflowProjection: pending, dialogs: [finishDialog] };
+    rerender(<RunWorkspace {...props} state={pendingState} orchestration={orchestration} />);
+    expect(screen.queryByTestId("approval-choice-0")).toBeNull();
+    expect(screen.queryByTestId("dialog-option-0")).toBeNull();
+    expect((screen.getByTestId("finish-choice-0") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("finish-cancel"));
+    expect(sendCommand).toHaveBeenLastCalledWith({ type: "dialog_response", requestId: "finish", response: { cancelled: true } });
+
+    const gates = { ...orchestration.gates, execution: "completed", verification: "exception" } as const;
+    sendCommand.mockClear();
+    rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, gates: { ...gates, publication: "pending" } }} />);
+    fireEvent.click(screen.getByTestId("shutdown-button"));
+    expect(screen.getByTestId("shutdown-warning").textContent).toContain("verified PR receipt");
+    expect(sendCommand).not.toHaveBeenCalled();
+    rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, gates }} />);
+    expect(screen.queryByTestId("shutdown-warning")).toBeNull();
+    fireEvent.click(screen.getByTestId("shutdown-button"));
+    expect(sendCommand).toHaveBeenCalledExactlyOnceWith({ type: "shutdown" });
+
+    rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, supervisionPolicy: "legacy" }} />);
+    expect(screen.queryByTestId("shutdown-warning")).toBeNull();
+    rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, factoryState: "failed" }} />);
+    expect(screen.queryByTestId("shutdown-warning")).toBeNull();
+    expect((screen.getByTestId("shutdown-button") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("makes pending approvals dominant, preserves conversation/dialog/composer, and exposes accessible workflow tabs", () => {

@@ -166,6 +166,36 @@ describe("FinishCard", () => {
     expect(onRespondDialog).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the factory finish question and artifact visible and allows declining a blocked decision", () => {
+    const approval = {
+      ...pendingFinishApproval("finish-confirm"),
+      summary: "Keep this work for a second review?",
+      artifactPath: "docs/superpowers/plans/implementation.md",
+      choices: [{ label: "Proceed", approved: true }, { label: "Decline", approved: false }],
+    };
+    const projection = finishProjection({ approvals: [approval] });
+    const onRespondDialog = vi.fn();
+    const props = {
+      projection, connected: true, onRespondDialog, onSendPrompt: vi.fn(() => true),
+      publicationBindingRequired: true, finishBlockedReason: "Missing: review completion report.",
+    };
+    const dialog = makeDialog({
+      requestId: "finish-confirm", method: "confirm", title: "Finish approval", message: approval.summary,
+    });
+    const { rerender } = render(<FinishCard {...props} dialogs={[dialog]} />);
+    const panel = screen.getByTestId("finish-dialog-actions");
+    expect(panel.textContent).toContain(approval.summary);
+    expect(panel.textContent).toContain(approval.artifactPath);
+    expect(screen.getByTestId("finish-confirm-approve").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByTestId("finish-confirm-decline").hasAttribute("disabled")).toBe(false);
+
+    const select = makeDialog({ requestId: "finish-confirm", method: "select", options: ["Proceed", "Decline"] });
+    rerender(<FinishCard {...props} dialogs={[select]} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByTestId("finish-choice-1"));
+    expect(onRespondDialog).toHaveBeenCalledExactlyOnceWith("finish-confirm", { value: "Decline" });
+  });
+
   it("shows branch/commit/PR parked/deferred and only links https PR URLs", () => {
     const projection = finishProjection({
       currentPhase: "complete",
@@ -308,7 +338,22 @@ describe("FinishCard", () => {
         capturedAt: "2026-12-21T00:00:00.000Z",
       },
     };
-    render(
+    const { rerender } = render(
+      <FinishCard
+        projection={projection}
+        dialogs={[dialog]}
+        connected
+        onRespondDialog={onRespondDialog}
+        onSendPrompt={vi.fn(() => true)}
+        publication={publication}
+        finishBlockedReason="Missing: execution completion report."
+      />,
+    );
+    const blocked = screen.getByTestId("finish-choice-0") as HTMLButtonElement;
+    expect(blocked.disabled).toBe(true);
+    expect(blocked.title).toContain("execution completion report");
+    expect((screen.getByTestId("finish-cancel") as HTMLButtonElement).disabled).toBe(false);
+    rerender(
       <FinishCard
         projection={projection}
         dialogs={[dialog]}
@@ -751,9 +796,9 @@ describe("FinishCard", () => {
         selectedChoice: "Push branch and create pull request",
         approved: true,
         source: "observed",
-        branch: "feature/verified",
-        commit: "b".repeat(40),
-        pullRequest: { url: "https://github.com/acme/target/pull/99", verified: true },
+        branch: null,
+        commit: null,
+        pullRequest: null,
       },
     });
     const basePublication = {
@@ -808,6 +853,9 @@ describe("FinishCard", () => {
     expect(link?.getAttribute("href")).toBe("https://github.com/acme/target/pull/99");
     expect(link?.getAttribute("rel")).toContain("noopener");
     expect(screen.getByTestId("finish-pr-source").classList.contains("badge-success")).toBe(true);
+    expect(screen.getByTestId("finish-pr-link").getAttribute("href")).toBe(basePublication.receipt.prUrl);
+    expect(screen.getByTestId("finish-branch").textContent).toContain(basePublication.receipt.branch);
+    expect(screen.getByTestId("finish-commit").textContent).toContain(basePublication.receipt.headSha);
 
     rerender(
       <FinishCard

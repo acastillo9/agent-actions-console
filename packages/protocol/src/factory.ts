@@ -34,6 +34,9 @@ export const SupervisionPolicySchema = z.enum(SUPERVISION_POLICIES);
 
 export const FACTORY_POLICY_VERSION = 1 as const;
 
+/** Reserved bridge/companion RPC input. Its placeholder carries the active finish tool call ID. */
+export const FACTORY_FINISH_CHECK_TITLE = "superpowers-dashboard:finish-check:v1";
+
 export const BOOTSTRAP_STATES = [
   "not_required",
   "skipped_resume",
@@ -315,29 +318,46 @@ export interface FactoryPolicyOptions {
   requirePublicationForPushPr?: boolean;
 }
 
-export function evaluateFactoryPolicy(
-  evidence: FactoryPolicyEvidence,
+export function factoryGatesFromEvidence(evidence: FactoryPolicyEvidence): FactoryGateState {
+  return {
+    bootstrap: !evidence.bootstrapRequired
+      ? "not_required"
+      : evidence.bootstrapSucceeded ? "satisfied" : "pending",
+    designApproval: evidence.designApproval,
+    planApproval: evidence.planApproval,
+    execution: evidence.execution,
+    review: evidence.review,
+    verification: evidence.verification.state,
+    finish: evidence.finish,
+    finishOption: evidence.finishOption,
+    publication: evidence.publication,
+  };
+}
+
+/** Evidence required before asking for a finish decision. The decision and receipt come later. */
+export function missingFactoryPrerequisites(gates: FactoryGateState): FactoryGateName[] {
+  const unmet: FactoryGateName[] = [];
+  if (gates.bootstrap === "pending" || gates.bootstrap === "failed") unmet.push("bootstrap");
+  if (gates.designApproval !== "approved") unmet.push("design_approval");
+  if (gates.planApproval !== "approved") unmet.push("plan_approval");
+  if (gates.execution !== "completed") unmet.push("execution");
+  if (gates.review !== "completed") unmet.push("review");
+  if (gates.verification !== "passed" && gates.verification !== "exception") unmet.push("verification");
+  return unmet;
+}
+
+export function evaluateFactoryGates(
+  gates: FactoryGateState,
   options: FactoryPolicyOptions = {},
 ): FactoryPolicyResult {
-  const unmet: FactoryGateName[] = [];
-  if (evidence.bootstrapRequired && !evidence.bootstrapSucceeded) unmet.push("bootstrap");
-  if (evidence.designApproval !== "approved") unmet.push("design_approval");
-  if (evidence.planApproval !== "approved") unmet.push("plan_approval");
-  if (evidence.execution !== "completed") unmet.push("execution");
-  if (evidence.review !== "completed") unmet.push("review");
-  if (
-    evidence.verification.state === "none" ||
-    evidence.verification.state === "failed"
-  ) {
-    unmet.push("verification");
-  }
-  const finishOption = evidence.finishOption;
+  const unmet = missingFactoryPrerequisites(gates);
+  const finishOption = gates.finishOption;
   if (finishOption === null) {
     unmet.push("finish");
   } else if (finishOption === "push_pr" || finishOption === "merge_local") {
-    if (evidence.finish !== "approved") unmet.push("finish");
+    if (gates.finish !== "approved") unmet.push("finish");
   } else if (finishOption === "keep_branch") {
-    if (evidence.finish !== "approved" && evidence.finish !== "selected") {
+    if (gates.finish !== "approved" && gates.finish !== "selected") {
       unmet.push("finish");
     }
   } else {
@@ -346,7 +366,7 @@ export function evaluateFactoryPolicy(
   if (
     options.requirePublicationForPushPr === true &&
     finishOption === "push_pr" &&
-    evidence.publication !== "verified"
+    gates.publication !== "verified"
   ) {
     unmet.push("publication");
   }
@@ -355,11 +375,18 @@ export function evaluateFactoryPolicy(
     allowed,
     unmetGates: unmet,
     finishOption,
-    verificationState: evidence.verification.state,
+    verificationState: gates.verification,
     summary: allowed
       ? `Factory policy v1 satisfied (${finishOption ?? "finish"})`
       : `Factory policy v1 incomplete: missing ${unmet.join(", ")}`,
   };
+}
+
+export function evaluateFactoryPolicy(
+  evidence: FactoryPolicyEvidence,
+  options: FactoryPolicyOptions = {},
+): FactoryPolicyResult {
+  return evaluateFactoryGates(factoryGatesFromEvidence(evidence), options);
 }
 
 export function inferFinishOptionIdFromChoice(choice: string | null): FinishOptionId | null {

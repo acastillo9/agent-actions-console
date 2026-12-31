@@ -608,7 +608,7 @@ describe("accepted final outcome consistency", () => {
   it("reproduces keep_branch runner-local workflow_incomplete recovered by durable host evidence", async () => {
     const harness = await createHarness();
     const runId = await dispatchFactoryRun(harness, {
-      objective: "factory:no-verification",
+      objective: "factory:late-failure",
       idempotencyKey: "terminal-keep-mismatch-1",
     });
     const operator = await connectOperator(harness, runId);
@@ -617,7 +617,7 @@ describe("accepted final outcome consistency", () => {
     const runner = createRemoteRunner(harness, {
       controlPlaneRunId: runId,
       githubRunId: 9501,
-      objective: "factory:no-verification",
+      objective: "factory:late-failure",
       onLog: (line) => logs.push(line),
     });
     runner.start();
@@ -663,7 +663,7 @@ describe("accepted final outcome consistency", () => {
       receiptId: null,
       readyTransitionId: "101",
       issueRevision: "1",
-      objective: "factory:no-verification",
+      objective: "factory:late-failure",
       objectiveHash: "a".repeat(64),
       snapshotHash: "b".repeat(64),
       mappingSnapshot: {
@@ -934,7 +934,7 @@ describe("accepted final outcome consistency", () => {
   it("reconnects after an uncertain final acknowledgment without duplicate terminal events or contradictory exit results", async () => {
     const harness = await createHarness();
     const runId = await dispatchFactoryRun(harness, {
-      objective: "factory:no-verification",
+      objective: "factory:late-failure",
       idempotencyKey: "terminal-reconnect-mismatch-1",
     });
     const operator = await connectOperator(harness, runId);
@@ -944,7 +944,7 @@ describe("accepted final outcome consistency", () => {
     const runner = createRemoteRunner(harness, {
       controlPlaneRunId: runId,
       githubRunId: 9503,
-      objective: "factory:no-verification",
+      objective: "factory:late-failure",
       controlPlaneUrl: proxy.controlPlaneUrl,
       onLog: (line) => logs.push(line),
     });

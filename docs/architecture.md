@@ -492,6 +492,14 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
   clean factory shutdown with unmet gates finalizes `failed/workflow_incomplete`, while
   cancellation/checkpoint/provider/process/timeout outcomes remain distinct. Plan 2 requires a
   persisted verified publication receipt for `factory_v1` `push_pr` completion.
+- **Before finish approval:** `missingFactoryPrerequisites` checks the same bootstrap, design,
+  plan, execution, review and verification evidence used at shutdown. The runner checks its
+  retained workflow events and current host verification exception when the finish tool starts.
+  The paired RPC companion reads `ready` or a bounded list of missing gate names using a reserved
+  `input` request (`superpowers-dashboard:finish-check:v1`, tool call ID as placeholder, five-second
+  timeout). The bridge handles this query locally, outside operator dialogs and replay. A blocked
+  call returns guidance to the agent before candidate capture or a human decision. The overall
+  `complete` phase and task counts cannot close execution or review.
 - **Verification retries:** The runner evaluates reports in event sequence order. The control plane
   uses the same policy on projected evidence ordered by timestamp, with event order breaking ties.
   A later reported or observed pass can resolve the same command and suite. A shell observation
@@ -542,6 +550,10 @@ flowchart LR
   dashboard `FinishCard` displays it and binds `push_pr` responses to request ID/candidate hash; the
   operator socket revalidates and the orchestration service binds a durable approval record
   (request/candidate/repository/base/branch/head/actor/role) exactly once, consumed on upload.
+  The control plane checks the latest projection, durable approvals, bootstrap and recorded
+  verification exception before forwarding a finish decision. It repeats the checks when binding
+  a publish approval and starting a queued publication. Recovery of an uncertain GitHub write
+  still reconciles its outcome.
   Generic confirm, design/plan/free text/keep/decline/cancel/expiry/later non-approval/run cancel/
   candidate change revoke or block publication. Hosted policy masks/unlocks UI capability and
   companion guard together; hosted agent `git push`/`gh pr create` stays blocked; local explicit
