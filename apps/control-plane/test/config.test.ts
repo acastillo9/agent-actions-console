@@ -46,9 +46,23 @@ describe("control plane config", () => {
     expect(config.runnerOfflineTimeoutMs).toBeGreaterThan(config.heartbeatIntervalMs);
     expect(config.maxPageLimit).toBeGreaterThanOrEqual(config.defaultPageLimit);
     expect(config.cookieSecure).toBe(false);
+    expect(config.runProjectionCompactionEnabled).toBe(true);
     expect(config.publishingEnabled).toBe(false);
     expect(config.githubPublisher).toBeUndefined();
     expect(config.publisherConcurrency).toBe(1);
+  });
+
+  it("can disable compact writes for mixed versions and rejects an invalid switch", () => {
+    const env = {
+      DATABASE_URL: "postgres://localhost/test",
+      CONTROL_PLANE_OPERATOR_TOKEN: OPERATOR_TOKEN,
+      CONTROL_PLANE_RUNNER_TOKEN: RUNNER_TOKEN,
+      RUN_PROJECTION_COMPACTION_ENABLED: "false",
+    };
+    expect(loadControlPlaneConfigFromEnv(env).runProjectionCompactionEnabled).toBe(false);
+    expect(() => loadControlPlaneConfigFromEnv({
+      ...env, RUN_PROJECTION_COMPACTION_ENABLED: "maybe",
+    })).toThrow(/RUN_PROJECTION_COMPACTION_ENABLED/);
   });
 
   it("requires distinct strong tokens and a PostgreSQL URL", () => {

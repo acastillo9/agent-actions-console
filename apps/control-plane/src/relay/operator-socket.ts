@@ -513,6 +513,9 @@ export class OperatorSocketManager {
 
     // Buffer live broadcasts while replaying so overlap is deduplicated below.
     record.active = false;
+    // The HTTP snapshot can already include an event buffered on this socket.
+    // Even an empty replay must suppress everything through the accepted cursor.
+    record.lastSentSequence = Math.max(record.lastSentSequence, effectiveAfter);
     let replayed = 0;
     const targetLatest = latest;
     let cursor = effectiveAfter;

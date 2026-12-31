@@ -57,7 +57,7 @@ import {
 } from "./pi/session.js";
 import type { BridgeConfig } from "./config.js";
 import { EventLog } from "./event-log.js";
-import { redactError, redactText, redactValue } from "./redact.js";
+import { redactError, redactText, redactToolPreview, redactValue } from "./redact.js";
 import {
   RunCommandError,
   dialogResponseToPi,
@@ -85,6 +85,9 @@ import {
   workflowProjectionSignature,
 } from "./superpowers/projector.js";
 import { WorkflowEvidenceLog } from "./superpowers/evidence-log.js";
+
+const TOOL_UPDATE_INTERVAL_MS = 500;
+const MAX_TOOL_PREVIEWS = 512;
 
 const ARTIFACT_REFRESH_TOOLS = new Set([
   "write",
@@ -203,6 +206,7 @@ export class LocalRun implements CommandHost {
   private readonly onFinishApprovalRequested?: (input: { toolCallId: string }) => void;
   private readonly requestedFinishCandidates = new Set<string>();
   private readonly activeToolCalls = new Set<string>();
+  private readonly lastToolPreviewAt = new Map<string, number>();
   private readonly activeCommands = new Map<string, CommandType>();
   private pendingResume: CheckpointResumeDescriptor | null;
   private resumeCompleted = false;
@@ -1656,6 +1660,7 @@ export class LocalRun implements CommandHost {
 
   private onPiExit(exit: PiSessionExit): void {
     this.expirePendingDialogs();
+    this.lastToolPreviewAt.clear();
     this.activeMessage = null;
 
     const payload: EventPayloads["process_exit"] = {
@@ -1976,19 +1981,29 @@ export class LocalRun implements CommandHost {
 
   private handleToolUpdate(event: PiSessionEvent): void {
     const toolCallId = this.toolCallId(event.toolCallId);
-    const toolName = this.toolName(event.toolName);
-    const partialResult = redactValue(
-      event.partialResult ?? null,
-      EVENT_LIMITS.maxToolValueChars,
-      this.redactEnv,
-    );
-    this.appendEvent("tool_update", { toolCallId, toolName, partialResult });
+    // Drop cumulative chunks before serialization and sequence allocation.
+    const now = performance.now();
+    const previous = this.lastToolPreviewAt.get(toolCallId);
+    if (previous !== undefined && now - previous < TOOL_UPDATE_INTERVAL_MS) return;
+    if (this.lastToolPreviewAt.size >= MAX_TOOL_PREVIEWS) {
+      for (const [id, time] of this.lastToolPreviewAt) {
+        if (now - time >= TOOL_UPDATE_INTERVAL_MS) this.lastToolPreviewAt.delete(id);
+      }
+      if (this.lastToolPreviewAt.size >= MAX_TOOL_PREVIEWS) return;
+    }
+    this.lastToolPreviewAt.set(toolCallId, now);
+    this.appendEvent("tool_update", {
+      toolCallId,
+      toolName: this.toolName(event.toolName),
+      partialResult: redactToolPreview(event.partialResult ?? null, this.redactEnv),
+    });
   }
 
   private handleToolEnd(event: PiSessionEvent): void {
     const toolCallId = this.toolCallId(event.toolCallId);
     const toolName = this.toolName(event.toolName);
     this.activeToolCalls.delete(toolCallId);
+    this.lastToolPreviewAt.delete(toolCallId);
     const result = redactValue(event.result ?? null, EVENT_LIMITS.maxToolValueChars, this.redactEnv);
     const durationMs = numberOrUndefined(event.durationMs);
     this.appendEvent("tool_end", {

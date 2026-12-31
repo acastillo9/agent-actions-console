@@ -34,10 +34,19 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
   const runId = runsBody.runs[0]?.id;
   expect(runId).toBeTruthy();
 
+  const hydrationRequests: string[] = [];
+  const snapshotPath = `/api/runs/${runId}/snapshot`;
+  let hydrating = true;
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (hydrating && path.startsWith(`/api/runs/${runId}`)) hydrationRequests.push(path);
+  });
+  page.on("websocket", () => { hydrating = false; });
   await runItem.locator("a").click();
   await expect(page).toHaveURL(new RegExp(`/runs/${runId}$`));
   await expect(page.getByTestId("run-detail-header")).toBeVisible();
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
+  expect(hydrationRequests).toEqual([snapshotPath]);
   await expect(page.getByTestId("agent-status")).toContainText("Not started");
   await expect(page.getByTestId("run-status")).toHaveText("ready");
   await expect(page.getByTestId("orchestration-card")).toBeVisible();
@@ -71,8 +80,10 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
     page.getByTestId("message-assistant").last().getByTestId("assistant-text"),
   ).toContainText("tick");
 
+  hydrating = true;
   await page.reload();
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
+  expect(hydrationRequests).toEqual([snapshotPath, snapshotPath]);
   await expect(
     page.getByTestId("message-user").filter({ hasText: "e2e greeting" }),
   ).toBeVisible();
@@ -111,8 +122,10 @@ test("login, run list, hydrate, dialog, refresh, completion, and history after r
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
 
   // Refresh after completion hydrates the durable result and history exactly once.
+  hydrating = true;
   await page.reload();
   await expect(page.getByTestId("connection-status")).toContainText("Connected");
+  expect(hydrationRequests).toEqual([snapshotPath, snapshotPath, snapshotPath]);
   await expect(page.getByTestId("result-status")).toHaveText("completed");
   await expect(page.getByTestId("run-status")).toHaveText("completed");
   await expect(page.getByTestId("result-artifacts")).toContainText("run-summary.json");

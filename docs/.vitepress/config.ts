@@ -187,6 +187,8 @@ export default withMermaid(
               { text: "Architecture", link: "/architecture" },
               { text: "Threat model", link: "/threat-model" },
               { text: "Verification evidence", link: "/verification/" },
+              { text: "Run history design (AAC-14)", link: "/superpowers/specs/2026-12-31-aac-14-run-history-design" },
+              { text: "Run history plan (AAC-14)", link: "/superpowers/plans/2026-12-31-aac-14-run-history" },
             ],
           },
         ],

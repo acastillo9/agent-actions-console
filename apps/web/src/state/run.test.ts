@@ -168,6 +168,9 @@ describe("RunStore reducer", () => {
       ev("tool_start", { toolCallId: "t1", toolName: "bash", args: '{"command":"ls"}' }),
     );
     store.applyEvent(
+      ev("tool_update", { toolCallId: "t1", toolName: "bash", partialResult: "superseded" }),
+    );
+    store.applyEvent(
       ev("tool_update", { toolCallId: "t1", toolName: "bash", partialResult: "partial" }),
     );
     store.applyEvent(
@@ -196,6 +199,81 @@ describe("RunStore reducer", () => {
     });
     expect(tools[0]?.updates).toEqual(["partial"]);
     expect(tools[1]).toMatchObject({ id: "t2", state: "error", isError: true, error: "failed" });
+  });
+
+  it("starts fresh when a completed call ID is reused, including after hydration", () => {
+    const store = new RunStore();
+    readyRun(store);
+    const tool = { toolCallId: "repeat", toolName: "build" };
+    store.applyEvent(ev("tool_start", { ...tool, args: "first" }));
+    store.applyEvent(ev("tool_update", { ...tool, partialResult: "first preview" }));
+    store.applyEvent(ev("tool_end", { ...tool, result: "failed", isError: true }));
+    const restored = new RunStore();
+    restored.hydrate(store.getSnapshot());
+    restored.applyEvent(ev("tool_start", { ...tool, args: "second" }));
+    const tools = restored.getSnapshot().tools;
+    expect(tools).toHaveLength(2);
+    expect(tools[0]).toEqual(store.getSnapshot().tools[0]);
+    expect(tools[1]).toMatchObject({ state: "running", args: "second", updates: [], isError: false });
+    expect(tools[1]).not.toHaveProperty("error");
+    expect(tools[1]).not.toHaveProperty("result");
+  });
+
+  it("advances the durable cursor even when checkpoint metadata is rendered separately", () => {
+    const store = new RunStore();
+    readyRun(store);
+    const checkpoint = ev("checkpoint_restored", {
+      checkpointId: "11111111-1111-4111-8111-111111111111",
+      sourceRunId: "22222222-2222-4222-8222-222222222222",
+      restoredSessionId: "s1", sessionLeafId: null, messageCount: 2,
+      artifactCount: 1, pendingAnswerDelivered: false,
+    });
+    store.applyEvent(checkpoint);
+    expect(store.getSnapshot()).toMatchObject({ lastSequence: 2, lastEventAt: checkpoint.timestamp });
+  });
+
+  it("installs JSON state once and resumes a streaming block without duplicating overlap", () => {
+    const full = new RunStore();
+    readyRun(full);
+    const delta = ev("assistant_delta", { messageId: "m", contentIndex: 2, delta: "a", kind: "text" });
+    full.applyEvent(delta);
+    const restored = new RunStore();
+    let notifications = 0;
+    restored.subscribe(() => notifications++);
+    const snapshot = JSON.stringify(full.getSnapshot());
+    restored.hydrate(JSON.parse(snapshot) as RunUiState);
+    restored.applyEvent(delta);
+    expect(notifications).toBe(1);
+    expect(JSON.stringify(restored.getSnapshot())).toBe(snapshot);
+    const next = ev("assistant_delta", { messageId: "m", contentIndex: 2, delta: "b", kind: "text" });
+    full.applyEvent(next);
+    restored.applyEvent(next);
+    expect(restored.getSnapshot().messages[0]?.text).toBe("ab");
+    expect(JSON.stringify(restored.getSnapshot())).toBe(JSON.stringify(full.getSnapshot()));
+  });
+
+  it("serializes nested JSON identically from differently ordered JSONB and live objects", () => {
+    const fromStorage = new RunStore();
+    const fromSocket = new RunStore();
+    const tool = { toolCallId: "t", toolName: "build" };
+    const events = [
+      ev("tool_start", { ...tool, args: { b: 2, a: 1 } }),
+      ev("tool_update", { ...tool, partialResult: { progress: 0.5, lines: ["b", "a"] } }),
+      ev("tool_end", { ...tool, result: { text: "ok", count: 2 }, isError: false }),
+      ev("command_ack", {
+        commandId: "shutdown", commandType: "shutdown", data: { status: "stopped", exit: { signal: null, code: 0 } },
+      }),
+    ];
+    for (const original of events) {
+      fromSocket.applyEvent(original);
+      const reversed = JSON.stringify(original, (_, value: unknown) =>
+        value && typeof value === "object" && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).reverse()) : value,
+      );
+      fromStorage.applyEvent(JSON.parse(reversed) as BridgeEvent);
+    }
+    expect(fromSocket.getSnapshot().tools[0]?.updates[0]).toEqual({ progress: 0.5, lines: ["b", "a"] });
+    expect(JSON.stringify(fromSocket.getSnapshot())).toBe(JSON.stringify(fromStorage.getSnapshot()));
   });
 
   it("models every dialog shape, cancellation, resolution, and fire-and-forget UI method", () => {

@@ -47,6 +47,7 @@ export function App(): ReactElement {
   const [mode, setMode] = useState<Mode>("loading");
   const [session, setSession] = useState<OperatorSessionInfo | null>(null);
   const [pathname, navigate] = usePathname();
+  const handleUnauthorized = useCallback(() => setMode("auth"), []);
 
   const runMatch = RUN_PATH.exec(pathname);
   const runId = runMatch?.[1];
@@ -110,7 +111,7 @@ export function App(): ReactElement {
         session={session}
         onBack={() => navigate("/")}
         onOpenRun={(id) => navigate(`/runs/${id}`)}
-        onUnauthorized={() => setMode("auth")}
+        onUnauthorized={handleUnauthorized}
       />
     );
   }
@@ -118,7 +119,7 @@ export function App(): ReactElement {
     <RunList
       session={session}
       onOpen={(id) => navigate(`/runs/${id}`)}
-      onUnauthorized={() => setMode("auth")}
+      onUnauthorized={handleUnauthorized}
       onLogout={async () => {
         try {
           await logoutOperator();

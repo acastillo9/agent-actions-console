@@ -80,7 +80,14 @@ export class Redactor {
   private readonly secrets: string[];
 
   constructor(secrets: string[]) {
-    this.secrets = secrets.filter((secret) => secret.length >= 8).sort((a, b) => b.length - a.length);
+    // Runner tool fields can themselves be JSON text. Match escaped forms too.
+    const variants = new Set<string>();
+    for (const secret of secrets) {
+      if (secret.length < 8) continue;
+      variants.add(secret);
+      variants.add(JSON.stringify(secret).slice(1, -1));
+    }
+    this.secrets = [...variants].sort((a, b) => b.length - a.length);
   }
 
   static fromConfig(

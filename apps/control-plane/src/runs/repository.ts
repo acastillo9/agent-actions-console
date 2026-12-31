@@ -253,6 +253,23 @@ interface RunRow {
   orch_finish_option?: FinishOptionId | null;
 }
 
+// Do not detoast or transfer latest_workflow_projection for listings, polling,
+// heartbeats or command authorization. Only projection readers need its body.
+const runFields = [
+  "id", "repository_owner", "repository_name", "repository_id", "workflow_repository_owner",
+  "workflow_repository_name", "workflow_repository_id", "github_run_id", "github_run_attempt",
+  "ref", "sha", "target", "objective", "model", "thinking_level", "execution_mode", "status",
+  "status_before_disconnect", "runner_connection_id", "runner_connected_at", "runner_last_seen_at",
+  "runner_disconnected_at", "latest_sequence", "pi_session_id", "pi_session_file", "branch",
+  "pull_request", "error_summary", "result", "started_at", "ended_at", "created_at", "updated_at",
+  "dispatch_request_id", "dispatch_state", "dispatch_error", "dispatched_at", "created_by",
+  "workflow_ref", "workflow_sha", "checkout_binding_hash", "resume_from_run_id",
+  "resume_from_checkpoint_id", "resume_answer", "resume_answer_delivered_at", "cancel_requested_at",
+  "work_item_id",
+] satisfies (keyof RunRow)[];
+const runColumns = runFields.join(", ");
+const joinedRunColumns = runFields.map((field) => `r.${field}`).join(", ");
+
 function iso(value: Date | string | null): string | null {
   if (value === null) return null;
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -538,7 +555,7 @@ export class RunsRepository {
 
   async findById(id: string, queryable: Queryable = this.pool): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
-      `SELECT r.*,
+      `SELECT ${joinedRunColumns},
               w.id AS jira_work_item_id,
               w.state AS source_state,
               w.site_key AS source_site_key,
@@ -602,7 +619,7 @@ export class RunsRepository {
     queryable: Queryable = this.pool,
   ): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
-      `SELECT r.*,
+      `SELECT ${joinedRunColumns},
               w.id AS jira_work_item_id,
               w.state AS source_state,
               w.site_key AS source_site_key,
@@ -670,7 +687,7 @@ export class RunsRepository {
          checkout_binding_hash,
          resume_from_run_id, resume_from_checkpoint_id, resume_answer, work_item_id
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
-       RETURNING *`,
+       RETURNING ${runColumns}`,
       [
         input.id,
         input.repository.owner,
@@ -732,7 +749,7 @@ export class RunsRepository {
          AND workflow_repository_id = $8
          AND (github_run_id IS NULL OR github_run_id = $2)
          AND (github_run_attempt IS NULL OR github_run_attempt = $3)
-       RETURNING *`,
+       RETURNING ${runColumns}`,
       [
         runId,
         identity.githubRunId,
@@ -775,7 +792,7 @@ export class RunsRepository {
          updated_at = now()
        WHERE id = $1
          AND workflow_repository_id = $10
-       RETURNING *`,
+       RETURNING ${runColumns}`,
       [
         runId,
         identity.githubRunId,
@@ -801,7 +818,7 @@ export class RunsRepository {
   ): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
       `UPDATE runs SET dispatch_state = $2, dispatch_error = $3, updated_at = now()
-       WHERE id = $1 RETURNING *`,
+       WHERE id = $1 RETURNING ${runColumns}`,
       [runId, state, error],
     );
     const row = result.rows[0];
@@ -814,7 +831,7 @@ export class RunsRepository {
   ): Promise<RunRecord | null> {
     const result = await queryable.query<RunRow>(
       `UPDATE runs SET cancel_requested_at = COALESCE(cancel_requested_at, now()), updated_at = now()
-       WHERE id = $1 RETURNING *`,
+       WHERE id = $1 RETURNING ${runColumns}`,
       [runId],
     );
     const row = result.rows[0];
@@ -853,7 +870,7 @@ export class RunsRepository {
     queryable: Queryable = this.pool,
   ): Promise<RunRecord[]> {
     const result = await queryable.query<RunRow>(
-      `SELECT * FROM runs
+      `SELECT ${runColumns} FROM runs
        WHERE status = 'queued'
          AND ended_at IS NULL
          AND github_run_id IS NULL
@@ -871,7 +888,7 @@ export class RunsRepository {
     queryable: Queryable = this.pool,
   ): Promise<RunRecord[]> {
     const result = await queryable.query<RunRow>(
-      `SELECT * FROM runs
+      `SELECT ${runColumns} FROM runs
        WHERE status = 'disconnected'
          AND ended_at IS NULL
          AND runner_connection_id IS NULL
@@ -901,7 +918,7 @@ export class RunsRepository {
          runner_disconnected_at = NULL,
          updated_at = now()
        WHERE id = $1
-       RETURNING *`,
+       RETURNING ${runColumns}`,
       [runId, connectionId],
     );
     const row = result.rows[0];
@@ -940,7 +957,7 @@ export class RunsRepository {
            ELSE 'disconnected'
          END
        WHERE id = $1 AND runner_connection_id = $2
-       RETURNING *`,
+       RETURNING ${runColumns}`,
       [runId, connectionId],
     );
     const row = result.rows[0];
@@ -949,7 +966,7 @@ export class RunsRepository {
 
   async listSummaries(limit: number, filter: RunListFilter = {}): Promise<RunSummary[]> {
     const repos = filter.repositories;
-    const projection = `r.*,
+    const projection = `${joinedRunColumns},
               w.id AS jira_work_item_id,
               w.state AS source_state,
               w.site_key AS source_site_key,

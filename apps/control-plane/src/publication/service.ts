@@ -37,7 +37,7 @@ import type { MetricsRegistry } from "../metrics.js";
 import type { OrchestrationRepository } from "../orchestration/repository.js";
 import type { Redactor } from "../redaction.js";
 import type { RunnerConnection, RunRegistry } from "../relay/run-registry.js";
-import type { RunRecord, RunsRepository } from "../runs/repository.js";
+import type { Queryable, RunRecord, RunsRepository } from "../runs/repository.js";
 import { publicationError, toPublicationFailure, type PublicationError } from "./errors.js";
 import { PublisherGitHubClient } from "./github.js";
 import { FixedPublisher } from "./publisher.js";
@@ -183,8 +183,8 @@ export class PublicationService {
     };
   }
 
-  async snapshotForRun(runId: string): Promise<PublicationSnapshot | null> {
-    return this.repo.snapshotForRun(runId).catch(() => null);
+  async snapshotForRun(runId: string, queryable?: Queryable): Promise<PublicationSnapshot | null> {
+    return this.repo.snapshotForRun(runId, queryable).catch(() => null);
   }
 
   async receiptForRun(runId: string): Promise<PublicationReceiptRecord | null> {

@@ -1080,6 +1080,59 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE operator_sessions ADD COLUMN IF NOT EXISTS oauth_expires_at timestamptz;
     `,
   },
+  {
+    id: 10,
+    name: "compact_run_event_history",
+    sql: `
+      ALTER TABLE runs ADD COLUMN latest_workflow_projection jsonb;
+      ALTER TABLE run_events ADD COLUMN projection_base_sequence integer
+        CHECK (projection_base_sequence IS NULL OR
+          (type = 'workflow_projection' AND projection_base_sequence BETWEEN 1 AND sequence - 1));
+      -- Only patches need a separate expanded envelope size for snapshot admission.
+      ALTER TABLE run_events ADD COLUMN expanded_size_bytes integer
+        CHECK (expanded_size_bytes IS NULL OR expanded_size_bytes >= size_bytes);
+      CREATE INDEX run_events_tool_updates_idx ON run_events (run_id, sequence DESC)
+        WHERE type = 'tool_update';
+      CREATE INDEX run_events_tool_boundaries_idx ON run_events (run_id, (payload->>'toolCallId'), sequence)
+        WHERE type IN ('tool_start', 'tool_end');
+      CREATE INDEX run_events_projection_anchors_idx ON run_events (run_id, sequence DESC)
+        WHERE type = 'workflow_projection' AND projection_base_sequence IS NULL;
+      CREATE INDEX run_events_projection_match_idx ON run_events USING hash (payload)
+        WHERE type = 'workflow_projection' AND projection_base_sequence IS NULL;
+
+      UPDATE runs r SET latest_workflow_projection = p.payload
+      FROM (
+        SELECT DISTINCT ON (run_id) run_id, payload FROM run_events
+        WHERE type = 'workflow_projection' ORDER BY run_id, sequence DESC
+      ) p WHERE r.id = p.run_id;
+
+      -- Every patch replaces whole top-level fields of exactly one full anchor.
+      -- A page can therefore start on any sequence, independently of prior pages.
+      CREATE VIEW run_event_history AS
+        SELECT e.run_id, e.sequence, e.type, e.timestamp, e.size_bytes, e.hash,
+          CASE WHEN e.projection_base_sequence IS NULL THEN e.payload ELSE (
+            SELECT a.payload FROM run_events a
+            WHERE a.run_id = e.run_id AND a.sequence = e.projection_base_sequence
+              AND a.type = 'workflow_projection' AND a.projection_base_sequence IS NULL
+          ) || e.payload END AS payload
+        FROM run_events e;
+
+      -- Also covers a full-row writer during an image-only rollback.
+      CREATE FUNCTION cache_workflow_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE snapshot jsonb;
+      BEGIN
+        SELECT payload INTO snapshot FROM run_event_history
+          WHERE run_id = NEW.run_id AND sequence = NEW.sequence;
+        IF snapshot IS NULL THEN RAISE EXCEPTION 'Missing workflow projection anchor'; END IF;
+        UPDATE runs SET latest_workflow_projection = snapshot
+          WHERE id = NEW.run_id AND latest_workflow_projection IS DISTINCT FROM snapshot;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER run_events_cache_projection AFTER INSERT ON run_events
+        FOR EACH ROW WHEN (NEW.type = 'workflow_projection')
+        EXECUTE FUNCTION cache_workflow_projection();
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

@@ -31,6 +31,7 @@ artifact metadata (name/bytes/SHA-256 only, never storage key/bytes), and verifi
 | `GET /api/auth/github/callback` | Public + state/nonce | Complete GitHub OAuth and set session cookie. |
 | `GET /api/runs` | Viewer (list filtered) | List accessible runs; optional `jiraIssueId`/`jiraIssueKey`/`jiraSiteKey` lookup filtered by repository authorization. |
 | `GET /api/runs/:id` | Viewer on repository | Run detail plus latest checkpoint metadata, bounded `publication` snapshot/receipt, and `jiraSync` snapshot. |
+| `GET /api/runs/:id/snapshot` | Viewer on repository | Run detail, reduced durable UI state and exact WebSocket resume cursor. |
 | `GET /api/runs/:id/events` | Viewer on repository | Bounded durable event history. |
 | `POST /api/runs` | Admin on repository | Dispatch fixed workflow or resume checkpoint (includes optional start mode/supervision policy). |
 | `POST /api/runs/:id/cancel` | Admin on repository | Cancel pending dispatch or GitHub Actions run. |
@@ -195,6 +196,25 @@ dead-letter operation for the run's work item with durable idempotency and audit
 { retried, operation, sync? }`); returns `404 JIRA_NOT_CONFIGURED`, `409 JIRA_SYNC_NOT_APPLICABLE`
 or `409 NO_DEAD_LETTER_OPERATION` otherwise. It accepts no transition/comment payload editing;
 viewer/operator roles return `403` and are audited.
+
+### `GET /api/runs/:id/snapshot`
+
+Same authentication and repository viewer checks as run detail. A `200` response has
+`Cache-Control: no-store` and three fields from one database snapshot:
+
+- `run`: the same public detail as `GET /api/runs/:id`.
+- `state`: the shared `RunUiState` after reducing durable events, without connection-specific
+  frames. An empty history has the initial state (`runId: null`, `lastSequence: 0`).
+- `atSequence`: the last included sequence, equal to `state.lastSequence` and `run.latestSequence`.
+  Install `state` and send a WebSocket `resume` with `afterSequence: atSequence` and `run.id`.
+  Do not advance the cursor using a later metadata poll.
+
+The endpoint returns `413 SNAPSHOT_TOO_LARGE` beyond 100,000 events, 32 MiB of expanded event JSON,
+8 million estimated reducer scan units (to limit repeated large list scans), or 16 MiB of response
+JSON. A gap or invalid persisted event returns `409 SNAPSHOT_UNAVAILABLE`.
+The console can fall back to detail and validated event pages for unsupported, unavailable or
+invalid snapshots. It never retries access denials via another route. Missing runs return
+`404 RUN_NOT_FOUND`.
 
 ### `GET /api/runs/:id/events?after=N&limit=N`
 

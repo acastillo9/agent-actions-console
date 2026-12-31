@@ -64,8 +64,9 @@ input.
 
 ## The run workspace
 
-The run detail page combines a hydrated HTTP history with a live WebSocket subscription. It
-contains:
+The run detail page loads run metadata and conversation state in one HTTP snapshot, then
+subscribes to live events after that snapshot’s cursor. Older servers and oversized snapshots
+use paginated history instead. The workspace contains:
 
 - **Run header** with status, repository, ref, SHA, model, execution mode, runner state, cost when
   reported, and admin controls.

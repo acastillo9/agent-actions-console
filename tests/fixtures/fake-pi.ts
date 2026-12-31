@@ -400,6 +400,34 @@ function runLongScenario(message: string): void {
   run.interval = setInterval(emitTick, 35);
 }
 
+function runCumulativeToolScenario(message: string): void {
+  emitUserMessage(message);
+  emit({ type: "agent_start" });
+  streaming = true;
+  const timestamp = nextTimestamp();
+  beginAssistant(timestamp);
+  emitDelta("Building ");
+  const tool = { toolCallId: "tc-stream", toolName: "build" };
+  emit({ type: "tool_execution_start", ...tool, args: { target: "fixture" } });
+  let result = "";
+  function burst(first: number, last: number): void {
+    for (let i = first; i <= last; i++) {
+      const line = `line ${i}: compiled module ${i % 17} with ${i * 37} tokens in ${i % 9} ms`;
+      result += line.padEnd(79, " ") + "\n";
+      emit({ type: "tool_execution_update", ...tool, partialResult: result });
+    }
+  }
+  burst(1, 70);
+  trackTimeout(() => {
+    if (!streaming) return;
+    burst(71, 140);
+    emit({ type: "tool_execution_end", ...tool, result, isError: false, durationMs: 650 });
+    emitDelta("complete");
+    endAssistant(timestamp, "Building complete");
+    settle(false);
+  }, 650);
+}
+
 function runOpenToolScenario(message: string): void {
   emitUserMessage(message);
   emit({ type: "agent_start" });
@@ -1158,6 +1186,10 @@ function startScenario(message: string, rawEmitMalformed: boolean): void {
   }
   if (message.includes("phase3")) {
     runPhase3Scenario(message);
+    return;
+  }
+  if (message.includes("cumulative-tool-stream")) {
+    runCumulativeToolScenario(message);
     return;
   }
   if (message.includes("open-tool")) {

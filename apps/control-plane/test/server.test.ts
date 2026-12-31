@@ -6,6 +6,8 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
+  RunStore,
+  type RunUiState,
   validateBridgeEvent,
   type BridgeEvent,
   type BrowserCommand,
@@ -501,6 +503,124 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     const operatorNoAuth = await openSocket(`${ctx.wsUrl}?runId=00000000-0000-4000-8000-000000000000`, {});
     expect(operatorNoAuth.responseStatus).toBe(401);
     operatorNoAuth.ws.terminate();
+  });
+
+  it("requires viewer access and returns full safe run detail with an empty snapshot", async () => {
+    const ctx = await startServer();
+    const { runId } = await connectRunner(ctx);
+    const url = `${ctx.url}/api/runs/${runId}`;
+    const headers = { Authorization: `Bearer ${OPERATOR_TOKEN}` };
+    expect((await fetchJson(`${url}/snapshot`)).status).toBe(401);
+    expect((await fetchJson(`${ctx.url}/api/runs/not-a-uuid/snapshot`, headers)).status).toBe(404);
+    expect((await fetchJson(`${ctx.url}/api/runs/11111111-1111-4111-8111-111111111111/snapshot`, headers)).status).toBe(404);
+    const detail = await fetchJson<{ run: unknown }>(url, headers);
+    const snapshot = await fetchJson(`${url}/snapshot`, headers);
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.response.headers.get("cache-control")).toBe("no-store");
+    expect(snapshot.body).toEqual({ run: detail.body.run, state: new RunStore().getSnapshot(), atSequence: 0 });
+    expect(JSON.stringify(snapshot.body)).not.toContain("resumeAnswer\"");
+  });
+
+  it("reduces redacted durable history across batches and pins the cursor against concurrent appends", async () => {
+    const ctx = await startServer();
+    const runner = await connectRunner(ctx);
+    const { runId } = runner;
+    await sendRunnerEvent(runner, makeEvent(runId, 1, "message_completed", {
+      messageId: "user", role: "user", text: `do not leak ${RUNNER_TOKEN}`,
+    }));
+    await ctx.db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'assistant_delta', '2026-12-30T00:00:00Z',
+              '{"messageId":"answer","contentIndex":0,"kind":"text","delta":"a"}', 220, 'fixture'
+       FROM generate_series(2,202) n`, [runId],
+    );
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=202 WHERE id=$1", [runId]);
+    const store = new RunStore();
+    for (const event of await ctx.server.events.allEvents(runId)) store.applyEvent(event);
+    // Force a write between loading the run and finishing the HTTP response.
+    const checkpoints = ctx.server.checkpoints;
+    const original = checkpoints.findLatestBySourceRun.bind(checkpoints);
+    checkpoints.findLatestBySourceRun = async (...args) => {
+      await sendRunnerEvent(runner, makeEvent(runId, 203, "assistant_delta", {
+        messageId: "answer", contentIndex: 0, kind: "text", delta: "b",
+      }));
+      return original(...args);
+    };
+    const snapshot = await fetchJson<{ run: { latestSequence: number }; state: RunUiState; atSequence: number }>(
+      `${ctx.url}/api/runs/${runId}/snapshot`, { Authorization: `Bearer ${OPERATOR_TOKEN}` },
+    );
+    expect(snapshot.status).toBe(200);
+    const { run, state, atSequence } = snapshot.body;
+    expect(atSequence).toBe(202);
+    expect(run.latestSequence).toBe(atSequence);
+    expect(state.lastSequence).toBe(atSequence);
+    expect(state.messages[1]?.text).toBe("a".repeat(201));
+    expect(JSON.stringify(state)).toBe(JSON.stringify(store.getSnapshot()));
+    expect(JSON.stringify(snapshot.body)).not.toContain(RUNNER_TOKEN);
+    expect(state.messages[0]?.text).toContain("[REDACTED]");
+    expect(await ctx.server.events.count(runId)).toBe(203);
+  });
+
+  it("never serves a partial snapshot for a gapped or over-budget cursor", async () => {
+    const ctx = await startServer();
+    const { runId } = await connectRunner(ctx);
+    const url = `${ctx.url}/api/runs/${runId}/snapshot`;
+    const headers = { Authorization: `Bearer ${OPERATOR_TOKEN}` };
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=1 WHERE id=$1", [runId]);
+    expect(await fetchJson(url, headers)).toMatchObject({
+      status: 409, body: { error: "SNAPSHOT_UNAVAILABLE" },
+    });
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=100001 WHERE id=$1", [runId]);
+    expect(await fetchJson(url, headers)).toMatchObject({
+      status: 413, body: { error: "SNAPSHOT_TOO_LARGE" },
+    });
+  });
+
+  it("rejects an oversized serialized UI even when its event stream fits the input budget", async () => {
+    const ctx = await startServer();
+    const { runId } = await connectRunner(ctx);
+    // The 8.6 MB in-flight message appears both as text and as an editable block.
+    await ctx.db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'assistant_delta', '2026-12-30T00:00:00Z',
+              jsonb_build_object('messageId','m','contentIndex',0,'kind','text','delta',repeat('a',200000)),
+              200200, 'fixture' FROM generate_series(1,43) n`, [runId],
+    );
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=43 WHERE id=$1", [runId]);
+    const snapshot = await fetchJson(`${ctx.url}/api/runs/${runId}/snapshot`, {
+      Authorization: `Bearer ${OPERATOR_TOKEN}`,
+    });
+    expect(snapshot.status).toBe(413);
+    expect(snapshot.body).toEqual({ error: "SNAPSHOT_TOO_LARGE" });
+  });
+
+  it("falls back before high-cardinality tool histories exhaust the reducer work budget", async () => {
+    const ctx = await startServer();
+    const { runId } = await connectRunner(ctx);
+    await ctx.db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'tool_start', '2026-12-30T00:00:00Z',
+              jsonb_build_object('toolCallId',n::text,'toolName','build','args',''), 200, 'fixture'
+       FROM generate_series(1,5000) n`, [runId],
+    );
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=5000 WHERE id=$1", [runId]);
+    const snapshot = await fetchJson(`${ctx.url}/api/runs/${runId}/snapshot`, {
+      Authorization: `Bearer ${OPERATOR_TOKEN}`,
+    });
+    expect(snapshot.status).toBe(413);
+    expect(snapshot.body).toEqual({ error: "SNAPSHOT_TOO_LARGE" });
+  });
+
+  it("excludes buffered overlap already covered by an accepted resume cursor", async () => {
+    const ctx = await startServer();
+    const runner = await connectRunner(ctx);
+    const operator = await connectOperator(ctx, runner.runId, { resume: false });
+    await operator.waitFor((event) => event.type === "connection_state");
+    await sendRunnerEvent(runner, makeEvent(runner.runId, 1, "agent_start", {}));
+    await operator.resume(1);
+    await sendRunnerEvent(runner, makeEvent(runner.runId, 2, "agent_end", { willRetry: false }));
+    await operator.waitFor((event) => event.sequence === 2);
+    expect(operator.values.filter((event) => event.sequence > 0).map((event) => event.sequence)).toEqual([2]);
   });
 
   it("persists relayed events, deduplicates retries, replays after restart, and bounds pagination", async () => {

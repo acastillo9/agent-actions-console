@@ -6,6 +6,7 @@ import {
   type BrowserCommand,
 } from "./commands.js";
 import type { BridgeEvent, ErrorCode } from "./events.js";
+import type { RunUiState } from "./run-ui.js";
 import { RunFinalizedPayloadSchema } from "./finalized.js";
 import { WorkflowArtifactSnapshotSchema } from "./artifacts.js";
 import { WorkflowProjectionSnapshotSchema, WorkflowReportPayloadSchema } from "./workflow.js";
@@ -28,6 +29,7 @@ export const EVENT_LIMITS = {
   maxThinkingChars: 100_000,
   maxToolNameChars: 128,
   maxToolValueChars: 12_000,
+  maxToolPreviewBytes: 1_024,
   maxDiagnosticChars: 4_000,
   maxDialogFieldChars: 20_000,
   maxDialogOptions: 100,
@@ -369,6 +371,22 @@ function eventSchema<T extends string, P extends z.ZodType>(type: T, payload: P)
     .strict();
 }
 
+const runStatePayloadSchema = z
+  .object({
+    status: runStatusSchema,
+    agentActive: z.boolean(),
+    sessionId: nullableString(EVENT_LIMITS.maxIdChars),
+    sessionFile: nullableString(EVENT_LIMITS.maxCwdChars),
+    model: nullableString(EVENT_LIMITS.maxIdChars),
+    thinkingLevel: ThinkingLevelSchema.nullable().optional(),
+    cwd: z.string().max(EVENT_LIMITS.maxCwdChars),
+    queue: queueSchema,
+    pendingDialogIds: z.array(z.string().max(LIMITS.maxRequestIdLength)).max(LIMITS.maxPendingDialogs),
+    lastError: nullableString(EVENT_LIMITS.maxDiagnosticChars),
+    costUsd: z.number().min(0).max(10_000_000).nullable().optional(),
+  })
+  .strict();
+
 export const BridgeEventSchema = z.discriminatedUnion("type", [
   eventSchema(
     "connection_state",
@@ -381,24 +399,7 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
       })
       .strict(),
   ),
-  eventSchema(
-    "run_state",
-    z
-      .object({
-        status: runStatusSchema,
-        agentActive: z.boolean(),
-        sessionId: nullableString(EVENT_LIMITS.maxIdChars),
-        sessionFile: nullableString(EVENT_LIMITS.maxCwdChars),
-        model: nullableString(EVENT_LIMITS.maxIdChars),
-        thinkingLevel: ThinkingLevelSchema.nullable().optional(),
-        cwd: z.string().max(EVENT_LIMITS.maxCwdChars),
-        queue: queueSchema,
-        pendingDialogIds: z.array(z.string().max(LIMITS.maxRequestIdLength)).max(LIMITS.maxPendingDialogs),
-        lastError: nullableString(EVENT_LIMITS.maxDiagnosticChars),
-        costUsd: z.number().min(0).max(10_000_000).nullable().optional(),
-      })
-      .strict(),
-  ),
+  eventSchema("run_state", runStatePayloadSchema),
   eventSchema(
     "assistant_delta",
     z
@@ -570,6 +571,71 @@ export const BridgeEventSchema = z.discriminatedUnion("type", [
   eventSchema("checkpoint_created", CheckpointSummarySchema),
   eventSchema("checkpoint_restored", CheckpointRestoredPayloadSchema),
 ]);
+
+/** A durable snapshot has no connection-scoped state. Validate the complete
+ * replacement before handing it to the store, including nested render data. */
+export const RunSnapshotStateSchema: z.ZodType<RunUiState> = z.object({
+  runId: z.string().nullable(),
+  lastSequence: z.number().int().nonnegative(),
+  connection: z.object({ status: z.literal("connecting"), clients: z.null() }),
+  run: runStatePayloadSchema,
+  messages: z.array(z.object({
+    id: z.string(), role: z.enum(["user", "assistant"]), text: z.string(), thinking: z.string(),
+    blocks: z.record(z.string(), z.object({ kind: z.enum(["text", "thinking"]), text: z.string() })),
+    streaming: z.boolean(), createdAt: z.string(), stopReason: z.string().optional(),
+    errorMessage: z.string().optional(), truncated: z.boolean().optional(),
+  })),
+  tools: z.array(z.object({
+    id: z.string(), name: z.string(), args: z.unknown(), result: z.unknown().optional(),
+    state: z.enum(["running", "completed", "error"]), updates: z.array(z.unknown()).max(1),
+    isError: z.boolean(), durationMs: z.number().optional(), startedAt: z.string(),
+    endedAt: z.string().optional(), error: z.string().optional(),
+  })),
+  dialogs: z.array(extensionUiRequestPayloadSchema.pick({
+    requestId: true, title: true, message: true, options: true, placeholder: true, prefill: true, timeout: true,
+  }).extend({
+    method: z.enum(["select", "confirm", "input", "editor"]),
+    status: z.enum(["pending", "answered", "cancelled", "expired"]), createdAt: z.string(),
+  })),
+  notifications: z.array(z.object({
+    id: z.string(), message: z.string(), level: z.enum(["info", "warning", "error"]), timestamp: z.string(),
+  })).max(50),
+  diagnostics: z.array(z.object({
+    level: z.enum(["debug", "info", "warn", "error"]), source: z.enum(["stderr", "protocol", "process", "extension"]),
+    message: z.string(), timestamp: z.string(),
+  })).max(100),
+  commandErrors: z.array(z.object({
+    commandId: z.string().optional(), commandType: z.string().optional(), code: errorCodeSchema,
+    message: z.string(), details: z.unknown().optional(), timestamp: z.string(),
+  })).max(10),
+  commandAcks: z.array(z.object({
+    commandId: z.string(), commandType: z.string(), duplicate: z.boolean().optional(),
+    data: z.unknown().optional(), timestamp: z.string(),
+  })).max(50),
+  extensionStatus: z.record(z.string(), z.string()),
+  extensionWidgets: z.record(z.string(), z.array(z.string())),
+  extensionTitle: z.string().nullable(),
+  extensionEditorText: z.string().nullable(),
+  retry: z.object({
+    phase: z.enum(["start", "end"]), attempt: z.number().optional(), maxAttempts: z.number().optional(),
+    delayMs: z.number().optional(), errorMessage: z.string().optional(), success: z.boolean().optional(),
+    finalError: z.string().optional(),
+  }).nullable(),
+  compaction: z.object({
+    phase: z.enum(["start", "end"]), reason: z.string().optional(), aborted: z.boolean().optional(),
+    errorMessage: z.string().optional(), willRetry: z.boolean().optional(),
+  }).nullable(),
+  processExit: z.object({
+    code: z.number().nullable(), signal: z.string().nullable(), expected: z.boolean(),
+    error: z.string().optional(), timestamp: z.string(),
+  }).nullable(),
+  lastSettled: z.object({ aborted: z.boolean(), timestamp: z.string() }).nullable(),
+  runFinalized: RunFinalizedPayloadSchema.extend({ timestamp: z.string() }).nullable(),
+  lastReplayGap: z.null(),
+  lastEventAt: z.string().nullable(),
+  workflowProjection: WorkflowProjectionSnapshotSchema.nullable(),
+  workflowArtifacts: z.record(z.string(), WorkflowArtifactSnapshotSchema),
+});
 
 export function validateBridgeEvent(
   input: unknown,

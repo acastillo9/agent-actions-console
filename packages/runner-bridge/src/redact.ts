@@ -43,6 +43,8 @@ export function collectEnvSecrets(env: NodeJS.ProcessEnv = process.env): string[
     if (!SECRET_ENV_KEY.test(key)) continue;
     if (value.length < 8) continue;
     secrets.add(value);
+    // Structured tool results are serialized before the full-value pattern pass.
+    secrets.add(JSON.stringify(value).slice(1, -1));
   }
   return [...secrets].sort((a, b) => b.length - a.length);
 }
@@ -86,6 +88,29 @@ export function redactValue(
     }
   }
   return redactText(serialized, maxChars, env).text;
+}
+
+/** Redact the entire value first: a slice through a secret can defeat matching. */
+export function redactToolPreview(value: unknown, env: NodeJS.ProcessEnv): string {
+  // PostgreSQL jsonb cannot represent NUL or unpaired UTF-16 surrogates.
+  // Sanitize after matching secrets, but before accounting for JSON escapes.
+  const text = redactValue(value, Number.MAX_SAFE_INTEGER, env)
+    .replaceAll("\0", "\\u0000")
+    .replace(/[\ud800-\udfff]/gu, "\ufffd");
+  const limit = EVENT_LIMITS.maxToolPreviewBytes;
+  if (text.length <= limit && Buffer.byteLength(JSON.stringify(text)) <= limit) return text;
+
+  // At most `limit` code units can fit. Count escaped JSON bytes by code point
+  // from the end, reserving the marker and the enclosing quotes.
+  const tail = Array.from(text.slice(-limit));
+  let remaining = limit - Buffer.byteLength(JSON.stringify(TRUNCATION_MARKER));
+  let start = tail.length;
+  while (start > 0) {
+    remaining -= Buffer.byteLength(JSON.stringify(tail[start - 1])) - 2;
+    if (remaining < 0) break;
+    start--;
+  }
+  return TRUNCATION_MARKER + tail.slice(start).join("");
 }
 
 export function redactError(
