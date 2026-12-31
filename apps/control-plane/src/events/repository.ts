@@ -57,7 +57,7 @@ export interface EventPage {
   oldestSequence: number | null;
 }
 
-interface EventRow {
+export interface EventRow {
   run_id: string;
   sequence: number;
   type: EventType;

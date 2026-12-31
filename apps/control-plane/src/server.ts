@@ -54,8 +54,9 @@ import { DispatchError, DispatchService } from "./dispatch/service.js";
 import { DispatchRepository } from "./dispatch/repository.js";
 import { CommandsRepository } from "./commands/repository.js";
 import { createPool } from "./db/pool.js";
-import { runMigrations } from "./db/migrations.js";
+import { runMigrations, withTransaction } from "./db/migrations.js";
 import { EventsRepository } from "./events/repository.js";
+import { MAX_SNAPSHOT_BYTES, SnapshotError, reduceRunSnapshot } from "./events/snapshot.js";
 import { MetricsRegistry } from "./metrics.js";
 import { Redactor } from "./redaction.js";
 import { OperatorSocketManager } from "./relay/operator-socket.js";
@@ -73,7 +74,13 @@ import {
   type RunnerAuthContext,
   type RunnerSessionRecord,
 } from "./auth/run-session.js";
-import { RunsRepository, toRunDetail, toRunSummary } from "./runs/repository.js";
+import {
+  RunsRepository,
+  toRunDetail,
+  toRunSummary,
+  type Queryable,
+  type RunRecord,
+} from "./runs/repository.js";
 import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
 import { PublicationService } from "./publication/service.js";
@@ -813,6 +820,38 @@ export class ControlPlaneServer {
     return { ...sync, mode: this.config.jira?.syncMode ?? "disabled" };
   }
 
+  private async viewableRun(request: FastifyRequest, reply: FastifyReply): Promise<RunRecord | null> {
+    const { id } = request.params as { id?: string };
+    const run = id && UUID_PATTERN.test(id) ? await this.runs.findById(id) : null;
+    if (!run) {
+      reply.code(404).send({ error: "RUN_NOT_FOUND" });
+      return null;
+    }
+    const role = await this.requireRole(
+      request,
+      reply,
+      { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
+      "view",
+      run.id,
+    );
+    return role ? run : null;
+  }
+
+  private async runDetail(run: RunRecord, db: Queryable = this.pool) {
+    const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id, db).catch(() => null);
+    const orchestration = await this.orchestrationRepo.snapshot(run.id, db).catch(() => null);
+    const publication = await this.publications.snapshotForRun(run.id, db);
+    const enrichedSync = this.enrichJiraSync(run.jiraSync);
+    return {
+      ...toRunDetail(run),
+      ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
+      orchestration,
+      publication,
+      checkpoint: checkpoint?.summary ?? null,
+      checkpointStatus: checkpoint?.status ?? null,
+    };
+  }
+
   private registerRoutes(): void {
     this.app.get("/healthz", async () => ({
       ok: true,
@@ -1263,73 +1302,50 @@ export class ControlPlaneServer {
       return { runs: enrich(runs) };
     });
 
-    this.app.get(
-      "/api/runs/:id",
-      { preHandler: requireOperator },
-      async (request, reply) => {
-        const { id } = request.params as { id?: string };
-        if (id === undefined || !UUID_PATTERN.test(id)) {
-          reply.code(404).send({ error: "RUN_NOT_FOUND" });
-          return;
-        }
-        const run = await this.runs.findById(id);
-        if (!run) {
-          reply.code(404).send({ error: "RUN_NOT_FOUND" });
-          return;
-        }
-        if (
-          !(await this.requireRole(
-            request,
-            reply,
-            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
-            "view",
-            run.id,
-          ))
-        ) {
-          return;
-        }
-        const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id).catch(() => null);
-        const orchestration = await this.orchestrationRepo.snapshot(run.id).catch(() => null);
-        const publication = await this.publications.snapshotForRun(run.id).catch(() => null);
-        const enrichedSync = this.enrichJiraSync(run.jiraSync);
-        return {
-          run: {
-            ...toRunDetail(run),
-            ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
-            orchestration,
-            publication,
-            checkpoint: checkpoint?.summary ?? null,
-            checkpointStatus: checkpoint?.status ?? null,
-          },
-        };
-      },
-    );
+    this.app.get("/api/runs/:id", { preHandler: requireOperator }, async (request, reply) => {
+      const run = await this.viewableRun(request, reply);
+      if (!run) return;
+      return { run: await this.runDetail(run) };
+    });
+
+    this.app.get("/api/runs/:id/snapshot", { preHandler: requireOperator }, async (request, reply) => {
+      reply.header("cache-control", "no-store");
+      const authorized = await this.viewableRun(request, reply);
+      if (!authorized) return;
+      try {
+        // Don't hold a DB transaction across the external permission check.
+        const snapshot = await withTransaction(this.pool, async (client) => {
+          await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+          const run = await this.runs.findById(authorized.id, client);
+          if (
+            !run ||
+            run.repositoryId !== authorized.repositoryId ||
+            run.repositoryOwner !== authorized.repositoryOwner ||
+            run.repositoryName !== authorized.repositoryName
+          ) {
+            return null;
+          }
+          const detail = await this.runDetail(run, client);
+          const state = await reduceRunSnapshot(client, run.id, run.latestSequence);
+          return { run: detail, state, atSequence: run.latestSequence };
+        });
+        if (!snapshot) return reply.code(404).send({ error: "RUN_NOT_FOUND" });
+        const json = JSON.stringify(snapshot);
+        if (Buffer.byteLength(json) > MAX_SNAPSHOT_BYTES) throw new SnapshotError("SNAPSHOT_TOO_LARGE");
+        return reply.type("application/json").send(json);
+      } catch (error) {
+        if (!(error instanceof SnapshotError)) throw error;
+        return reply.code(error.code === "SNAPSHOT_TOO_LARGE" ? 413 : 409).send({ error: error.code });
+      }
+    });
 
     this.app.get(
       "/api/runs/:id/events",
       { preHandler: requireOperator },
       async (request, reply) => {
-        const { id } = request.params as { id?: string };
-        if (id === undefined || !UUID_PATTERN.test(id)) {
-          reply.code(404).send({ error: "RUN_NOT_FOUND" });
-          return;
-        }
-        const run = await this.runs.findById(id);
-        if (!run) {
-          reply.code(404).send({ error: "RUN_NOT_FOUND" });
-          return;
-        }
-        if (
-          !(await this.requireRole(
-            request,
-            reply,
-            { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId },
-            "view",
-            run.id,
-          ))
-        ) {
-          return;
-        }
+        const run = await this.viewableRun(request, reply);
+        if (!run) return;
+        const id = run.id;
         const query = request.query as { after?: unknown; limit?: unknown };
         let after = 0;
         if (query.after !== undefined) {
