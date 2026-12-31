@@ -1088,8 +1088,13 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE run_events ADD COLUMN projection_base_sequence integer
         CHECK (projection_base_sequence IS NULL OR
           (type = 'workflow_projection' AND projection_base_sequence BETWEEN 1 AND sequence - 1));
+      -- Only patches need a separate expanded envelope size for snapshot admission.
+      ALTER TABLE run_events ADD COLUMN expanded_size_bytes integer
+        CHECK (expanded_size_bytes IS NULL OR expanded_size_bytes >= size_bytes);
       CREATE INDEX run_events_tool_updates_idx ON run_events (run_id, sequence DESC)
         WHERE type = 'tool_update';
+      CREATE INDEX run_events_tool_boundaries_idx ON run_events (run_id, (payload->>'toolCallId'), sequence)
+        WHERE type IN ('tool_start', 'tool_end');
       CREATE INDEX run_events_projection_anchors_idx ON run_events (run_id, sequence DESC)
         WHERE type = 'workflow_projection' AND projection_base_sequence IS NULL;
       CREATE INDEX run_events_projection_match_idx ON run_events USING hash (payload)

@@ -358,7 +358,8 @@ The bridge samples cumulative tool updates **before** allocating sequences. Each
 most one redacted tail per 500 ms (1 KiB including JSON escaping); the UI retains only its latest
 preview. Tool starts and final results keep their original limits. When a new `run_finalized`
 arrives, the same transaction scans at most the newest 4,096 tool updates, replacing superseded
-`partialResult` values with `null`. Older rows outside that window stay intact. The original
+`partialResult` values with `null`. Indexed start/end boundaries protect each invocation’s latest
+preview even when a later call reuses the ID. Older rows outside that window stay intact. The original
 redacted event hash still decides retries and conflicts; no sequences are deleted or renumbered.
 
 Migration 10 backfills `runs.latest_workflow_projection`. An insert trigger keeps that full JSONB
@@ -371,8 +372,10 @@ no chains. Workflow reports, approvals, verifications, artifacts, messages and a
 with the run detail. The shared `packages/protocol/src/run-ui.ts` reducer normalizes object key
 order for JSONB and live events, preserving array order. The browser validates and installs this
 state once, then sends `resume` after `atSequence`; queued and live overlap is ignored. This moves
-replay off the browser without writing a second durable UI copy. Reduction still costs server work
-proportional to history, so [HTTP history](/reference/http-api) remains the bounded fallback.
+replay off the browser without writing a second durable UI copy. Admission sums envelope sizes
+(`expanded_size_bytes` for patches) before fetching event JSON. Immutable list updates can become
+quadratic, so a separate scan budget sends high-cardinality histories to the bounded
+[HTTP history](/reference/http-api) fallback.
 
 ## Phase 4 runner bridge (`packages/runner-bridge`)
 

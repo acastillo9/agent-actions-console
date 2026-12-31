@@ -43,6 +43,8 @@ export function collectEnvSecrets(env: NodeJS.ProcessEnv = process.env): string[
     if (!SECRET_ENV_KEY.test(key)) continue;
     if (value.length < 8) continue;
     secrets.add(value);
+    // Structured tool results are serialized before the full-value pattern pass.
+    secrets.add(JSON.stringify(value).slice(1, -1));
   }
   return [...secrets].sort((a, b) => b.length - a.length);
 }
@@ -90,7 +92,11 @@ export function redactValue(
 
 /** Redact the entire value first: a slice through a secret can defeat matching. */
 export function redactToolPreview(value: unknown, env: NodeJS.ProcessEnv): string {
-  const text = redactValue(value, Number.MAX_SAFE_INTEGER, env);
+  // PostgreSQL jsonb cannot represent NUL or unpaired UTF-16 surrogates.
+  // Sanitize after matching secrets, but before accounting for JSON escapes.
+  const text = redactValue(value, Number.MAX_SAFE_INTEGER, env)
+    .replaceAll("\0", "\\u0000")
+    .replace(/[\ud800-\udfff]/gu, "\ufffd");
   const limit = EVENT_LIMITS.maxToolPreviewBytes;
   if (text.length <= limit && Buffer.byteLength(JSON.stringify(text)) <= limit) return text;
 

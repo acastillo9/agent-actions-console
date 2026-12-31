@@ -9,6 +9,7 @@ export * from "./jira.js";
 export * from "./publication.js";
 export * from "./run-ui.js";
 export * from "./schemas.js";
+export * from "./snapshot.js";
 export * from "./relay.js";
 export * from "./thinking.js";
 export * from "./workflow.js";

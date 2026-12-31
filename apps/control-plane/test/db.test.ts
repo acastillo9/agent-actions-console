@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { buildWorkflowProjection } from "@agent-actions-console/runner-bridge";
+import { buildWorkflowProjection, redactToolPreview } from "@agent-actions-console/runner-bridge";
+import { types } from "pg";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
+  RunStore,
   type BridgeEvent,
   type RunStatePayload,
 } from "@agent-actions-console/protocol";
@@ -11,6 +13,7 @@ import {
   EventsRepository,
   EventTooLargeError,
   MIGRATIONS,
+  Redactor,
   RunsRepository,
   eventHash,
   makeRunFinalizedEvent,
@@ -24,6 +27,7 @@ import {
   toRunSummary,
   withTransaction,
 } from "../src/index.js";
+import { reduceRunSnapshot } from "../src/events/snapshot.js";
 import { createTestDatabase, type TestDatabase } from "./db-helper.js";
 
 const databases: TestDatabase[] = [];
@@ -172,11 +176,12 @@ describe("control plane PostgreSQL schema and repositories", () => {
       withTransaction(db.pool, (client) => repo.appendInTransaction(client, id, original, 1_000_000));
     for (const original of projections) await append(writer, original);
     const stored = await db.pool.query(
-      `SELECT projection_base_sequence, payload, size_bytes FROM run_events
+      `SELECT projection_base_sequence, payload, size_bytes, expanded_size_bytes FROM run_events
        WHERE run_id = $1 ORDER BY sequence`, [id],
     );
     expect(stored.rows.map((row) => row.projection_base_sequence)).toEqual([null, 1, 1, 1, 1]);
     expect(stored.rows[1].payload).toEqual({});
+    expect(stored.rows[1].expanded_size_bytes).toBe(Buffer.byteLength(JSON.stringify(projections[1])));
     expect(stored.rows[1].size_bytes).toBeLessThan(stored.rows[0].size_bytes / 4);
     expect(stored.rows[2].payload).toEqual({ notes: next.notes, updatedAt: next.updatedAt });
     expect(await reader.latestWorkflowProjection(id)).toEqual(next);
@@ -190,6 +195,51 @@ describe("control plane PostgreSQL schema and repositories", () => {
     expect(await writer.latestWorkflowProjection(id)).toEqual(full);
     const run = await runs.findById(id);
     expect(toRunDetail(run!)).not.toHaveProperty("latestWorkflowProjection");
+  });
+
+  it("rejects oversized snapshot input before a single JSONB payload is decoded", async () => {
+    const db = await setup();
+    const { id } = await new RunsRepository(db.pool).create(runInput());
+    await db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'tool_update', '2026-12-30T00:00:00Z',
+              jsonb_build_object('toolCallId','a','toolName','build','partialResult',repeat('a',2000000)),
+              2000200, 'fixture' FROM generate_series(1,17) n`, [id],
+    );
+    const client = await db.pool.connect();
+    try {
+      let decodedBytes = 0;
+      client.setTypeParser(types.builtins.JSONB, (text: string) => {
+        decodedBytes += Buffer.byteLength(text);
+        return JSON.parse(text);
+      });
+      await expect(reduceRunSnapshot(client, id, 17)).rejects.toMatchObject({ code: "SNAPSHOT_TOO_LARGE" });
+      expect(decodedBytes).toBe(0);
+    } finally {
+      client.release(true);
+    }
+  });
+
+  it("stores escaped and PostgreSQL-safe redacted tail previews without breaking the next sequence", async () => {
+    const db = await setup();
+    const { id } = await new RunsRepository(db.pool).create(runInput());
+    const events = new EventsRepository(db.pool);
+    const canary = 'demo"path\\with\ncanary';
+    const central = new Redactor([canary]);
+    const values = ["x".repeat(13_000) + "\0💬\ud800 done", { text: "y".repeat(13_000) + canary }];
+    for (const [i, value] of values.entries()) {
+      const update = central.redactEvent(event(id, i + 1, "tool_update", {
+        toolCallId: "one", toolName: "build", partialResult: redactToolPreview(value, {}),
+      }));
+      await withTransaction(db.pool, (client) => events.appendInTransaction(client, id, update, 1_000_000));
+    }
+    const stored = await events.allEvents(id);
+    expect(stored).toHaveLength(2);
+    const previews = stored.filter((e) => e.type === "tool_update").map((e) => e.payload.partialResult);
+    expect(previews[0]).toContain("\\u0000💬� done");
+    expect(Buffer.byteLength(JSON.stringify(previews[0]))).toBeLessThanOrEqual(1_024);
+    expect(previews[1]).toContain("[REDACTED]");
+    expect(JSON.stringify(stored)).not.toContain("canary");
   });
 
   it("compacts only superseded tool previews on finalization, preserving evidence and retry identity", async () => {
@@ -233,6 +283,43 @@ describe("control plane PostgreSQL schema and repositories", () => {
     await expect(append(compacted)).rejects.toBeInstanceOf(SequenceConflictError);
     expect((await append(final)).duplicate).toBe(true);
     expect(await events.count(id)).toBe(9);
+  });
+
+  it("keeps the last preview of each invocation when a completed tool ID is reused", async () => {
+    const db = await setup();
+    const { id } = await new RunsRepository(db.pool).create(runInput());
+    const events = new EventsRepository(db.pool);
+    const tool = { toolCallId: "reused", toolName: "build" };
+    const original = [
+      event(id, 1, "tool_start", { ...tool, args: "first" }),
+      event(id, 2, "tool_update", { ...tool, partialResult: "first preview" }),
+      event(id, 3, "tool_end", { ...tool, result: "first result", isError: true }),
+      event(id, 4, "tool_start", { ...tool, args: "second" }),
+      event(id, 5, "tool_update", { ...tool, partialResult: "obsolete" }),
+      event(id, 6, "tool_update", { ...tool, partialResult: "second preview" }),
+      event(id, 7, "tool_end", { ...tool, result: "second result", isError: false }),
+      makeRunFinalizedEvent(id, 8, {
+        status: "completed", reason: "normal_completion", summary: "ok", error: null,
+        branch: null, pullRequest: null, artifacts: [],
+      }),
+    ];
+    const live = new RunStore();
+    await withTransaction(db.pool, async (client) => {
+      for (const item of original) {
+        live.applyEvent(item);
+        await events.appendInTransaction(client, id, item, 1_000_000);
+      }
+    });
+    const history = await events.allEvents(id);
+    expect(history.filter((item) => item.type === "tool_update").map((item) => item.payload.partialResult))
+      .toEqual(["first preview", null, "second preview"]);
+    const replay = new RunStore();
+    for (const item of history) replay.applyEvent(item);
+    expect(replay.getSnapshot().tools).toMatchObject([
+      { args: "first", updates: ["first preview"], result: "first result", state: "error" },
+      { args: "second", updates: ["second preview"], result: "second result", state: "completed" },
+    ]);
+    expect(JSON.stringify(replay.getSnapshot())).toBe(JSON.stringify(live.getSnapshot()));
   });
 
   it("caps finalization work at the newest 4096 updates and preserves the last per call", async () => {

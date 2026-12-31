@@ -7,6 +7,8 @@ const url = `/api/runs/${id}`;
 const run = {
   id, runId: id, status: "running", latestSequence: 2,
   repository: { owner: "acme", name: "demo", id: 42 },
+  ref: "main", sha: "a".repeat(40), model: "test", executionMode: "inline", runnerConnected: true,
+  createdAt: "2026-12-30T00:00:00Z", startedAt: null, endedAt: null, result: null, errorSummary: null,
 };
 function message(sequence: number): BridgeEvent {
   return {
@@ -47,6 +49,9 @@ describe("run snapshot hydration", () => {
     const state = store.getSnapshot();
     for (const invalid of [
       { run: { ...run, id: "other" } }, { state: { ...state, runId: "other" } },
+      ...["source", "jiraSync", "checkpoint", "publication", "orchestration", "result"].map((key) => ({
+        run: { ...run, [key]: {} },
+      })),
       { atSequence: 3 }, { state: { ...state, lastSequence: 1 } },
       { state: { ...state, tools: [{}] } }, { state: { ...state, messages: null } },
       { state: { ...state, workflowProjection: {} } },

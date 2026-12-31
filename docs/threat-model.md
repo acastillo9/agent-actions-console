@@ -356,9 +356,12 @@ flowchart LR
   repository binding inside the read transaction and returns only public detail and reduced,
   centrally redacted events with `Cache-Control: no-store`, not session contents or private run
   columns. A snapshot is display state, never authorization, approval evidence or a checkpoint.
-  Repeated requests still consume database/CPU time; event count, expanded input and response
-  limits bound each reduction. Projection references are same-run and one-hop. Only intermediate
-  previews are lossy; the original redacted hash still rejects conflicting retries. Neither
+  Repeated requests still consume database/CPU time; event count, expanded input, estimated scan
+  work and response limits bound each reduction. The server checks expanded sizes before loading
+  events. Tool redaction matches configured raw and JSON-escaped values before tail selection;
+  previews replace NUL and lone surrogates for JSONB. Projection references are same-run and
+  one-hop. Only intermediate previews are lossy; the original redacted hash still rejects
+  conflicting retries. Neither
   truncation nor redaction is a security boundary.
 - Host operations (Phase 5): console-owned systemd user oneshot services/timers run one paired
   backup (`03:30` UTC), one retention cleanup (`04:30` UTC), and a 15-minute content-free monitor.

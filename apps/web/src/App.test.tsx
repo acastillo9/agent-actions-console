@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RunStore } from "@agent-actions-console/protocol";
 import { App } from "./App";
 
 const SAMPLE_RUN_ID = "11111111-2222-4333-8444-555555555555";
@@ -109,6 +110,43 @@ describe("App loading state and dynamic document.title", () => {
       expect(screen.getByTestId("app")).toBeTruthy();
       expect(document.title).toBe("Local Bridge · Agent Actions Console");
     });
+  });
+
+  it("hydrates a direct run link only once when token login session metadata arrives later", async () => {
+    window.history.replaceState({}, "", `/runs/${SAMPLE_RUN_ID}`);
+    let sessionLoaded!: (response: Response) => void;
+    const refreshedSession = new Promise<Response>((resolve) => { sessionLoaded = resolve; });
+    let requests = 0;
+    let authenticated = false;
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (input === "/api/session") {
+        if (init?.method === "POST") {
+          authenticated = true;
+          return jsonResponse({ authenticated: true });
+        }
+        return authenticated ? refreshedSession : jsonResponse({ authenticated: false, authMode: "token" });
+      }
+      if (input === `/api/runs/${SAMPLE_RUN_ID}/snapshot`) {
+        requests++;
+        return jsonResponse({
+          run: {
+            id: SAMPLE_RUN_ID, runId: SAMPLE_RUN_ID, repository: { owner: "acme", name: "target", id: 1 },
+            ref: "main", sha: "a".repeat(40), status: "ready", model: null, executionMode: null,
+            runnerConnected: true, createdAt: "2026-12-30T00:00:00Z", startedAt: null, endedAt: null,
+            result: null, errorSummary: null, latestSequence: 0,
+          },
+          state: new RunStore().getSnapshot(), atSequence: 0,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByTestId("login-token"), { target: { value: "fixture-only" } });
+    fireEvent.click(screen.getByTestId("login-submit"));
+    await screen.findByTestId("run-detail-repo");
+    await act(async () => { sessionLoaded(jsonResponse({ authenticated: true, canDispatch: true })); });
+    await screen.findByTestId("checkpoint-run-button");
+    expect(requests).toBe(1);
   });
 
   it("updates document.title dynamically across run list, run detail, popstate, non-UUID fallback, and logout", async () => {

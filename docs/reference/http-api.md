@@ -209,8 +209,9 @@ Same authentication and repository viewer checks as run detail. A `200` response
   Install `state` and send a WebSocket `resume` with `afterSequence: atSequence` and `run.id`.
   Do not advance the cursor using a later metadata poll.
 
-The endpoint returns `413 SNAPSHOT_TOO_LARGE` beyond 100,000 events, 32 MiB of expanded event JSON
-or 16 MiB of response JSON. A gap or invalid persisted event returns `409 SNAPSHOT_UNAVAILABLE`.
+The endpoint returns `413 SNAPSHOT_TOO_LARGE` beyond 100,000 events, 32 MiB of expanded event JSON,
+8 million estimated reducer scan units (to limit repeated large list scans), or 16 MiB of response
+JSON. A gap or invalid persisted event returns `409 SNAPSHOT_UNAVAILABLE`.
 The console can fall back to detail and validated event pages for unsupported, unavailable or
 invalid snapshots. It never retries access denials via another route. Missing runs return
 `404 RUN_NOT_FOUND`.

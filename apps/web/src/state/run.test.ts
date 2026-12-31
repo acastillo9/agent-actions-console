@@ -201,6 +201,24 @@ describe("RunStore reducer", () => {
     expect(tools[1]).toMatchObject({ id: "t2", state: "error", isError: true, error: "failed" });
   });
 
+  it("starts fresh when a completed call ID is reused, including after hydration", () => {
+    const store = new RunStore();
+    readyRun(store);
+    const tool = { toolCallId: "repeat", toolName: "build" };
+    store.applyEvent(ev("tool_start", { ...tool, args: "first" }));
+    store.applyEvent(ev("tool_update", { ...tool, partialResult: "first preview" }));
+    store.applyEvent(ev("tool_end", { ...tool, result: "failed", isError: true }));
+    const restored = new RunStore();
+    restored.hydrate(store.getSnapshot());
+    restored.applyEvent(ev("tool_start", { ...tool, args: "second" }));
+    const tools = restored.getSnapshot().tools;
+    expect(tools).toHaveLength(2);
+    expect(tools[0]).toEqual(store.getSnapshot().tools[0]);
+    expect(tools[1]).toMatchObject({ state: "running", args: "second", updates: [], isError: false });
+    expect(tools[1]).not.toHaveProperty("error");
+    expect(tools[1]).not.toHaveProperty("result");
+  });
+
   it("advances the durable cursor even when checkpoint metadata is rendered separately", () => {
     const store = new RunStore();
     readyRun(store);

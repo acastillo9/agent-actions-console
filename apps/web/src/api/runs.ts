@@ -1,5 +1,5 @@
 import {
-  CONTROL_RUN_STATUSES,
+  RunSnapshotDetailSchema,
   RunSnapshotStateSchema,
   RunStore,
   isThinkingLevel,
@@ -362,8 +362,13 @@ export async function listRuns(limit?: number, filter: RunListQuery = {}): Promi
   return body.runs;
 }
 
+function validDetail(id: string, run: RunDetail): boolean {
+  return run?.id === id && run.runId === id && RunSnapshotDetailSchema.safeParse(run).success;
+}
+
 export async function getRun(id: string): Promise<RunDetail> {
   const body = await requestJson<{ run: RunDetail }>(`/api/runs/${encodeURIComponent(id)}`);
+  if (!validDetail(id.toLowerCase(), body?.run)) throw new ApiError(502, "Invalid run detail", "INVALID_RUN");
   return body.run;
 }
 
@@ -377,11 +382,10 @@ export interface RunSnapshot {
 function validSnapshot(id: string, { run, state, atSequence }: RunSnapshot): boolean {
   return (
     Number.isSafeInteger(atSequence) && atSequence >= 0 &&
-    run?.id === id && run.runId === id && run.latestSequence === atSequence &&
-    CONTROL_RUN_STATUSES.includes(run.status) &&
-    typeof run.repository?.owner === "string" && typeof run.repository.name === "string" &&
+    validDetail(id, run) && run.latestSequence === atSequence &&
     state?.lastSequence === atSequence && state.runId === (atSequence === 0 ? null : id) &&
-    RunSnapshotStateSchema.safeParse(state).success
+    RunSnapshotStateSchema.safeParse(state).success &&
+    (atSequence !== 0 || JSON.stringify(state) === JSON.stringify(new RunStore().getSnapshot()))
   );
 }
 
@@ -487,7 +491,7 @@ export async function hydrateRun(
   });
   if (isCancelled()) return null;
   const state = replay.getSnapshot();
-  if (run.id !== id.toLowerCase() || state.lastSequence < run.latestSequence) {
+  if (state.lastSequence < run.latestSequence) {
     throw new ApiError(502, "Incomplete run history", "INVALID_HISTORY");
   }
   return { run, state, atSequence: state.lastSequence };

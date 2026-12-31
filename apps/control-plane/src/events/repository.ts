@@ -139,18 +139,22 @@ async function compactToolUpdates(client: PoolClient, runId: string): Promise<vo
   const recent = await client.query<{
     sequence: number; timestamp: string; tool_id: string; tool_name: string;
   }>(
-    `SELECT sequence, timestamp, payload->>'toolCallId' AS tool_id, payload->>'toolName' AS tool_name
-     FROM run_events WHERE run_id = $1 AND type = 'tool_update' ORDER BY sequence DESC LIMIT 4096`,
+    `WITH recent AS (
+       SELECT sequence, timestamp, payload->>'toolCallId' AS tool_id, payload->>'toolName' AS tool_name
+       FROM run_events WHERE run_id = $1 AND type = 'tool_update' ORDER BY sequence DESC LIMIT 4096
+     ), pairs AS (
+       SELECT *, lead(sequence) OVER (PARTITION BY tool_id ORDER BY sequence) AS next_update FROM recent
+     )
+     SELECT sequence, timestamp, tool_id, tool_name FROM pairs p
+     WHERE next_update IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM run_events b WHERE b.run_id = $1 AND b.type IN ('tool_start', 'tool_end')
+         AND b.payload->>'toolCallId' = p.tool_id AND b.sequence > p.sequence AND b.sequence < p.next_update
+     )`,
     [runId],
   );
-  const seen = new Set<string>();
   const sequences: number[] = [];
   const sizes: number[] = [];
   for (const row of recent.rows) {
-    if (!seen.has(row.tool_id)) {
-      seen.add(row.tool_id);
-      continue;
-    }
     sequences.push(row.sequence);
     sizes.push(byteLength(JSON.stringify({
       protocolVersion: PROTOCOL_VERSION, runId, sequence: row.sequence, timestamp: row.timestamp,
@@ -187,8 +191,8 @@ export class EventsRepository {
       throw new InvalidEventError("Event timestamp must be an ISO timestamp");
     }
     const serialized = JSON.stringify(event);
-    let sizeBytes = byteLength(serialized);
-    if (sizeBytes > maxEventBytes) throw new EventTooLargeError(sizeBytes, maxEventBytes);
+    const expandedSize = byteLength(serialized);
+    if (expandedSize > maxEventBytes) throw new EventTooLargeError(expandedSize, maxEventBytes);
     const hash = eventHash(event);
 
     const runResult = await client.query<RunLockRow>(
@@ -222,11 +226,13 @@ export class EventsRepository {
       ? await projectionPatch(client, event)
       : null;
     const payload = JSON.stringify(event.payload);
-    if (patch) sizeBytes += byteLength(patch.payload) - byteLength(payload);
+    const sizeBytes = patch ? expandedSize + byteLength(patch.payload) - byteLength(payload) : expandedSize;
     await client.query(
-      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash, projection_base_sequence)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [runId, event.sequence, event.type, event.timestamp, patch?.payload ?? payload, sizeBytes, hash, patch?.base ?? null],
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash,
+                               projection_base_sequence, expanded_size_bytes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [runId, event.sequence, event.type, event.timestamp, patch?.payload ?? payload, sizeBytes, hash,
+        patch?.base ?? null, patch ? expandedSize : null],
     );
     if (event.type === "run_finalized") await compactToolUpdates(client, runId);
     await client.query(

@@ -55,7 +55,7 @@ export function ToolActivity({ tools }: { tools: UiTool[] }) {
         <p className="empty">No tool activity yet.</p>
       ) : (
         <div className="tool-list">
-          {tools.map((tool) => {
+          {tools.map((tool, index) => {
             const argsText = displayValue(tool.args);
             const latestUpdateText =
               tool.updates.length > 0
@@ -66,7 +66,7 @@ export function ToolActivity({ tools }: { tools: UiTool[] }) {
 
             return (
               <details
-                key={tool.id}
+                key={`${index}:${tool.id}`}
                 className="tool"
                 data-testid="tool-item"
                 data-tool-id={tool.id}

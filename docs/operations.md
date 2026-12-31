@@ -568,9 +568,12 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   post-cancel grace window (and stale disconnected runs are swept across restarts); browser dispatch
   timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
 - The browser requests `/api/runs/:id/snapshot` first. A snapshot over 100,000 events, 32 MiB of
-  expanded event JSON or 16 MiB of response JSON returns 413, not truncated evidence. The browser
-  can fall back to detail and paginated history; a sequence gap that persists there is a load error.
-  401/403 never trigger fallback.
+  expanded event JSON, 8 million estimated reducer scan units (list entries and message block
+  sorting), or 16 MiB of response JSON returns 413, not truncated evidence. The browser can fall
+  back to detail and paginated history; a sequence gap that persists there is a load error.
+  401/403 never trigger fallback. The final event may commit before factory state and publication
+  cleanup settle. For a live final event or a still-pending terminal view, the browser refreshes
+  detail up to five times at one-second intervals, then flags any unresolved metadata.
 - Operator reconnect with `resume` replays durable history after the cursor, buffers live
   broadcasts until replay completes, deduplicates overlaps, and closes slow/non-resuming clients
   with 1013 at configured bounds. Closing an operator never aborts Pi. Control-plane restart

@@ -262,8 +262,9 @@ rejected with typed errors.
 
 `tool_update` is a preview, not a stream of deltas to concatenate. The bridge samples per call
 at most once per 500 ms, redacts before tail truncation, and caps the serialized preview at 1,024
-bytes. The UI keeps only the newest. Finalization may clear earlier preview contents but preserves
-sequence positions, the latest preview, `tool_start`, and the authoritative `tool_end` result.
+bytes. The UI keeps only the newest preview per invocation. A reused ID after `tool_end` starts a
+separate invocation. Finalization may clear earlier preview contents but preserves sequence
+positions, the latest preview, `tool_start`, and the authoritative `tool_end` result.
 The retry hash refers to the originally ingested event. Workflow projections always arrive as full
 snapshots over HTTP and WebSocket, even when stored as one-hop patches.
 

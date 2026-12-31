@@ -436,64 +436,34 @@ export class RunStore {
         });
         return;
       }
-      case "tool_start": {
-        const payload = orderedJson(event.payload);
-        const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
-        const updated: UiTool = existing
-          ? { ...existing, name: payload.toolName, args: payload.args }
-          : toolBase(payload.toolCallId, payload.toolName, payload.args, event.timestamp);
-        this.commit({
-          ...base,
-          tools: existing
-            ? this.state.tools.map((tool) => (tool.id === payload.toolCallId ? updated : tool))
-            : [...this.state.tools, updated],
-        });
-        return;
-      }
-      case "tool_update": {
-        const payload = event.payload;
-        const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
-        const updates = [orderedJson(payload.partialResult)];
-        const updated: UiTool = existing
-          ? { ...existing, name: payload.toolName, updates }
-          : { ...toolBase(payload.toolCallId, payload.toolName, null, event.timestamp), updates };
-        this.commit({
-          ...base,
-          tools: existing
-            ? this.state.tools.map((tool) => (tool.id === payload.toolCallId ? updated : tool))
-            : [...this.state.tools, updated],
-        });
-        return;
-      }
+      case "tool_start":
+      case "tool_update":
       case "tool_end": {
-        const payload = orderedJson(event.payload);
-        const existing = this.state.tools.find((tool) => tool.id === payload.toolCallId);
-        const updated: UiTool = existing
-          ? {
-              ...existing,
-              name: payload.toolName,
-              result: payload.result,
-              isError: payload.isError,
-              state: payload.isError ? "error" : "completed",
-              ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
-              endedAt: event.timestamp,
-              ...(payload.isError ? { error: String(payload.result) } : {}),
-            }
-          : {
-              ...toolBase(payload.toolCallId, payload.toolName, null, event.timestamp),
-              result: payload.result,
-              isError: payload.isError,
-              state: payload.isError ? "error" : "completed",
-              ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
-              endedAt: event.timestamp,
-              ...(payload.isError ? { error: String(payload.result) } : {}),
-            };
-        this.commit({
-          ...base,
-          tools: existing
-            ? this.state.tools.map((tool) => (tool.id === payload.toolCallId ? updated : tool))
-            : [...this.state.tools, updated],
-        });
+        const { toolCallId, toolName } = event.payload;
+        // IDs can recur. Only an open invocation can receive updates or a result.
+        const index = this.state.tools.findLastIndex(
+          (tool) => tool.id === toolCallId && tool.state === "running",
+        );
+        const existing = this.state.tools[index];
+        const tool = existing
+          ? { ...existing, name: toolName }
+          : toolBase(toolCallId, toolName, null, event.timestamp);
+        if (event.type === "tool_start") {
+          tool.args = orderedJson(event.payload.args);
+        } else if (event.type === "tool_update") {
+          tool.updates = [orderedJson(event.payload.partialResult)];
+        } else {
+          const { result, isError, durationMs } = event.payload;
+          tool.result = orderedJson(result);
+          tool.isError = isError;
+          tool.state = isError ? "error" : "completed";
+          tool.endedAt = event.timestamp;
+          if (durationMs !== undefined) tool.durationMs = durationMs;
+          if (isError) tool.error = String(result);
+        }
+        const tools = this.state.tools.slice();
+        tools[index < 0 ? tools.length : index] = tool;
+        this.commit({ ...base, tools });
         return;
       }
       case "extension_ui_request": {

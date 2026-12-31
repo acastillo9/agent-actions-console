@@ -66,6 +66,25 @@ const finalEvent: BridgeEventFor<"run_finalized"> = {
   },
 };
 
+function terminalFactoryDetail(factoryState: "active" | "completed"): RunDetailRecord {
+  return makeRunDetail({
+    status: "completed", latestSequence: 1, endedAt: finalEvent.timestamp, result: finalEvent.payload,
+    supervisionPolicy: "factory_v1", factoryState,
+    orchestration: {
+      schemaVersion: 1, startMode: "manual", supervisionPolicy: "factory_v1", policyVersion: 1,
+      bootstrapState: "not_required", bootstrapStartCommandId: null, bootstrapPromptCommandId: null,
+      objectiveHash: null, bootstrapError: null, factoryState, factoryStateReason: null,
+      gates: {
+        bootstrap: "not_required", designApproval: "approved", planApproval: "approved",
+        execution: "completed", review: "completed", verification: "passed", finish: "approved",
+        finishOption: "keep_branch", publication: "not_required",
+      },
+      verificationFailures: [], approvals: [], verificationException: null,
+      createdAt: finalEvent.timestamp, updatedAt: finalEvent.timestamp,
+    },
+  });
+}
+
 function createMockMatchMedia(): MediaQueryList {
   return {
     media: "(prefers-color-scheme: dark)",
@@ -142,6 +161,25 @@ describe("RunDetail polling lifecycle", () => {
     expect(mocks.socketConnect).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["malformed source", "populated zero cursor"])("falls back before rendering a snapshot with %s", async (problem) => {
+    const run = makeRunDetail();
+    const base = `/api/runs/${run.id}`;
+    const invalid = problem === "malformed source"
+      ? { run: { ...run, source: {} }, state: initialState }
+      : { run, state: { ...initialState, extensionTitle: "unexpected stale title" } };
+    mocks.getRun
+      .mockResolvedValueOnce(Response.json({ ...invalid, atSequence: 0 }))
+      .mockResolvedValueOnce(run)
+      .mockResolvedValueOnce(Response.json({
+        runId: run.id, after: 0, events: [], hasMore: false, latestSequence: 0, nextAfter: 0,
+      }));
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(0);
+    expect(mocks.getRun.mock.calls).toEqual([[`${base}/snapshot`], [base], [`${base}/events?after=0&limit=200`]]);
+    expect(screen.getByTestId("run-detail-repo").textContent).toBe("acme/target");
+    expect(mocks.socketConnect).toHaveBeenCalledTimes(1);
+  });
+
   it("refreshes detail when a finalization arrives after hydration", async () => {
     const run = makeRunDetail();
     mocks.getRun.mockResolvedValueOnce(run).mockResolvedValueOnce({
@@ -153,6 +191,35 @@ describe("RunDetail polling lifecycle", () => {
     await advancePolling(2_000);
     expect(mocks.getRun.mock.calls).toEqual([[`/api/runs/${run.id}/snapshot`], [`/api/runs/${run.id}`]]);
     expect(screen.getByTestId("result-status").textContent).toBe("completed");
+  });
+
+  it("refreshes on the final WS event even if polling saw its sequence before reconciliation", async () => {
+    const pending = terminalFactoryDetail("active");
+    mocks.getRun.mockResolvedValueOnce(makeRunDetail())
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(terminalFactoryDetail("completed"));
+    render(<RunDetail runId={pending.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(0);
+    await advancePolling(1_000);
+    expect(screen.getByTestId("orchestration-factory-state").textContent).toBe("active");
+    act(() => mocks.socketOptions.mock.calls[0]?.[0].onEvent(finalEvent));
+    await advancePolling(3_000);
+    expect(screen.getByTestId("orchestration-factory-state").textContent).toBe("completed");
+    expect(mocks.getRun).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops refreshing a terminal snapshot as soon as its delayed factory metadata reconciles", async () => {
+    const store = new RunStore();
+    store.applyEvent(finalEvent);
+    initialState = store.getSnapshot();
+    const pending = terminalFactoryDetail("active");
+    mocks.getRun.mockResolvedValueOnce(pending).mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(terminalFactoryDetail("completed"));
+    render(<RunDetail runId={pending.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(0);
+    await advancePolling(5_000);
+    expect(screen.getByTestId("orchestration-factory-state").textContent).toBe("completed");
+    expect(mocks.getRun).toHaveBeenCalledTimes(3);
   });
 
   it("does not poll during a slow initial request or connect after unmount", async () => {

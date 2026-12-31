@@ -594,6 +594,23 @@ describe("control plane HTTP, auth, and WebSocket relay", () => {
     expect(snapshot.body).toEqual({ error: "SNAPSHOT_TOO_LARGE" });
   });
 
+  it("falls back before high-cardinality tool histories exhaust the reducer work budget", async () => {
+    const ctx = await startServer();
+    const { runId } = await connectRunner(ctx);
+    await ctx.db.pool.query(
+      `INSERT INTO run_events (run_id, sequence, type, timestamp, payload, size_bytes, hash)
+       SELECT $1, n, 'tool_start', '2026-12-30T00:00:00Z',
+              jsonb_build_object('toolCallId',n::text,'toolName','build','args',''), 200, 'fixture'
+       FROM generate_series(1,5000) n`, [runId],
+    );
+    await ctx.db.pool.query("UPDATE runs SET latest_sequence=5000 WHERE id=$1", [runId]);
+    const snapshot = await fetchJson(`${ctx.url}/api/runs/${runId}/snapshot`, {
+      Authorization: `Bearer ${OPERATOR_TOKEN}`,
+    });
+    expect(snapshot.status).toBe(413);
+    expect(snapshot.body).toEqual({ error: "SNAPSHOT_TOO_LARGE" });
+  });
+
   it("excludes buffered overlap already covered by an accepted resume cursor", async () => {
     const ctx = await startServer();
     const runner = await connectRunner(ctx);

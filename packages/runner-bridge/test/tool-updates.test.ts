@@ -64,6 +64,17 @@ describe("LocalRun streaming tool previews", () => {
     expect(String(updates()[1]?.payload.partialResult).endsWith(' tail"}')).toBe(true);
   });
 
+  it("redacts configured quotes, backslashes and newlines in structured tails before truncation", () => {
+    const escaped = 'demo"value\\example\ncanary';
+    const crossing = `prefix\n${"boundary-canary".repeat(150)}`;
+    const { emit, updates } = stream({ DEMO_KEY: escaped, DEMO_SECRET: crossing });
+    emit("update", "joined", { content: [{ text: "p".repeat(13_000) + crossing + " " + escaped + " done" }] });
+    const preview = String(updates()[0]?.payload.partialResult);
+    expect(preview).not.toContain("canary");
+    expect(preview).toContain("[REDACTED] [REDACTED] done");
+    expect(Buffer.byteLength(JSON.stringify(preview))).toBeLessThanOrEqual(1024);
+  });
+
   it("cuts serialized burst update bytes by at least 75% without losing the final result", () => {
     const { run, emit, updates } = stream();
     let output = "";

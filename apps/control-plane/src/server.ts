@@ -56,7 +56,7 @@ import { CommandsRepository } from "./commands/repository.js";
 import { createPool } from "./db/pool.js";
 import { runMigrations, withTransaction } from "./db/migrations.js";
 import { EventsRepository } from "./events/repository.js";
-import { MAX_SNAPSHOT_BYTES, SnapshotError, reduceRunSnapshot } from "./events/snapshot.js";
+import { SnapshotError, reduceRunSnapshot, serializeRunSnapshot } from "./events/snapshot.js";
 import { MetricsRegistry } from "./metrics.js";
 import { Redactor } from "./redaction.js";
 import { OperatorSocketManager } from "./relay/operator-socket.js";
@@ -1330,9 +1330,7 @@ export class ControlPlaneServer {
           return { run: detail, state, atSequence: run.latestSequence };
         });
         if (!snapshot) return reply.code(404).send({ error: "RUN_NOT_FOUND" });
-        const json = JSON.stringify(snapshot);
-        if (Buffer.byteLength(json) > MAX_SNAPSHOT_BYTES) throw new SnapshotError("SNAPSHOT_TOO_LARGE");
-        return reply.type("application/json").send(json);
+        return reply.type("application/json").send(serializeRunSnapshot(snapshot));
       } catch (error) {
         if (!(error instanceof SnapshotError)) throw error;
         return reply.code(error.code === "SNAPSHOT_TOO_LARGE" ? 413 : 409).send({ error: error.code });
