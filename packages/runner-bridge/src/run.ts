@@ -564,6 +564,15 @@ export class LocalRun implements CommandHost {
     this.updateState({ status: "starting", lastError: null });
     let restoreResult: Awaited<ReturnType<typeof restoreCheckpoint>> | null = null;
     try {
+      // Run after registration so a failed check reaches the console, before
+      // restoring a checkpoint, launching Pi or accepting the objective.
+      if (this.config.sandbox) {
+        const signal = AbortSignal.timeout(Math.min(this.config.startupTimeoutMs, 10_000));
+        await this.config.sandbox.preflight(signal).catch((error: unknown) => {
+          this.failureReason = "provider_error";
+          throw error;
+        });
+      }
       if (resume !== null) {
         const context = this.checkpointContext;
         if (

@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type BridgeEvent,
   type BridgeEventFor,
@@ -10,6 +10,7 @@ import {
 import { createBridgeConfig, type BridgeConfig } from "../../src/config.js";
 import { LifecycleController, classifyNormalOutcome } from "../../src/lifecycle.js";
 import { LocalRun } from "../../src/run.js";
+import type { DenialListener } from "../../src/sandbox/proxy.js";
 
 const ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
 const fakePi = join(ROOT, "tests/fixtures/fake-pi.ts");
@@ -36,6 +37,7 @@ interface LifecycleHarness {
 }
 
 function createHarness(options: {
+  sandbox?: BridgeConfig["sandbox"];
   inactivityTimeoutMs?: number;
   settleTimeoutMs?: number;
   cancelSnapshotTimeoutMs?: number;
@@ -68,6 +70,7 @@ function createHarness(options: {
     },
     process.cwd(),
   );
+  config.sandbox = options.sandbox;
 
   const finalized: Array<BridgeEventFor<"run_finalized">> = [];
   const waiters: Array<(event: BridgeEventFor<"run_finalized">) => void> = [];
@@ -254,6 +257,31 @@ describe("runner lifecycle finalization", () => {
       error: "Provider exploded",
     });
     expect(event.payload.artifacts.length).toBeGreaterThan(0);
+  });
+
+  it("reports a DNS preflight failure to the console before Pi can start or accept a prompt", async () => {
+    let report: DenialListener | undefined;
+    const command = vi.fn(() => { throw new Error("unexpected spawn"); });
+    const harness = createHarness({
+      startMode: "automatic", supervisionPolicy: "factory_v1",
+      sandbox: {
+        command, close() {}, onDenied(listener) { report = listener; },
+        async preflight() {
+          report?.("address", "copilot-token: private");
+          throw new Error("Sandbox DNS check failed (copilot-token: private)");
+        },
+      },
+    });
+    await expect(harness.run.start()).rejects.toThrow("Sandbox DNS check failed");
+    expect(command).not.toHaveBeenCalled();
+    expect(harness.run.eventsSnapshot()).toContainEqual(expect.objectContaining({
+      type: "diagnostic", payload: expect.objectContaining({ message: "Sandbox egress denied (address): copilot-token: private" }),
+    }));
+    expect((await harness.waitForFinalized()).payload).toMatchObject({
+      status: "failed", reason: "provider_error", error: "Sandbox DNS check failed (copilot-token: private)",
+    });
+    expect(harness.run.pid).toBeUndefined();
+    expect(harness.finalized).toHaveLength(1);
   });
 
   it("finalizes an unexpected Pi exit as failed and leaves no child process", async () => {

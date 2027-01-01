@@ -309,13 +309,19 @@ flowchart LR
   authority, pins a public IPv4 DNS result for each upstream connection, rejects mixed public and
   special-use answers (including loopback, RFC1918 and link-local `169.254.169.254`), and verifies
   upstream TLS using the original DNS name. IP literals, IPv6, wildcards and redirects are denied.
+  For the fixed Copilot token and model endpoints, the host queries absolute A records through
+  the runner's configured DNS servers. This avoids local host aliases and search suffixes. Each
+  connection requires a fresh all-public result, including when a refreshed token selects a new
+  plan endpoint. The proxy never falls back to a preflight address or another resolution method
+  after an unsafe answer.
   The only authenticated guest operation is a POST matching the selected model, provider route and
   random decoy in the guest's `auth.json`. Copilot OAuth refresh uses a fixed host-only GitHub
   endpoint; an account token can select only a known Copilot API host. Credential-free reads are
   limited to control-plane health checks and explicitly configured registries. The proxy rebuilds
   headers, refuses encoded responses, suppresses upstream error bodies, and removes literal and
   URL-encoded injected credentials across stream chunks. Denial events contain a fixed category
-  only. The authenticated runner relay continues directly from the host.
+  and, for DNS, fixed endpoint and failure labels. They omit IPs, configured hostnames, request
+  data and resolver errors. The authenticated runner relay continues directly from the host.
 - **Test database:** For the verified console repository only, the guest starts an empty PostgreSQL
   cluster under its own `/tmp`, with local peer authentication over a private Unix socket and TCP
   disabled. Tests can administer the cluster. The database process shares the agent's isolation and
@@ -464,7 +470,7 @@ flowchart LR
 | Stolen browser session cookie | HttpOnly SameSite Strict Secure cookie, bounded expiry/rotation, logout revocation, current repo permission re-check bounded cache, Origin/CSRF checks, no tokens in URLs/storage | Production auth/session tests, CSRF/Origin/fixation/expiry/revocation tests, e2e |
 | Stolen runner token / replay | Production rejects static runner tokens; OIDC signature/claims/audience/issuer/expiry/replay; hashed short-lived bound runner sessions; one writer per run; revocation + grace; tokens never logged/persisted/broadcast | Generated-key JWKS OIDC claim substitution tests, replay/expiry/takeover/revocation tests, redaction canaries |
 | Stolen GitHub App credential / broad token | App JWT short-lived; installation token least privilege/cached; fixed workflow/repo/ref/input validation; idempotent dispatch; never expose tokens to browser/logs; secrets from env only | App API fixture tests, invalid repo/fork/workflow/input rejection, dispatch idempotency/correlation/concurrency tests |
-| Stolen model provider credential or unauthorized egress | Host-only credential injection, decoy auth file, isolated network/PID/mounts, exact HTTPS routes, pinned public DNS answers and filtered responses | `tests/static/sandbox-canary.mjs` (real Linux namespaces, `--noproxy`, fake upstreams), `packages/runner-bridge/test/security/egress.test.ts`, static workflow checks |
+| Stolen model provider credential or unauthorized egress | Host-only credential injection, decoy auth file, isolated network/PID/mounts, exact HTTPS routes, pinned public DNS answers and filtered responses | `tests/static/sandbox-canary.mjs` (real Linux namespaces, `--noproxy`, fake upstreams), `packages/runner-bridge/test/security/{egress,upstream}.test.ts`, static workflow checks |
 | Replayed OIDC / attempt takeover | `jti`/hash replay store, exp/nbf/audience/issuer checks, repo ID/owner/run ID/attempt/event/ref/SHA/workflow claims, allowlist, session binding, active writer, mismatch rejection | OIDC fixtures per claim substitution, repository A token registering B, wrong attempt/takeover tests |
 | Cross-run commands/subscriptions | Operator WS run binding checked against repo authorization; events validated against registered run ID; commands run-scoped/deduped; runner registered run ID binding; no cross-run broadcast | Cross-repo denial tests, runner A/B routing tests, WS event mismatch tests |
 | Malicious repository instructions/output/Markdown/paths | Text-only rendering/no raw HTML/remote images/https links; Zod schemas; safe repo-relative paths (traversal/absolute/backslash/NUL/symlink rejection); artifact/checkpoint bounds; agent text cannot authorize; trusted workflow/ref only; untrusted PR code out of scope | XSS/URL/remote-image tests, artifact/symlink/traversal tests, authorization tests, static workflow checks |

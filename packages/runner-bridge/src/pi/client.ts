@@ -97,8 +97,9 @@ export class PiRpcClient {
       maxRecordBytes: options.maxRecordBytes ?? EVENT_LIMITS.maxRecordBytes,
     });
 
-    options.sandbox?.onDenied((code) => {
-      this.emitDiagnostic({ level: "warn", source: "process", message: `Sandbox egress denied (${code})` });
+    options.sandbox?.onDenied((code, detail) => {
+      const message = `Sandbox egress denied (${code})${detail ? `: ${detail}` : ""}`;
+      this.emitDiagnostic({ level: "warn", source: "process", message });
     });
 
     this.process.onRecord((record) => this.handleRecord(record));
