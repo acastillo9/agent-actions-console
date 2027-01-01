@@ -182,7 +182,7 @@ export class FeedbackClient {
     const author = fields(subject.user);
     requireMatch(subject.id === event.subjectId && hasLeadingMention(subject.body, this.feedback.mention) &&
       author.type === "User" && author.id === event.senderId && typeof author.login === "string" &&
-      /^[a-zA-Z0-9-]{1,100}$/.test(author.login));
+      /^[a-zA-Z0-9_-]{1,100}$/.test(author.login));
     // Compare association as data only. Never follow a URL supplied by GitHub.
     const { owner, name } = receipt.repository;
     const association = issue ? subject.issue_url : subject.pull_request_url;

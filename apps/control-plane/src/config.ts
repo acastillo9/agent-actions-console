@@ -650,7 +650,10 @@ function normalizeGitHubFeedback(
     config.sessionSecret, config.operatorToken, config.runnerToken, config.githubOAuth?.clientSecret,
     config.jira?.webhookSecret, config.jira?.serviceAccount.apiToken,
   ];
-  if (webhookSecret.length < 32 || otherSecrets.includes(webhookSecret)) {
+  // Compare decoded bytes so case and padding cannot disguise reuse of a rotation key.
+  const keyBytes = Buffer.from(webhookSecret, /^[0-9a-f]{64}$/i.test(webhookSecret) ? "hex" : "base64");
+  if (webhookSecret.length < 32 || otherSecrets.includes(webhookSecret) ||
+      config.artifactEncryptionKeys.some((key) => key.equals(keyBytes))) {
     throw new ControlPlaneConfigError("GITHUB_PR_WEBHOOK_SECRET must be a dedicated secret of at least 32 characters");
   }
   const mention = input.mention ?? "@agent-actions-console";

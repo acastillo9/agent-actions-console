@@ -76,6 +76,25 @@ it("defaults off and requires exact repository subsets, separate webhook secret,
   assert.equal(redactor.redactText(`${secret} X-Hub-Signature-256: sha256=abcd`), "[REDACTED] X-Hub-Signature-256: [REDACTED]");
 });
 
+it("rejects reuse of current and previous artifact keys as the feedback webhook secret", () => {
+  const current = Buffer.alloc(32, 0xab);
+  const previous = Buffer.alloc(32, 0xcd);
+  const rotating = {
+    ...enabled,
+    ARTIFACT_ENCRYPTION_KEY: current.toString("hex"),
+    ARTIFACT_ENCRYPTION_PREVIOUS_KEYS: previous.toString("base64"),
+  };
+  assert.ok(loadControlPlaneConfigFromEnv(rotating).githubFeedback);
+  for (const key of [current, previous]) {
+    const hex = key.toString("hex");
+    const base64 = key.toString("base64");
+    for (const encoded of [hex, hex.toUpperCase(), base64, base64.slice(0, -1)]) {
+      assert.throws(() => loadControlPlaneConfigFromEnv({ ...rotating, GITHUB_PR_WEBHOOK_SECRET: encoded }),
+        /GITHUB_PR_WEBHOOK_SECRET must be a dedicated secret/);
+    }
+  }
+});
+
 it("authenticates exact raw bytes before parsing; retains only stable bounded metadata", () => {
   const raw = Buffer.from(JSON.stringify(payload, null, 2));
   const signed = headers(raw);
@@ -127,6 +146,17 @@ it("re-fetches PR conversation, inline and submitted reviews, reads only with sc
   assert.equal(request.appId, "100");
   assert.deepEqual(request.repositories, ["repo"]);
   assert.deepEqual(request.permissions, { pull_requests: "read", checks: "read", actions: "read", metadata: "read" });
+}));
+
+it("checks current write permission for a managed GitHub user with an underscore in the login", () => fixture(async (client, fake) => {
+  const managed = { ...user, login: "reviewer_acme" };
+  const mention = { ...comment, user: managed };
+  fake.setFeedbackResponse("org", "repo", "issues/comments/11", mention);
+  fake.setFeedbackResponse("org", "repo", "collaborators/reviewer_acme/permission", { user: managed, permission: "write" });
+  const trigger = event("issue_comment", { sender: managed, comment: mention });
+  assert.match((await client.inspect(receipt, trigger)).objective!, /fix it/);
+  fake.setFeedbackResponse("org", "repo", "collaborators/reviewer_acme/permission", { user: managed, permission: "read" });
+  await assert.rejects(client.inspect(receipt, trigger), { status: 422 });
 }));
 
 it("rejects stale/edited mentions, bots, wrong author, wrong PR and changed permission identity", () => fixture(async (client, fake) => {
