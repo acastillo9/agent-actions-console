@@ -7,10 +7,12 @@ import {
   PUBLICATION_LIMITS,
   publicationBaseBranchName,
   publicationCandidateCanonicalString,
+  publicationDiffBaseSha,
   isProtectedPublicationBranch,
   isProtectedPublicationPath,
   isValidPublicationBranchName,
   normalizePublicationBaseRef,
+  type PrFollowupTarget,
   type PublicationCandidate,
   type PublicationDiffFile,
   type PublicationDiffStatus,
@@ -40,6 +42,7 @@ export interface PublicationCaptureInput {
   repository: PublicationCaptureRepository;
   baseRef: string;
   baseSha: string;
+  followup?: PrFollowupTarget;
   maxBundleBytes?: number;
   maxDiffFiles?: number;
   maxDiffPreviewChars?: number;
@@ -64,6 +67,7 @@ interface GitResult {
   stderr: string;
   bytes: Buffer;
   truncated: boolean;
+  failed: boolean;
 }
 
 function execGit(
@@ -105,6 +109,7 @@ function execGit(
           stderr: err,
           bytes: out,
           truncated,
+          failed: error !== null,
         });
       },
     );
@@ -194,7 +199,7 @@ async function assertCommitPresent(cwd: string, sha: string, label: string): Pro
     allowFailure: true,
     maxBytes: 8_192,
   });
-  if (result.stderr.trim().length > 0 || result.stdout.length > 0) {
+  if (result.failed || result.stderr.trim().length > 0 || result.stdout.length > 0) {
     throw new PublicationCaptureError("candidate_base_invalid", `${label} is not present in the repository`);
   }
 }
@@ -202,6 +207,54 @@ async function assertCommitPresent(cwd: string, sha: string, label: string): Pro
 async function assertValidBranchName(_cwd: string, branch: string): Promise<void> {
   if (!isValidPublicationBranchName(branch)) {
     throw new PublicationCaptureError("candidate_branch_invalid", "Repository branch name is unsafe");
+  }
+}
+
+async function assertAncestor(cwd: string, ancestor: string, head: string): Promise<void> {
+  const result = await execGit(cwd, ["merge-base", "--is-ancestor", ancestor, head], {
+    allowFailure: true, maxBytes: 8_192,
+  });
+  // Git exits 1 with no output for unrelated commits.
+  if (result.failed) {
+    throw new PublicationCaptureError("base_ancestry_failed", "Expected commit is not an ancestor of HEAD");
+  }
+}
+
+/** Attach a SHA checkout once before Pi starts. Never reset a branch or discard work. */
+export async function prepareFollowupBranch(cwd: string, target: PrFollowupTarget): Promise<void> {
+  const { branch, priorHeadSha } = target;
+  const baseBranch = publicationBaseBranchName(target.baseRef);
+  if (branch.startsWith("-") || !isValidPublicationBranchName(branch) || baseBranch === null ||
+      isProtectedPublicationBranch(branch, baseBranch)) {
+    throw new PublicationCaptureError("candidate_branch_invalid", "Invalid follow-up branch");
+  }
+  async function pinnedBranch(): Promise<string> {
+    const status = await execGit(cwd, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+    const entries = status.stdout.split("\0");
+    if (status.truncated || entries.some((entry) => entry && !entry.startsWith("# "))) {
+      throw new PublicationCaptureError("candidate_dirty_tree", "Follow-up checkout must be clean");
+    }
+    if (!entries.includes(`# branch.oid ${priorHeadSha}`)) {
+      throw new PublicationCaptureError("candidate_changed", "Checkout does not match the verified PR head");
+    }
+    return entries.find((entry) => entry.startsWith("# branch.head "))?.slice("# branch.head ".length) ?? "";
+  }
+  const current = await pinnedBranch();
+  if (current === branch) return;
+  if (current !== "(detached)") {
+    throw new PublicationCaptureError("candidate_branch_invalid", "Checkout is attached to another branch");
+  }
+  const existing = await execGit(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], {
+    allowFailure: true,
+  });
+  if (!existing.failed && existing.stdout.trim() !== priorHeadSha) {
+    throw new PublicationCaptureError("candidate_changed", "Existing follow-up branch has moved");
+  }
+  await execGit(cwd, existing.failed
+    ? ["switch", "--no-guess", "-c", branch, priorHeadSha]
+    : ["switch", "--no-guess", branch]);
+  if (await pinnedBranch() !== branch) {
+    throw new PublicationCaptureError("candidate_branch_invalid", "Follow-up checkout did not attach to the PR branch");
   }
 }
 
@@ -421,7 +474,8 @@ export async function capturePublicationCandidate(
   }
   await assertRepositoryRootAndOrigin(input.cwd, repository);
 
-  const baseRef = normalizePublicationBaseRef(input.baseRef);
+  const { followup } = input;
+  const baseRef = followup?.baseRef ?? normalizePublicationBaseRef(input.baseRef);
   const baseBranch = publicationBaseBranchName(input.baseRef);
   if (baseRef === null || baseBranch === null) {
     throw new PublicationCaptureError(
@@ -431,6 +485,14 @@ export async function capturePublicationCandidate(
   }
   const baseSha = validateCommitSha(input.baseSha, "baseSha", "candidate_base_invalid");
   await assertCommitPresent(input.cwd, baseSha, "baseSha");
+  const diffBase = followup?.priorHeadSha ?? baseSha;
+  if (followup) {
+    if (followup.baseRef !== input.baseRef || followup.baseSha !== baseSha) {
+      throw new PublicationCaptureError("candidate_base_invalid", "Follow-up base does not match the receipt");
+    }
+    validateCommitSha(diffBase, "priorHeadSha", "candidate_base_invalid");
+    await assertAncestor(input.cwd, baseSha, diffBase);
+  }
 
   const statusResult = await execGit(
     input.cwd,
@@ -459,7 +521,10 @@ export async function capturePublicationCandidate(
     throw new PublicationCaptureError("candidate_invalid", "Repository has no committed HEAD");
   }
   const validatedHead = validateCommitSha(headSha, "headSha", "candidate_invalid");
-  if (validatedHead === baseSha) {
+  if (followup && branch !== followup.branch) {
+    throw new PublicationCaptureError("candidate_branch_invalid", "Follow-up branch does not match the receipt");
+  }
+  if (validatedHead === diffBase) {
     throw new PublicationCaptureError(
       "candidate_no_changes",
       "Candidate branch has no committed changes relative to the base SHA",
@@ -480,17 +545,7 @@ export async function capturePublicationCandidate(
   }
   const headShaFinal = validatedHead;
 
-  const ancestor = await execGit(
-    input.cwd,
-    ["merge-base", "--is-ancestor", baseSha, headShaFinal],
-    { allowFailure: true, maxBytes: 8_192 },
-  );
-  if (ancestor.stderr.trim().length > 0 || ancestor.bytes.byteLength !== 0 || ancestor.stdout.length !== 0) {
-    throw new PublicationCaptureError(
-      "base_ancestry_failed",
-      "Approved base SHA is not an ancestor of the candidate head",
-    );
-  }
+  await assertAncestor(input.cwd, diffBase, headShaFinal);
 
   const maxCommits = Math.min(
     input.maxCommits ?? PUBLICATION_LIMITS.maxCandidateCommits,
@@ -498,7 +553,7 @@ export async function capturePublicationCandidate(
   );
   const countResult = await execGit(
     input.cwd,
-    ["rev-list", "--count", `${baseSha}..${headShaFinal}`],
+    ["rev-list", "--count", `${diffBase}..${headShaFinal}`],
     { maxBytes: 8_192 },
   );
   const commitCount = Number(countResult.stdout.trim());
@@ -523,7 +578,7 @@ export async function capturePublicationCandidate(
     input.maxTreeEntries ?? PUBLICATION_LIMITS.maxBundleTreeEntries,
     PUBLICATION_LIMITS.maxBundleTreeEntries,
   );
-  const diff = await collectCommittedDiff(input.cwd, baseSha, headShaFinal, {
+  const diff = await collectCommittedDiff(input.cwd, diffBase, headShaFinal, {
     maxFiles,
     maxPreviewChars,
   });
@@ -539,6 +594,7 @@ export async function capturePublicationCandidate(
     repository: { owner: repository.owner, name: repository.name, id: repository.id },
     baseRef,
     baseSha,
+    ...(followup ? { followup } : {}),
     branch,
     headSha: headShaFinal,
     cleanTree,
@@ -587,7 +643,7 @@ export async function createPublicationBundle(input: {
         "create",
         bundlePath,
         `refs/heads/${candidate.branch}`,
-        `^${candidate.baseSha}`,
+        `^${publicationDiffBaseSha(candidate)}`,
       ],
       { timeoutMs: 60_000, maxBytes: 1_048_576 },
     );

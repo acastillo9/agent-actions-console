@@ -18,6 +18,7 @@ import {
   type StartMode,
   type SupervisionPolicy,
   type WorkflowApprovalProjection,
+  type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
 import { sha256Hex } from "../auth/crypto.js";
 import type { AuditRepository } from "../audit.js";
@@ -123,7 +124,7 @@ export class OrchestrationService {
     return {
       supervisionPolicy: record?.supervisionPolicy ?? "legacy",
       policyVersion: record?.policyVersion ?? FACTORY_POLICY_VERSION,
-      verificationException: exception,
+      verificationException: record?.supervisionPolicy === "factory_pr_followup_v1" ? null : exception,
     };
   }
 
@@ -253,9 +254,10 @@ export class OrchestrationService {
       actorLogin: string;
       actorRole: string | null;
     },
-  ): Promise<{ exception: FactoryVerificationException; snapshot: RunOrchestrationSnapshot }> {
+  ): Promise<{ exception: FactoryVerificationException; snapshot: RunOrchestrationSnapshot } | null> {
     const exception = await this.withRunLock(runId, async () => {
-      await this.deps.orchestration.ensure(runId);
+      const record = await this.deps.orchestration.ensure(runId);
+      if (record.supervisionPolicy === "factory_pr_followup_v1") return null;
       const projection = await this.deps.events.latestWorkflowProjection(runId);
       const created = await this.deps.orchestration.createVerificationException({
         runId,
@@ -269,6 +271,7 @@ export class OrchestrationService {
       await this.refreshFactoryStateLocked(runId);
       return created;
     });
+    if (exception === null) return null;
     await this.sendPolicyToRunner(runId).catch(() => false);
     const snapshot = await this.deps.orchestration.snapshot(runId);
     if (!snapshot) throw new Error("Orchestration snapshot missing");
@@ -281,7 +284,7 @@ export class OrchestrationService {
   ): Promise<RunFinalizedPayload> {
     await this.deps.orchestration.ensure(runId);
     const record = await this.deps.orchestration.findByRunId(runId);
-    if (!record || record.supervisionPolicy !== "factory_v1") return payload;
+    if (!record || record.supervisionPolicy === "legacy") return payload;
     const isRecoverableFailure =
       payload.status === "failed" &&
       (payload.reason === "workflow_incomplete" || payload.reason === "publication_failed");
@@ -290,13 +293,7 @@ export class OrchestrationService {
     const approvals = await this.deps.orchestration.listApprovals(runId);
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
-    const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
-      verificationException: exception !== null,
-      durableApprovals: approvals,
-      publication: record.gates.publication,
-    });
+    const baseEvidence = durableFactoryEvidence(record, projection, approvals, exception);
     let publicationGate: FactoryGateState["publication"] =
       baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
     if (baseEvidence.finishOption === "push_pr") {
@@ -309,17 +306,12 @@ export class OrchestrationService {
         publicationGate = "failed";
       }
     }
-    const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
-      verificationException: exception !== null,
-      durableApprovals: approvals,
-      publication: publicationGate,
-    });
+    const evidence = { ...baseEvidence, publication: publicationGate };
     // The runner already evaluated its own events; control-plane validates the
     // durable host-owned policy state (bootstrap, durable approvals, exception,
     // publication receipt).
     const evaluation = evaluateFactoryPolicy(evidence, {
+      supervisionPolicy: record.supervisionPolicy,
       requirePublicationForPushPr: true,
     });
     const receipt = await this.deps.publications?.receiptForRun(runId) ?? null;
@@ -993,7 +985,7 @@ export class OrchestrationService {
               ...(bootstrapPatch.gates ?? {}),
             },
           };
-    if (record.supervisionPolicy !== "factory_v1") {
+    if (record.supervisionPolicy === "legacy") {
       if (
         bootstrapPatch !== null ||
         persisted.factoryState !== "not_applicable" ||
@@ -1012,13 +1004,7 @@ export class OrchestrationService {
     const approvals = await this.deps.orchestration.listApprovals(runId);
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
-    const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
-      verificationException: exception !== null,
-      durableApprovals: approvals,
-      publication: "not_required",
-    });
+    const baseEvidence = durableFactoryEvidence(record, projection, approvals, exception);
     let publicationGate: FactoryGateState["publication"] =
       baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
     if (baseEvidence.finishOption === "push_pr") {
@@ -1031,15 +1017,10 @@ export class OrchestrationService {
         publicationGate = "failed";
       }
     }
-    const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
-      verificationException: exception !== null,
-      durableApprovals: approvals,
-      publication: publicationGate,
-    });
+    const evidence = { ...baseEvidence, publication: publicationGate };
     const evaluation = evaluateFactoryPolicy(evidence, {
-      requirePublicationForPushPr: record.supervisionPolicy === "factory_v1",
+      supervisionPolicy: record.supervisionPolicy,
+      requirePublicationForPushPr: true,
     });
     const bootstrapGate: FactoryGateState["bootstrap"] =
       record.startMode !== "automatic"
@@ -1052,7 +1033,7 @@ export class OrchestrationService {
               ? "skipped_resume"
               : "pending";
     const gates: FactoryGateState = {
-      ...factoryGatesFromEvidence(evidence),
+      ...factoryGatesFromEvidence(evidence, record.supervisionPolicy),
       bootstrap: bootstrapGate,
     };
 
@@ -1093,7 +1074,7 @@ export class OrchestrationService {
         (approval) => approval.status === "pending",
       );
       const pendingDialog = (latestState?.pendingDialogIds.length ?? 0) > 0;
-      const nonFinishReady = missingFactoryPrerequisites(gates).length === 0;
+      const nonFinishReady = missingFactoryPrerequisites(gates, record.supervisionPolicy).length === 0;
       if (pendingApproval) {
         factoryState = "waiting_for_approval";
         reason = "approval_pending";
@@ -1184,11 +1165,43 @@ export class OrchestrationService {
   }
 }
 
+function durableFactoryEvidence(
+  record: OrchestrationRecord,
+  projection: WorkflowProjectionSnapshot | null,
+  approvals: FactoryApprovalRecord[],
+  exception: FactoryVerificationException | null,
+) {
+  // A child needs its own observed operator decision. Neither a projection nor
+  // an agent-reported answer can stand in for the structured finish dialog.
+  const followup = record.supervisionPolicy === "factory_pr_followup_v1";
+  const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
+    startMode: record.startMode,
+    bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+    verificationException: exception !== null,
+    durableApprovals: approvals,
+  });
+  if (followup) {
+    const finish = approvals.filter((entry) => entry.kind === "finish").at(-1);
+    if (
+      !finish?.dialogRequestId || !finish.structuredApprovalId || !finish.actorId || finish.timedOut ||
+      (finish.actorType !== "operator" && finish.actorType !== "dev-token") ||
+      (finish.actorRole !== "approver" && finish.actorRole !== "admin")
+    ) {
+      evidence.finish = "none";
+      evidence.finishOption = null;
+    }
+  }
+  return evidence;
+}
+
 function verifiedReceiptFromRecord(receipt: PublicationReceiptRecord): NonNullable<
   RunFinalizedPayload["publicationReceipt"]
 > {
   return {
     receiptId: receipt.receiptId,
+    ...(receipt.previousReceiptId !== null
+      ? { revision: receipt.revision, previousReceiptId: receipt.previousReceiptId }
+      : {}),
     requestId: receipt.requestId,
     runId: receipt.runId,
     repository: receipt.repository,

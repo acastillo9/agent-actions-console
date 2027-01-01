@@ -1486,6 +1486,18 @@ export class ControlPlaneServer {
           actorLogin: actor.login,
           actorRole: role,
         });
+        if (result === null) {
+          await this.audit.recordBestEffort({
+            actor: { type: actor.type, id: actor.userId, login: actor.login },
+            runId: run.id,
+            action: "verification_exception",
+            target: run.id,
+            result: "denied",
+            details: { reason: "followup_requires_verification", role },
+          });
+          reply.code(409).send({ error: "FOLLOWUP_REQUIRES_VERIFICATION" });
+          return;
+        }
         await this.audit.recordBestEffort({
           actor: { type: actor.type, id: actor.userId, login: actor.login },
           runId: run.id,

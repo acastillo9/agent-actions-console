@@ -113,7 +113,8 @@ export async function openSandbox(
           NODE_EXTRA_CA_CERTS: CERT, SSL_CERT_FILE: CERT, CURL_CA_BUNDLE: CERT, REQUESTS_CA_BUNDLE: CERT,
           GIT_AUTHOR_NAME: "Superpowers Agent", GIT_AUTHOR_EMAIL: "agent@localhost",
           GIT_COMMITTER_NAME: "Superpowers Agent", GIT_COMMITTER_EMAIL: "agent@localhost",
-          RUN_SUPERVISION_POLICY: policy.RUN_SUPERVISION_POLICY === "factory_v1" ? "factory_v1" : "legacy",
+          RUN_SUPERVISION_POLICY: policy.RUN_SUPERVISION_POLICY === "factory_pr_followup_v1"
+            ? "factory_pr_followup_v1" : policy.RUN_SUPERVISION_POLICY === "factory_v1" ? "factory_v1" : "legacy",
           RUN_FINISH_PUBLISH_POLICY: policy.RUN_FINISH_PUBLISH_POLICY === "hosted" ? "hosted" :
             policy.RUN_FINISH_PUBLISH_POLICY === "local_enabled" ? "local_enabled" : "local_disabled",
           RUN_FINISH_PUBLISH_ENABLED: policy.RUN_FINISH_PUBLISH_ENABLED === "true" ? "true" : "false",

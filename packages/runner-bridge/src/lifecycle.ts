@@ -252,9 +252,10 @@ export class LifecycleController {
     | { kind: "failed"; error: string }
   > {
     const pre = evaluateFactoryCompletion(this.run.workflowEvidenceSnapshot(), derivationOptions, {
+      supervisionPolicy: this.supervisionPolicy,
       requirePublicationForPushPr: false,
     });
-    if (pre.finishOption !== "push_pr" || this.supervisionPolicy !== "factory_v1") {
+    if (pre.finishOption !== "push_pr" || this.supervisionPolicy === "legacy") {
       return { kind: "not_required" };
     }
     const deadline = Date.now() + this.publicationWaitTimeoutMs;
@@ -403,7 +404,7 @@ export class LifecycleController {
     this.normalFinalizePromise = (async () => {
       if (this.finalized) return null;
       let outcome = classifyNormalOutcome(this.snapshot, this.settleFailed);
-      if (outcome.status === "completed" && this.supervisionPolicy === "factory_v1") {
+      if (outcome.status === "completed" && this.supervisionPolicy !== "legacy") {
         const derivationOptions = {
           startMode: this.startMode,
           verificationException: this.verificationException !== null,
@@ -412,6 +413,7 @@ export class LifecycleController {
         const includePublication = await this.awaitFactoryPublication(derivationOptions);
         if (includePublication.kind === "failed") {
           const pre = evaluateFactoryCompletion(this.run.workflowEvidenceSnapshot(), derivationOptions, {
+            supervisionPolicy: this.supervisionPolicy,
             requirePublicationForPushPr: false,
           });
           outcome = {
@@ -435,7 +437,7 @@ export class LifecycleController {
           const evaluation = evaluateFactoryCompletion(
             this.run.workflowEvidenceSnapshot(),
             { ...derivationOptions, publication: publicationGate },
-            { requirePublicationForPushPr: true },
+            { supervisionPolicy: this.supervisionPolicy, requirePublicationForPushPr: true },
           );
           if (!evaluation.allowed) {
             outcome = {

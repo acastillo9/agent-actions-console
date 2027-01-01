@@ -9,6 +9,7 @@ import {
   type BridgeEvent,
   type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
+  type PublicationPolicy,
   type RelayErrorCode,
   type RunnerRegistration,
   type RunnerToControlFrame,
@@ -419,6 +420,27 @@ export class RunnerSocketManager {
     }
   }
 
+  private async followupRegistrationPolicy(
+    run: RunRecord,
+    registration: RunnerRegistration,
+    auth: RunnerAuthContext,
+  ): Promise<PublicationPolicy> {
+    const policy = await this.deps.publications?.policyForRun(run.id).catch(() => null);
+    const pin = policy?.followup?.priorHeadSha;
+    if (
+      !policy || !pin ||
+      (registration.controlPlaneRunId !== run.id && auth.kind !== "session") ||
+      run.dispatchRequestId === null || (run.dispatchState !== "pending" && run.dispatchState !== "dispatched") ||
+      registration.startMode !== "automatic" || registration.supervisionPolicy !== "factory_v1" ||
+      registration.sha !== pin || registration.ref !== pin ||
+      !run.model || !this.deps.config.allowedModels.includes(run.model) || registration.model !== run.model ||
+      (registration.thinkingLevel ?? null) !== run.thinkingLevel || registration.executionMode !== run.executionMode
+    ) {
+      throw new RegistrationRejection("INVALID_REGISTRATION", "Registration does not match the pinned follow-up");
+    }
+    return policy;
+  }
+
   private async handleRegister(record: RunnerRecord, registration: RunnerRegistration): Promise<void> {
     const config = this.deps.config;
     if (record.auth.kind === "dev-token") {
@@ -490,6 +512,7 @@ export class RunnerSocketManager {
 
     let run: RunRecord | null = null;
     let wasExisting = false;
+    let publicationPolicy: PublicationPolicy | undefined;
     const controlPlaneRunId = registration.controlPlaneRunId;
     const oidcWorkflowRepository =
       record.auth.kind === "oidc"
@@ -576,6 +599,11 @@ export class RunnerSocketManager {
           "Registration workflowRef does not match pending run",
         );
       }
+      // Validate before a first registration can bind or rewrite the target identity.
+      const followup = run.orchestration?.supervisionPolicy === "factory_pr_followup_v1";
+      if (followup) {
+        publicationPolicy = await this.followupRegistrationPolicy(run, registration, record.auth);
+      }
       const workflowRepository =
         oidcWorkflowRepository ??
         run.workflowRepository ??
@@ -583,7 +611,7 @@ export class RunnerSocketManager {
         registration.repository;
       if (
         record.auth.kind === "oidc" &&
-        (claimRepository(record.auth) !== registrationRepository(registration) ||
+        (followup || claimRepository(record.auth) !== registrationRepository(registration) ||
           record.auth.claims.repositoryId !== registration.repository.id)
       ) {
         const grant = await this.deps.pool.query<{ ok: number }>(
@@ -610,7 +638,7 @@ export class RunnerSocketManager {
         if ((grant.rowCount ?? 0) !== 1) {
           throw new RegistrationRejection(
             "INVALID_REGISTRATION",
-            "Cross-repository runner registration requires an issued checkout grant",
+            "Runner registration requires an issued checkout grant",
           );
         }
       }
@@ -804,7 +832,9 @@ export class RunnerSocketManager {
         "Registration startMode does not match the stored run policy",
       );
     }
-    if (
+    if (orchestrationRecord.supervisionPolicy === "factory_pr_followup_v1") {
+      publicationPolicy ??= await this.followupRegistrationPolicy(run, registration, record.auth);
+    } else if (
       registration.supervisionPolicy !== undefined &&
       registration.supervisionPolicy !== orchestrationRecord.supervisionPolicy
     ) {
@@ -887,6 +917,9 @@ export class RunnerSocketManager {
       };
     }
 
+    if (!finalReplayOnly) {
+      publicationPolicy ??= await this.deps.publications?.policyForRun(run.id);
+    }
     record.setRunId(run.id);
     record.registered = true;
     const registered = this.deps.registry.registerRunner(record);
@@ -990,7 +1023,6 @@ export class RunnerSocketManager {
         .catch(() => undefined);
     }
 
-    const publicationPolicy = await this.deps.publications?.policyForRun(run.id);
     const sent = sendFrame(
       record.socket,
       {

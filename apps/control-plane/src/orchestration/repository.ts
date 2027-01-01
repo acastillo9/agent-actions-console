@@ -10,7 +10,7 @@ import {
   FACTORY_PUBLICATION_STATES,
   FACTORY_POLICY_VERSION,
   START_MODES,
-  SUPERVISION_POLICIES,
+  SupervisionPolicySchema,
   type BootstrapState,
   type FactoryApprovalRecord,
   type FactoryFinishState,
@@ -128,9 +128,7 @@ function mapOrchestrationRow(row: OrchestrationRow): OrchestrationRecord {
   return {
     runId: row.run_id,
     startMode: START_MODES.includes(row.start_mode) ? row.start_mode : "manual",
-    supervisionPolicy: SUPERVISION_POLICIES.includes(row.supervision_policy)
-      ? row.supervision_policy
-      : "legacy",
+    supervisionPolicy: SupervisionPolicySchema.parse(row.supervision_policy),
     policyVersion: row.policy_version,
     bootstrapState: BOOTSTRAP_STATES.includes(row.bootstrap_state)
       ? row.bootstrap_state
@@ -274,7 +272,7 @@ export class OrchestrationRepository {
               ? "pending"
               : "not_required";
     const factoryState: FactoryState =
-      supervisionPolicy !== "factory_v1"
+      supervisionPolicy === "legacy"
         ? "not_applicable"
         : bootstrapState === "failed"
           ? "failed"
@@ -284,7 +282,7 @@ export class OrchestrationRepository {
             ? "bootstrapping"
             : "active";
     const factoryStateReason: string | null =
-      supervisionPolicy !== "factory_v1"
+      supervisionPolicy === "legacy"
         ? null
         : bootstrapState === "failed"
           ? "bootstrap_failed"

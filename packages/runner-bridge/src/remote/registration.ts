@@ -9,7 +9,7 @@ import {
   type ExecutionMode,
   type RunnerRegistration,
   type StartMode,
-  type SupervisionPolicy,
+  type DispatchSupervisionPolicy,
   type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 
@@ -40,7 +40,7 @@ export interface RemoteConfigInput {
   thinkingLevel?: ThinkingLevel;
   executionMode?: ExecutionMode;
   startMode?: StartMode;
-  supervisionPolicy?: SupervisionPolicy;
+  supervisionPolicy?: DispatchSupervisionPolicy;
   inactivityTimeoutMs?: number;
   awaitingHumanTimeoutMs?: number;
   deadlineMs?: number;
@@ -389,7 +389,7 @@ export function createRemoteConfig(
       `RUN_SUPERVISION_POLICY must be one of: ${SUPERVISION_POLICIES.join(", ")}`,
     );
   }
-  const supervisionPolicy = rawSupervisionPolicy as SupervisionPolicy | undefined;
+  const supervisionPolicy = rawSupervisionPolicy as DispatchSupervisionPolicy | undefined;
 
   const controlPlaneRunId = input.controlPlaneRunId ??
     (env.RUN_CONTROL_PLANE_RUN_ID !== undefined && env.RUN_CONTROL_PLANE_RUN_ID !== ""

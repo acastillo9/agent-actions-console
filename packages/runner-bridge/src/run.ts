@@ -34,6 +34,7 @@ import {
   type RunPullRequestRef,
   type RunStatePayload,
   type StreamingMode,
+  type SupervisionPolicy,
   type ThinkingLevel,
   type WorkflowArtifactSnapshot,
   type WorkflowCapabilities,
@@ -120,7 +121,7 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   workflow?: Partial<WorkflowCapabilities>;
   /** Read live factory policy, including any exception granted after Pi started. */
-  factoryPolicy?: () => FactoryPolicyDerivationOptions;
+  factoryPolicy?: () => FactoryPolicyDerivationOptions & { supervisionPolicy?: SupervisionPolicy };
   onShutdownRequested?: () => void;
   /**
    * Optional hook run before LocalRun closes Pi. Remote runners use it to
@@ -318,7 +319,7 @@ export class LocalRun implements CommandHost {
       config: this.config,
       env: {
         ...this.env,
-        RUN_SUPERVISION_POLICY: this.factoryPolicy ? "factory_v1" : "legacy",
+        RUN_SUPERVISION_POLICY: this.factoryPolicy ? this.factoryPolicy().supervisionPolicy ?? "factory_v1" : "legacy",
         RUN_FINISH_PUBLISH_POLICY: policyEnv,
         RUN_FINISH_PUBLISH_ENABLED: finishPublishEnabled ? "true" : "false",
       },
@@ -1567,8 +1568,10 @@ export class LocalRun implements CommandHost {
       this.pendingCompanionCalls.set(toolCallId, companion);
       if (companion.tool === "request_superpowers_approval") {
         if (companion.args.kind === "finish" && this.factoryPolicy) {
-          const evidence = deriveFactoryPolicyEvidence(this.workflowEvidenceSnapshot(), this.factoryPolicy());
-          const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence));
+          const options = this.factoryPolicy();
+          const policy = options.supervisionPolicy;
+          const evidence = deriveFactoryPolicyEvidence(this.workflowEvidenceSnapshot(), options);
+          const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence, policy), policy);
           if (missing.length) {
             companion.missingPrerequisites = missing;
             this.appendDiagnostic("extension", "warn", `Finish approval blocked. Missing: ${missing.join(", ")}.`);

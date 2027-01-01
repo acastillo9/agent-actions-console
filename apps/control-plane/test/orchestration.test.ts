@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -263,7 +263,7 @@ async function createPendingRun(
   ctx: { server: ControlPlaneServer; db: TestDatabase },
   options: {
     startMode: "manual" | "automatic";
-    supervisionPolicy: "legacy" | "factory_v1";
+    supervisionPolicy: "legacy" | "factory_v1" | "factory_pr_followup_v1";
     githubRunId?: number;
     objective?: string;
     resumeFromRunId?: string;
@@ -300,6 +300,86 @@ async function createPendingRun(
 }
 
 describe("automatic factory bootstrap and durable orchestration", () => {
+  it("checks the correlated child before binding and sends its target before bootstrap", async () => {
+    const app = (appId: string) => ({
+      appId, apiBaseUrl: "http://127.0.0.1:1",
+      privateKeyPem: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+        .export({ type: "pkcs8", format: "pem" }).toString(),
+    });
+    const repository = { owner: "acme", name: "target", id: 42 };
+    const ctx = await startServer({
+      allowedRepositories: [repository], allowedModels: ["fake-model"], heartbeatIntervalMs: 5_000,
+      githubApp: app("100"), githubPublisher: app("101"), publishingEnabled: true,
+      artifactEncryptionKey: randomBytes(32).toString("base64"),
+      githubFeedback: { repositories: [repository], webhookSecret: "dedicated-iteration-test-secret-012345" },
+    });
+    const { server } = ctx;
+    const parent = await server.runs.create({ id: randomUUID(), repository, ref: "main", sha: "a".repeat(40) });
+    const base = {
+      repository, runId: parent.id, branch: "feature/demo", baseRef: "refs/heads/main", baseSha: parent.sha,
+      headSha: "b".repeat(40), candidateHash: "a".repeat(64), idempotencyKey: "b".repeat(64),
+    };
+    const request = await server.publications.repo.create({ ...base, state: "verified", publishable: true });
+    const receipt = await server.publications.repo.insertReceipt({
+      ...base, prNumber: 7, prUrl: "https://github.com/acme/target/pull/7", requestId: request.id,
+      verifiedAt: new Date().toISOString(), previousReceiptId: null,
+    });
+    await ctx.db.pool.query("UPDATE runs SET status = 'completed', ended_at = now() WHERE id = $1", [parent.id]);
+    const child = await server.runs.create({
+      id: randomUUID(), repository, ref: receipt.headSha, sha: receipt.headSha, model: "fake-model",
+      executionMode: "inline", objective: "host-built objective", dispatchRequestId: randomUUID(), dispatchState: "dispatched",
+    });
+    await ctx.db.pool.query(
+      `UPDATE runs SET parent_run_id = $2, publication_receipt_id = $3, feedback_trigger = 'manual',
+        feedback_source_key = 'manual-1', feedback_actor_id = '123' WHERE id = $1`,
+      [child.id, parent.id, receipt.receiptId],
+    );
+    await server.orchestrationRepo.ensure(child.id, { startMode: "automatic", supervisionPolicy: "factory_pr_followup_v1" });
+    const transport = registration(child.id, {
+      controlPlaneRunId: child.id, ref: child.ref, sha: child.sha, startMode: "automatic",
+      supervisionPolicy: "factory_v1", objective: "placeholder",
+    });
+    for (const override of [
+      { controlPlaneRunId: undefined }, { sha: parent.sha }, { ref: "main" }, { startMode: "manual" }, { supervisionPolicy: "legacy" },
+      { model: "other" }, { executionMode: "subagent" }, { supervisionPolicy: "factory_pr_followup_v1" },
+    ]) {
+      const ws = await openSocket(ctx.runnerWsUrl, { Authorization: `Bearer ${RUNNER_TOKEN}` });
+      const rejected = new SocketCollector<ControlToRunnerFrame>(ws);
+      rejected.sendJson({ protocolVersion: PROTOCOL_VERSION, type: "runner_register", registration: { ...transport, ...override } });
+      await rejected.waitFor((frame) => frame.type === "runner_error");
+      await rejected.close();
+      expect(await server.runs.findById(child.id)).toMatchObject({ githubRunId: null, sha: receipt.headSha });
+    }
+    const runner = await connectRunner(ctx, transport);
+    cleanups.push(() => runner.close());
+    expect(runner.values[0]).toMatchObject({
+      type: "runner_registered", publicationPolicy: { hosted: true, followup: {
+        parentRunId: parent.id, publicationReceiptId: receipt.receiptId, priorHeadSha: receipt.headSha, branch: base.branch,
+      } },
+    });
+    expect(await runner.waitFor((frame) => frame.type === "runner_policy")).toMatchObject({
+      policy: { supervisionPolicy: "factory_pr_followup_v1" },
+    });
+    expect((await server.runs.findById(child.id))?.objective).toBe("host-built objective");
+    const { followup } = await server.publications.policyForRun(child.id);
+    if (!followup) throw new Error("missing registered target");
+    const candidate = {
+      schemaVersion: 1 as const, runId: child.id, repository, baseRef: base.baseRef, baseSha: base.baseSha,
+      branch: base.branch, headSha: "c".repeat(40), cleanTree: true, protectedPaths: [],
+      diff: {
+        files: [{ path: "fix.txt", status: "A" as const, additions: 1, deletions: 0 }],
+        fileCount: 1, additions: 1, deletions: 0, preview: "fix", previewTruncated: false,
+      },
+      capturedAt: new Date().toISOString(),
+    };
+    for (const invalid of [candidate, { ...candidate, followup: { ...followup, prNumber: 8 } }]) {
+      const { snapshot } = await server.publications.createCandidateForRun(child, { candidate: invalid });
+      expect(snapshot).toMatchObject({ publishable: false, failure: { code: "candidate_invalid" } });
+    }
+    const { snapshot } = await server.publications.createCandidateForRun(child, { candidate: { ...candidate, followup } });
+    expect(snapshot).toMatchObject({ publishable: true, state: "awaiting_approval", candidate: { followup } });
+  });
+
   it("sends start then objective exactly once in order and exposes orchestration state", async () => {
     const ctx = await startServer();
     const runId = await createPendingRun(ctx, {
@@ -1274,6 +1354,7 @@ describe("accepted final outcome acknowledgments", () => {
     ctx: ServerContext,
     runId: string,
     projection: ReturnType<typeof factoryProjection>,
+    ready = false,
   ): Promise<void> {
     const client = await ctx.db.pool.connect();
     try {
@@ -1291,6 +1372,14 @@ describe("accepted final outcome acknowledgments", () => {
         } as never,
         1_000_000,
       );
+      if (ready) {
+        const state = makeEvent(runId, 2, "run_state", {
+          status: "ready", agentActive: false, sessionId: "s1", sessionFile: "/tmp/s1.jsonl",
+          model: "fake-model", cwd: "/tmp/target", queue: { steering: [], followUp: [] },
+          pendingDialogIds: [], lastError: null,
+        });
+        await ctx.server.events.appendInTransaction(client, runId, state, 1_000_000);
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -1374,6 +1463,40 @@ describe("accepted final outcome acknowledgments", () => {
       ...overrides,
     };
   }
+
+  it("skips only design and plan on iterations, not verification, bootstrap or fresh finish", async () => {
+    const ctx = await startServer();
+    const { server } = ctx;
+    for (const [index, supervisionPolicy] of (["factory_pr_followup_v1", "factory_v1"] as const).entries()) {
+      const runId = await createPendingRun(ctx, { startMode: "automatic", supervisionPolicy, githubRunId: 1200 + index });
+      const iteration = supervisionPolicy === "factory_pr_followup_v1";
+      expect(await server.orchestration.snapshot(runId)).toMatchObject({ supervisionPolicy, factoryState: "bootstrapping" });
+      const finish = () => server.orchestration.normalizeFinalizedPayload(runId,
+        localFailurePayload({ status: "completed", reason: "normal_completion", error: null }));
+      expect((await finish()).error).toContain("bootstrap");
+      await server.orchestrationRepo.update(runId, { bootstrapState: "prompt_accepted" });
+      const missing = (await finish()).error;
+      expect(missing).toContain("execution, review, verification, finish");
+      if (iteration) {
+        expect(missing).not.toContain("design_approval");
+        const response = await fetchJson(`${ctx.url}/api/runs/${runId}/verification-exception`, OPERATOR_TOKEN, {
+          method: "POST", body: JSON.stringify({ reason: "skip failing test" }),
+        });
+        expect(response.status).toBe(409);
+        expect(await server.orchestrationRepo.findLatestVerificationException(runId)).toBeNull();
+      } else {
+        expect(missing).toContain("design_approval, plan_approval");
+      }
+      const projection = factoryProjection({ execution: "completed", review: "completed", verification: "passed" });
+      Object.assign(projection.finish, { selectedChoice: "Keep branch (no push)", selectedOption: "keep_branch" });
+      await seedProjection(ctx, runId, projection, true);
+      await server.orchestration.refreshRun(runId);
+      expect((await server.orchestration.snapshot(runId))?.factoryState === "ready_for_finish").toBe(iteration);
+      expect((await finish()).status).toBe("failed");
+      await seedApproval(ctx, runId, { kind: "finish", outcome: "answered", approved: false, selectedChoice: "Keep branch (no push)" });
+      expect((await finish()).status).toBe(iteration ? "completed" : "failed");
+    }
+  });
 
   it("returns the canonical accepted outcome for initial and duplicate final acknowledgments without duplicate terminal effects", async () => {
     const ctx = await startServer();

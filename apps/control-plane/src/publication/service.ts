@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
@@ -36,6 +37,7 @@ import type { AuditRepository } from "../audit.js";
 import type { ControlPlaneConfig } from "../config.js";
 import { withTransaction } from "../db/migrations.js";
 import type { EventsRepository } from "../events/repository.js";
+import { FeedbackRepository } from "../github/repository.js";
 import type { MetricsRegistry } from "../metrics.js";
 import type { OrchestrationRepository } from "../orchestration/repository.js";
 import type { Redactor } from "../redaction.js";
@@ -96,6 +98,7 @@ export type PublicationBindingCheck =
 
 export class PublicationService {
   readonly repo: PublicationRepository;
+  private readonly feedback: FeedbackRepository;
   private readonly now: () => number;
   private readonly publisher: FixedPublisher | null;
   private readonly workerOwner = `publisher-${randomUUID()}`;
@@ -107,6 +110,7 @@ export class PublicationService {
   constructor(private readonly deps: PublicationServiceDeps) {
     this.now = deps.now ?? Date.now;
     this.repo = new PublicationRepository(deps.pool);
+    this.feedback = new FeedbackRepository(deps.pool);
     if (
       deps.config.publishingEnabled &&
       deps.config.githubPublisher !== undefined &&
@@ -151,38 +155,43 @@ export class PublicationService {
 
   async policyForRun(runId: string): Promise<PublicationPolicy> {
     const record = await this.deps.orchestrationRepo.findByRunId(runId);
-    const supervised = record?.supervisionPolicy === "factory_v1";
-    if (!supervised) {
+    if (await this.feedback.isFollowupResume(runId)) {
+      return {
+        hosted: true, publishAvailable: false, completionRequiresPublication: true,
+        reason: "Checkpoint resumes cannot publish PR updates",
+      };
+    }
+    const followup = await this.feedback.targetForRun(runId);
+    if (followup !== null) {
+      const run = await this.deps.runs.findById(runId);
+      if (
+        !run || record?.supervisionPolicy !== "factory_pr_followup_v1" || record.startMode !== "automatic" ||
+        run.ref !== followup.priorHeadSha || run.sha !== followup.priorHeadSha ||
+        run.resumeFromRunId !== null || run.resumeFromCheckpointId !== null ||
+        !this.deps.config.githubFeedback?.repositories.some(({ owner, name, id }) =>
+          owner === run.repositoryOwner && name === run.repositoryName && id === run.repositoryId)
+      ) {
+        throw publicationError("publication_disabled", "Follow-up run is not eligible", false);
+      }
+    }
+    if (!record || record.supervisionPolicy === "legacy") {
       // Legacy/manual runs are not enrolled in hosted secure publication and keep
       // their existing opt-in finish behavior from the runner configuration.
       return {
         hosted: false,
         publishAvailable: false,
         completionRequiresPublication: false,
-        reason: "Hosted publication applies only to supervisionPolicy=factory_v1 runs",
-      };
-    }
-    if (!this.deps.config.publishingEnabled) {
-      return {
-        hosted: true,
-        publishAvailable: false,
-        completionRequiresPublication: true,
-        reason: "Secure publication is disabled on this control plane",
-      };
-    }
-    if (this.publisher === null) {
-      return {
-        hosted: true,
-        publishAvailable: false,
-        completionRequiresPublication: true,
-        reason: "Publisher App or encrypted artifact store is not configured",
+        reason: "Hosted publication applies only to supervised factory runs",
       };
     }
     return {
       hosted: true,
-      publishAvailable: true,
+      publishAvailable: this.enabled,
       completionRequiresPublication: true,
-      reason: null,
+      reason: !this.deps.config.publishingEnabled
+        ? "Secure publication is disabled on this control plane"
+        : this.publisher === null ? "Publisher App or encrypted artifact store is not configured" : null,
+      ...(followup ? { followup } : {}),
     };
   }
 
@@ -255,6 +264,12 @@ export class PublicationService {
             message: "Candidate run/repository identity does not match the registered run",
             retryable: false,
           };
+        } else if (!isDeepStrictEqual(raw.followup, policy.followup)) {
+          failure = {
+            code: "candidate_invalid",
+            message: "Candidate linkage does not match the run's verified PR target",
+            retryable: false,
+          };
         } else {
           const normalizedBaseRef = normalizePublicationBaseRef(raw.baseRef);
           const baseBranch = publicationBaseBranchName(raw.baseRef);
@@ -292,7 +307,8 @@ export class PublicationService {
               message: "Direct publication from a base/protected branch is forbidden",
             });
           }
-          if (normalizedCandidate.headSha === normalizedCandidate.baseSha) {
+          if (normalizedCandidate.headSha === normalizedCandidate.baseSha ||
+              normalizedCandidate.headSha === policy.followup?.priorHeadSha) {
             issues.push({
               code: "candidate_no_changes",
               message: "Candidate has no committed changes relative to the base SHA",
@@ -551,11 +567,11 @@ export class PublicationService {
     db: Queryable = this.deps.pool,
   ): Promise<PublicationFailure | null> {
     const record = await this.deps.orchestrationRepo.snapshot(runId, db);
-    if (record?.supervisionPolicy !== "factory_v1") {
+    if (!record || record.supervisionPolicy === "legacy") {
       return { code: "workflow_incomplete", message: "Factory policy unavailable", retryable: false };
     }
-    // Read fresh evidence even if the dialog was rendered earlier. Only the
-    // control plane's durable decisions can satisfy design and plan approval.
+    // Read fresh evidence even if the dialog was rendered earlier. Only durable
+    // decisions can satisfy design and plan approval on initial factory runs.
     const projection = await this.deps.events.latestWorkflowProjection(runId, db);
     const evidence = deriveFactoryPolicyEvidenceFromProjection(
       projection && { ...projection, approvals: [] },
@@ -566,7 +582,8 @@ export class PublicationService {
         verificationException: record.verificationException !== null,
       },
     );
-    const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence));
+    const policy = record.supervisionPolicy;
+    const missing = missingFactoryPrerequisites(factoryGatesFromEvidence(evidence, policy), policy);
     if (!missing.length) return null;
     return {
       code: "workflow_incomplete",
@@ -630,6 +647,7 @@ export class PublicationService {
     if (
       active === null ||
       active.state !== "awaiting_approval" ||
+      !isDeepStrictEqual(active.candidate?.followup, policy.followup) ||
       !active.publishable ||
       active.candidateHash === null
     ) {
@@ -958,8 +976,8 @@ export class PublicationService {
         return;
       }
       if (
-        run.resumeFromCheckpointId !== null &&
-        record.state === "verified"
+        (run.resumeFromCheckpointId !== null && record.state === "verified") ||
+        await this.feedback.isFollowupResume(run.id, client)
       ) {
         toThrow = publicationError(
           "checkpoint_resume",
@@ -993,10 +1011,11 @@ export class PublicationService {
         toThrow = publicationError("approval_missing", "Publication request has no approved candidate", false);
         return;
       }
-      if (uploadCandidateHash !== record.candidateHash) {
+      const target = await this.feedback.targetForRun(run.id, client);
+      if (uploadCandidateHash !== record.candidateHash || !isDeepStrictEqual(uploadCandidate.followup, target ?? undefined)) {
         const failure: PublicationFailure = {
           code: "candidate_changed",
-          message: "Uploaded candidate no longer matches the approved candidate hash",
+          message: "Uploaded candidate no longer matches the approved candidate or PR target",
           retryable: false,
         };
         if (
@@ -1296,6 +1315,12 @@ export class PublicationService {
     try {
       if (publisher === null || store === null) {
         throw publicationError("publication_not_configured", "Publisher is not configured", false);
+      }
+      // The first-publication path can create a branch and PR. Never enter it
+      // for an iteration, even on recovery or after losing the prior receipt.
+      if (claimed.candidate?.followup || await this.feedback.isFollowupResume(claimed.runId) ||
+          await this.feedback.targetForRun(claimed.runId)) {
+        throw publicationError("publication_disabled", "First publication is forbidden for PR iterations", false);
       }
       // Recheck a queued bundle before first access. An uncertain push or PR
       // creation must still be reconciled against GitHub during recovery.

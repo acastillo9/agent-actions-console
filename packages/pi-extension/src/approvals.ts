@@ -52,7 +52,8 @@ export function parseFinishPublishEnabled(
 export function createApprovalState(env: NodeJS.ProcessEnv = process.env): ApprovalState {
   const publicationPolicy = parseFinishPublishPolicy(env);
   return {
-    factorySupervised: env.RUN_SUPERVISION_POLICY === "factory_v1",
+    factorySupervised: env.RUN_SUPERVISION_POLICY === "factory_v1" ||
+      env.RUN_SUPERVISION_POLICY === "factory_pr_followup_v1",
     finishApproved: false,
     finishSelection: null,
     finishPushPrApproved: false,
