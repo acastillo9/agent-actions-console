@@ -140,12 +140,17 @@ memory. The local loopback bridge uses its normal Pi configuration unless `--san
 3. `proxy.ts` terminates HTTPS CONNECT on the host. It checks both CONNECT authority and HTTP Host,
    matches the provider POST path, model and decoy bearer, and constructs a new HTTPS request.
    `provider.ts` maps the pinned catalog to OpenCode Go or Copilot and handles Copilot token refresh
-   entirely on the host. `upstream.ts` pins a checked public IPv4 address for each connection and
-   verifies TLS against the configured host name. The proxy drops upstream error bodies, redirects
-   and sensitive headers, and filters injected credentials even across streamed response chunks.
+   entirely on the host. For Copilot, `LocalRun.start()` checks DNS after runner registration and
+   before checkpoint restore or Pi startup. This lets the console record a failed check before
+   bootstrap sends a prompt. The check makes no authentication or inference requests.
+   `upstream.ts` queries absolute DNS A records for the fixed Copilot endpoints, validates the
+   entire answer again on each connection, pins one public IPv4 address and verifies TLS against
+   the configured host name. The proxy drops upstream error bodies, redirects and sensitive
+   headers, and filters injected credentials even across streamed response chunks.
 4. The only other routes are unauthenticated health reads at the configured control-plane URL
    and optional registry reads. Denials use the existing `diagnostic` event with a fixed reason,
-   at most once per reason per run. Closing Pi closes the proxy and removes its temporary files.
+   at most once per reason per run. DNS failures include fixed endpoint and failure labels.
+   Closing Pi closes the proxy and removes its temporary files.
 
 See [runner configuration](operations.md#github-actions-workflow) and the
 [trust boundary](threat-model.md#boundary-4-—-bridge-and-pi-on-the-runner) for limits and residual risks.

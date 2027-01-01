@@ -7,7 +7,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { providerFor } from "./provider.js";
-import { EgressDenied, readBounded, requestPublic, type Exchange, type Outbound } from "./upstream.js";
+import { EgressDenied, readBounded, requestPublic, resolvePublic, type DnsDetail, type Exchange, type Outbound } from "./upstream.js";
 
 export interface EgressConfig {
   model?: string;
@@ -17,6 +17,7 @@ export interface EgressConfig {
 }
 
 export type Denial = "destination" | "request" | "address" | "limit" | "upstream";
+export type DenialListener = (code: Denial, detail?: DnsDetail) => void;
 type Route = { hostname: string; port: number } & (
   | { kind: "provider"; provider: ReturnType<typeof providerFor> }
   | { kind: "control"; healthPaths: string[] }
@@ -49,7 +50,7 @@ function routesFor(config: EgressConfig) {
           !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(hostname)) throw new Error();
       seen.add(hostname);
     }
-    return { routes, auth: provider.auth };
+    return { routes, auth: provider.auth, dnsTargets: provider.dnsTargets };
   } catch {
     // URL/JSON parser errors can include portions of their input.
     throw new Error("Invalid sandbox configuration");
@@ -91,7 +92,7 @@ async function outbound(route: Route, req: IncomingMessage, exchange: Exchange, 
     if ((method !== "GET" && method !== "HEAD") || (route.kind === "control" && !route.healthPaths.includes(path))) {
       throw new EgressDenied("request");
     }
-    const call: Outbound = { hostname, port, path, method, headers, signal };
+    const call: Outbound = { endpoint: route.kind, hostname, port, path, method, headers, signal };
     return { call, secrets: [] };
   }
   const { provider } = route;
@@ -115,7 +116,7 @@ async function outbound(route: Route, req: IncomingMessage, exchange: Exchange, 
   }
   const auth = await provider.authorize(exchange, signal);
   const call: Outbound = {
-    hostname: auth.hostname, port, path, method, headers: { ...headers, ...auth.headers }, body, signal,
+    ...auth.target, port, path, method, headers: { ...headers, ...auth.headers }, body, signal,
   };
   return { call, secrets: auth.secrets };
 }
@@ -172,9 +173,20 @@ async function forward(route: Route, req: IncomingMessage, res: ServerResponse, 
 /** A CONNECT is terminated here, never spliced into an opaque TCP tunnel. Each
  * TLS listener is bound to the CONNECT authority for the entire connection. */
 export async function startEgress(
-  dir: string, config: EgressConfig, onDenied: (code: Denial) => void, exchange: Exchange = requestPublic,
+  dir: string, config: EgressConfig, onDenied: DenialListener, exchange: Exchange = requestPublic,
 ) {
-  const { routes, auth } = routesFor(config);
+  const { routes, auth, dnsTargets } = routesFor(config);
+  const preflight = async (signal: AbortSignal) => {
+    for (const target of dnsTargets) {
+      try {
+        await resolvePublic(target, signal);
+      } catch (error) {
+        if (!(error instanceof EgressDenied)) throw new Error("Sandbox DNS check failed");
+        onDenied(error.reason, error.detail);
+        throw error;
+      }
+    }
+  };
   const tls = certificate(dir, routes);
   writeFileSync(join(dir, "auth.json"), auth, { mode: 0o600, flag: "wx" });
   const sockets = new Set<Socket>();
@@ -192,7 +204,7 @@ export async function startEgress(
     const target = createTlsServer({ ...tls, handshakeTimeout: 10_000, requestTimeout: 30_000 }, (req, res) => {
       void forward(route, req, res, exchange).catch((error: unknown) => {
         const code = error instanceof EgressDenied ? error.reason : "upstream";
-        onDenied(code);
+        onDenied(code, error instanceof EgressDenied ? error.detail : undefined);
         if (res.headersSent) res.destroy();
         else res.writeHead(code === "upstream" ? 502 : 403, { connection: "close" }).end();
       });
@@ -223,7 +235,7 @@ export async function startEgress(
     server.listen(socketPath);
     await once(server, "listening");
     chmodSync(socketPath, 0o600);
-    return { close };
+    return { close, preflight };
   } catch (error) {
     close();
     throw error;

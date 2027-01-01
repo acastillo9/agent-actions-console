@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, realpathSync
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.js";
-import { startEgress, type Denial, type EgressConfig } from "./proxy.js";
+import { startEgress, type Denial, type DenialListener, type EgressConfig } from "./proxy.js";
 import type { Exchange } from "./upstream.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -13,7 +13,8 @@ export interface PiSandbox {
   command(args: string[], policy: NodeJS.ProcessEnv): {
     executable: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv;
   };
-  onDenied(listener: (code: Denial) => void): void;
+  preflight(signal: AbortSignal): Promise<void>;
+  onDenied(listener: DenialListener): void;
   close(): void;
 }
 
@@ -90,16 +91,17 @@ export async function openSandbox(
   const dir = mkdtempSync("/tmp/aac-egress-");
   try {
     const flags = mounts(config, dir);
-    let notify: ((code: Denial) => void) | undefined;
+    let notify: DenialListener | undefined;
     const reported = new Set<Denial>();
-    const proxy = await startEgress(dir, options, (code) => {
+    const proxy = await startEgress(dir, options, (code, detail) => {
       if (!reported.has(code)) {
         reported.add(code);
-        notify?.(code);
+        notify?.(code, detail);
       }
     }, exchange);
     let closed = false;
     return {
+      preflight: proxy.preflight,
       onDenied(listener) { notify = listener; },
       command(args, policy) {
         if (closed) throw new Error("Sandbox is closed");
