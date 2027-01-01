@@ -1167,6 +1167,9 @@ export const MIGRATIONS: Migration[] = [
         WHERE publication_receipt_id IS NOT NULL;
       CREATE INDEX runs_feedback_resume_idx ON runs (feedback_resume_receipt_id)
         WHERE feedback_resume_receipt_id IS NOT NULL;
+      CREATE UNIQUE INDEX runs_one_active_feedback_resume_idx ON runs (resume_from_checkpoint_id)
+        WHERE feedback_resume_receipt_id IS NOT NULL AND ended_at IS NULL
+          AND status NOT IN ('completed','failed','cancelled','checkpointed');
       CREATE INDEX runs_resume_source_idx ON runs (resume_from_run_id) WHERE resume_from_run_id IS NOT NULL;
       ALTER TABLE work_items ADD COLUMN prior_publication_ref jsonb;
 
@@ -1188,7 +1191,8 @@ export const MIGRATIONS: Migration[] = [
       CREATE FUNCTION mark_feedback_resume() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         SELECT COALESCE(publication_receipt_id, feedback_resume_receipt_id)
-          INTO NEW.feedback_resume_receipt_id FROM runs WHERE id = NEW.resume_from_run_id;
+          INTO NEW.feedback_resume_receipt_id FROM runs WHERE id = NEW.resume_from_run_id FOR KEY SHARE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Resume source is unavailable'; END IF;
         IF NEW.feedback_resume_receipt_id IS NOT NULL THEN
           PERFORM 1 FROM github_feedback_prs f JOIN publication_receipts p USING (repository_id, pr_number)
             WHERE p.id = NEW.feedback_resume_receipt_id FOR UPDATE OF f;

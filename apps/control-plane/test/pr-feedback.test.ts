@@ -132,6 +132,48 @@ it("admits one concurrent child and blocks replay, live checkpoints and resumes"
   await expect(admit(receipt, "mention", "comment:2")).rejects.toMatchObject({ code: "23505" });
 });
 
+async function pausedFollowup(pool: Pool) {
+  const { initial, finish, admit, runs } = fixture(pool);
+  const receipt = await initial();
+  await finish(receipt.runId);
+  const sourceId = await admit(receipt, "manual");
+  await finish(sourceId, "checkpointed");
+  const checkpointId = randomUUID();
+  await pool.query(
+    `INSERT INTO checkpoints (id, source_run_id, base_sha, head_sha, branch, summary, expires_at)
+     VALUES ($1,$2,$3,$4,$5,'{}',now() + interval '1 day')`,
+    [checkpointId, sourceId, base.baseSha, receipt.headSha, base.branch],
+  );
+  const resume = () => withTransaction(pool, (client) => runs.create({
+    id: randomUUID(), repository, ref: base.baseSha, sha: base.baseSha, status: "queued",
+    resumeFromRunId: sourceId, resumeFromCheckpointId: checkpointId,
+  }, client));
+  return { sourceId, resume, finish, runs };
+}
+
+it("rejects a follow-up resume if retention removes its source after lookup", async ({ onTestFinished }) => {
+  const db = await createTestDatabase();
+  onTestFinished(db.cleanup);
+  const { sourceId, resume, runs } = await pausedFollowup(db.pool);
+  expect(await runs.findById(sourceId)).toMatchObject({ status: "checkpointed" });
+  await db.pool.query("DELETE FROM runs WHERE id = $1", [sourceId]);
+  await expect(resume()).rejects.toThrow("Resume source is unavailable");
+});
+
+it("allows only one active resume transaction per follow-up checkpoint", async ({ onTestFinished }) => {
+  const db = await createTestDatabase();
+  onTestFinished(db.cleanup);
+  const { resume, finish } = await pausedFollowup(db.pool);
+  const race = await Promise.allSettled([resume(), resume()]);
+  const winners = race.filter((result) => result.status === "fulfilled");
+  expect(winners).toHaveLength(1);
+  expect(race.find((result) => result.status === "rejected")?.reason).toMatchObject({
+    code: "23505", constraint: "runs_one_active_feedback_resume_idx",
+  });
+  await finish(winners[0]!.value.id, "failed");
+  await expect(resume()).resolves.toMatchObject({ status: "queued" });
+});
+
 it("never treats an expired predecessor as permission for first publication", async ({ onTestFinished }) => {
   const db = await createTestDatabase();
   onTestFinished(db.cleanup);
