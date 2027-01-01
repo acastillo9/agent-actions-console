@@ -110,6 +110,40 @@ describe("RunWorkspace dashboard layout", () => {
     expect((screen.getByTestId("shutdown-button") as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("explains a blocked finish without offering PR approval and links to the failed checks", () => {
+    const store = new RunStore();
+    const timestamp = "2027-01-01T21:39:19Z";
+    const state = {
+      ...store.getSnapshot(), runId: "run-1", connection: { status: "connected" as const, clients: 1 },
+      run: { ...store.getSnapshot().run, status: "ready" as const },
+      lastSettled: { aborted: false, timestamp },
+      workflowProjection: makeProjection({ currentPhase: "blocked" }),
+    };
+    const orchestration: RunOrchestrationSnapshot = {
+      schemaVersion: 1, startMode: "automatic", supervisionPolicy: "factory_v1", policyVersion: 1,
+      bootstrapState: "prompt_accepted", bootstrapStartCommandId: null, bootstrapPromptCommandId: null,
+      objectiveHash: null, bootstrapError: null, factoryState: "waiting_for_human_input",
+      factoryStateReason: "workflow_incomplete: verification, finish",
+      gates: {
+        bootstrap: "satisfied", designApproval: "approved", planApproval: "approved", execution: "completed",
+        review: "completed", verification: "failed", finish: "none", finishOption: null, publication: "not_required",
+      },
+      verificationFailures: ["pnpm test"], approvals: [], verificationException: null, createdAt: timestamp, updatedAt: timestamp,
+    };
+    const props = { state, store, orchestration, sendCommand: vi.fn(() => true), socketReady: true };
+    const { rerender } = render(<RunWorkspace {...props} />);
+    expect(screen.getByTestId("orchestration-factory-state").textContent).toBe("Blocked — verification failed");
+    expect(screen.getByTestId("shutdown-warning").textContent).toContain("No PR approval is pending");
+    expect(screen.queryByTestId("finish-card")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View verification" }));
+    expect(screen.getByTestId("workflow-tab-verification").getAttribute("aria-selected")).toBe("true");
+    expect(props.sendCommand).not.toHaveBeenCalled();
+    rerender(<RunWorkspace {...props} state={{ ...state, dialogs: [makeDialog({ requestId: "input", status: "pending" })] }} />);
+    expect(screen.queryByText(/No PR approval is pending/)).toBeNull();
+    rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, factoryState: "checkpointed" }} />);
+    expect(screen.queryByTestId("shutdown-warning")).toBeNull();
+  });
+
   it("makes pending approvals dominant, preserves conversation/dialog/composer, and exposes accessible workflow tabs", () => {
     const store = new RunStore();
     const projection = makeProjection({

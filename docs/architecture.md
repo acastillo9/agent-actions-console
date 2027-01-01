@@ -270,10 +270,17 @@ See [runner configuration](operations.md#github-actions-workflow) and the
    reset/clean/stash/delete/overwrite), verify repository identity, protocol/bridge/Pi/Superpowers
    versions, model/execution mode, artifact hashes/sizes, and session JSONL syntax; start Pi with
    the restored session file (`--session`), verify session id, leaf and message count via supported
-   state/entries/messages RPC APIs before prompts, emit `checkpoint_restored`, then deliver at most
-   one optional settled plain-text answer once. In-flight tools/subagents/commands/dialogs are
+   state/entries/messages RPC APIs before prompts, deliver the optional settled plain-text answer
+   at most once and record the result in `checkpoint_restored`. In-flight tools/subagents/commands/dialogs are
    never restored; finish/push/PR side effects are never replayed; prior history stays immutable
    and lineage records ancestor run ids. A live runner process cannot be resumed.
+   Resume inherits the finalized source's supervision policy. The control plane checks availability
+   and competing resumes under the repository dispatch lock. The checkout ref and SHA both identify
+   the checkpoint base commit. For factory runs the host also saves the normalized original target
+   branch as `publicationBaseRef` in the hashed dispatch request, including across repeated resumes.
+   The runner receives this PR target separately in `publicationPolicy.resumeBaseRef`. Candidate
+   capture and bundle recapture use that branch with the pinned commit. A missing trusted branch
+   disables hosted publication while leaving restore available.
 8. **Deadlines/timeouts/finalization:** Remote config enforces a deadline below GitHub's six-hour
    limit (default 325 minutes with the 330-minute workflow timeout reserve), inactivity timeout
    (default 30 minutes), and a separate awaiting-human timeout (default 30 minutes) attached to
@@ -497,7 +504,8 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
 ## Factory bootstrap and supervision policy (Plan 1)
 
 - **Dispatch/domain contracts:** `POST /api/runs` accepts optional strict `startMode`
-  (`manual` default, `automatic`) and `supervisionPolicy` (`legacy` default, `factory_v1`). They
+  (`manual` default, `automatic`) and `supervisionPolicy` (`legacy` default for new work,
+  `factory_v1`; resumes must match the source). They
   are separate from future Jira/source identity (not accepted from browser input), included in the
   dispatch request hash/idempotency and fixed workflow inputs (`start_mode`, `supervision_policy`),
   and echoed in runner registration. Resume dispatch never bootstraps or replays the original
@@ -554,7 +562,8 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
 - **Companion/UI:** companion context instructions carry factory_v1 expectations across compaction
   without auto-approval or autonomous continuation prompts; idle factory runs with unmet gates
   surface `waiting_for_human_input`/`waiting_for_approval`/`ready_for_finish` host states. The
-  dashboard shows a separate text-only `OrchestrationCard` plus additive list metadata, never
+  dashboard uses the host reason and verification state to distinguish failed checks from
+  pending approvals and ordinary input dialogs. It shows a text-only `OrchestrationCard` plus additive list metadata, never
   conflated with the phase stepper; `NewRun` offers manual/legacy defaults with admin-selectable
   automatic/factory_v1 while server validation remains authoritative.
 
@@ -618,7 +627,12 @@ flowchart LR
   base/arbitrary remote), same-head retry, `remote_conflict` on different head, fixed redacted PR
   template, exact PR reuse/create conflict handling, uncertain create/query recovery, independent
   GET verification, and immutable receipt persistence. Worker claims durable states with PostgreSQL
-  leases/attempts so crash/restart/runner disconnect recover without duplicate branch/PR. Receipt
+  leases/attempts so crash/restart/runner disconnect recover without duplicate branch/PR.
+  Transactions locking both rows acquire the run before the publication request. Workers check
+  lease ownership before transitions and recheck the run before GitHub writes. After the final
+  write attempt or a `runner_unreachable` timeout, recovery can only look up and verify an existing
+  matching PR or record a failure. An interrupted read-only check can be claimed again after lease
+  expiry without increasing the write budget. A late receipt leaves a failed run's outcome intact. Receipt
   interface for Plans 3/4 is `publication_receipts` / `run.publication.receipt` with repository,
   base/head/branch, candidate hash, idempotency key, PR number/HTTPS URL/state, verification source/
   timestamp; reported workflow PR evidence is never treated as verified.

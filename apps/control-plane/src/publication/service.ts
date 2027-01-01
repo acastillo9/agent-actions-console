@@ -7,6 +7,7 @@ import {
   PublicationFailureSchema,
   PublicationRunnerFailureSchema,
   deriveFactoryPolicyEvidenceFromProjection,
+  factoryBootstrapEvidence,
   factoryGatesFromEvidence,
   inferFinishOptionIdFromChoice,
   isProtectedPublicationBranch,
@@ -30,7 +31,7 @@ import {
   type RunPullRequestRef,
   type WorkflowProjectionSnapshot,
 } from "@agent-actions-console/protocol";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { EncryptedArtifactStore } from "../artifacts/store.js";
 import type { AuditRepository } from "../audit.js";
 import type { ControlPlaneConfig } from "../config.js";
@@ -48,6 +49,7 @@ import {
   PublicationRepository,
   toPublicationSnapshot,
   type PublicationArtifactRecord,
+  type PublicationClaim,
   type PublicationReceiptRecord,
   type PublicationRequestRecord,
 } from "./repository.js";
@@ -62,6 +64,24 @@ function candidateHashOf(candidate: PublicationCandidate): string {
 
 function isoNow(now: () => number): string {
   return new Date(now()).toISOString();
+}
+
+/** Lock runs before publication_requests. A stopped Pi can still be waiting on
+ * publication. After an offline timeout only recording independent evidence is safe. */
+async function lockRunForPublication(
+  client: PoolClient,
+  runId: string,
+  step: "candidate" | "bundle" | "write" | "receipt",
+): Promise<void> {
+  const locked = await client.query(
+    `SELECT id FROM runs WHERE id = $1 AND cancel_requested_at IS NULL AND (
+       (ended_at IS NULL AND result IS NULL AND status NOT IN ('failed','cancelled','checkpointed')
+         AND (status <> 'completed' OR $2::text IN ('write','receipt')))
+       OR ($2 = 'receipt' AND status = 'failed' AND result->>'reason' = 'runner_unreachable')
+     ) FOR UPDATE`,
+    [runId, step],
+  );
+  if (!locked.rowCount) throw publicationError("run_not_active", "Run is not active");
 }
 
 function redactFailure(
@@ -102,7 +122,7 @@ export class PublicationService {
   private drainPromise: Promise<void> | null = null;
   private closing = false;
   private onRunChanged: ((runId: string) => void | Promise<void>) | null = null;
-  private readonly activeJobs = new Set<Promise<void>>();
+  private readonly activeJobs = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: PublicationServiceDeps) {
     this.now = deps.now ?? Date.now;
@@ -150,9 +170,8 @@ export class PublicationService {
   }
 
   async policyForRun(runId: string): Promise<PublicationPolicy> {
-    const record = await this.deps.orchestrationRepo.findByRunId(runId);
-    const supervised = record?.supervisionPolicy === "factory_v1";
-    if (!supervised) {
+    const run = await this.deps.runs.findById(runId);
+    if (run?.orchestration?.supervisionPolicy !== "factory_v1") {
       // Legacy/manual runs are not enrolled in hosted secure publication and keep
       // their existing opt-in finish behavior from the runner configuration.
       return {
@@ -178,11 +197,21 @@ export class PublicationService {
         reason: "Publisher App or encrypted artifact store is not configured",
       };
     }
+    const baseRef = await this.deps.runs.publicationBaseRef(run);
+    if (!baseRef) {
+      return {
+        hosted: true,
+        publishAvailable: false,
+        completionRequiresPublication: true,
+        reason: "No trusted target branch is available for publication",
+      };
+    }
     return {
       hosted: true,
       publishAvailable: true,
       completionRequiresPublication: true,
       reason: null,
+      ...(run.resumeFromCheckpointId !== null ? { resumeBaseRef: baseRef } : {}),
     };
   }
 
@@ -256,7 +285,7 @@ export class PublicationService {
             retryable: false,
           };
         } else {
-          const normalizedBaseRef = normalizePublicationBaseRef(raw.baseRef);
+          const expectedBaseRef = policy.resumeBaseRef ?? normalizePublicationBaseRef(run.ref);
           const baseBranch = publicationBaseBranchName(raw.baseRef);
           const computedProtected = raw.diff.files
             .map((file) => file.path)
@@ -275,10 +304,16 @@ export class PublicationService {
           candidate = normalizedCandidate;
           protectedPaths = computedProtected;
           candidateHash = candidateHashOf(normalizedCandidate);
-          if (normalizedBaseRef === null || baseBranch === null) {
+          if (baseBranch === null || raw.baseRef !== expectedBaseRef) {
             issues.push({
               code: "candidate_base_ref_invalid",
-              message: "Publication requires a branch base ref",
+              message: "Candidate base branch does not match the registered publication target",
+            });
+          }
+          if (raw.baseSha !== run.sha) {
+            issues.push({
+              code: "candidate_base_invalid",
+              message: "Candidate base commit does not match the registered checkout",
             });
           }
           if (!isValidPublicationBranchName(normalizedCandidate.branch)) {
@@ -356,23 +391,11 @@ export class PublicationService {
         ? null
         : submission.toolCallId.slice(0, 256);
     let idempotentExisting: PublicationRequestRecord | null = null;
+    let superseded: PublicationRequestRecord | null = null;
     let createdId: string | null = null;
     try {
       await withTransaction(this.deps.pool, async (client) => {
-        const runLock = await client.query<{
-          ended_at: Date | string | null;
-          result: unknown;
-          status: string;
-        }>("SELECT ended_at, result, status FROM runs WHERE id = $1 FOR UPDATE", [run.id]);
-        const lockedRun = runLock.rows[0];
-        if (
-          !lockedRun ||
-          lockedRun.ended_at !== null ||
-          lockedRun.result !== null ||
-          ["completed", "failed", "cancelled", "checkpointed"].includes(lockedRun.status)
-        ) {
-          throw publicationError("run_not_active", "Run is not active", false);
-        }
+        await lockRunForPublication(client, run.id, "candidate");
         const existing = await this.repo.lockActiveByRunId(client, run.id);
         if (existing !== null) {
           if (
@@ -404,7 +427,7 @@ export class PublicationService {
                 : "Candidate was superseded by a newer finish request",
             retryable: true,
           };
-          const updatedExisting = await this.repo.update(
+          superseded = await this.repo.update(
             existing.id,
             {
               state: existing.state === "approved" ? "failed" : "cancelled",
@@ -425,9 +448,6 @@ export class PublicationService {
             },
             client,
           );
-          if (updatedExisting !== null) {
-            await this.sendRunnerUpdate(updatedExisting);
-          }
         }
         const id = randomUUID();
         const idempotencyKey = hashHex(
@@ -530,6 +550,8 @@ export class PublicationService {
       }
       throw error;
     }
+    // Runner notification performs separate reads and must observe committed state.
+    if (superseded !== null) await this.sendRunnerUpdate(superseded);
     const existingOutcome = idempotentExisting as PublicationRequestRecord | null;
     if (existingOutcome !== null) {
       const snapshot = await this.repo.snapshotForRequest(existingOutcome.id);
@@ -560,8 +582,7 @@ export class PublicationService {
     const evidence = deriveFactoryPolicyEvidenceFromProjection(
       projection && { ...projection, approvals: [] },
       {
-        startMode: record.startMode,
-        bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+        ...factoryBootstrapEvidence(record),
         durableApprovals: record.approvals,
         verificationException: record.verificationException !== null,
       },
@@ -935,6 +956,7 @@ export class PublicationService {
     let result: { snapshot: PublicationSnapshot; idempotent: boolean } | null = null;
     let updatedRecord: PublicationRequestRecord | null = null;
     await withTransaction(this.deps.pool, async (client) => {
+      await lockRunForPublication(client, run.id, "bundle");
       const record = await this.repo.lockById(client, requestId);
       if (record === null) {
         toThrow = publicationError("bundle_invalid", "Publication request was not found", false);
@@ -942,19 +964,6 @@ export class PublicationService {
       }
       if (record.runId !== run.id) {
         toThrow = publicationError("bundle_conflict", "Publication request belongs to another run", false);
-        return;
-      }
-      const runCheck = await client.query<{ ended_at: Date | string | null; status: string }>(
-        "SELECT ended_at, status FROM runs WHERE id = $1",
-        [run.id],
-      );
-      const runRow = runCheck.rows[0];
-      if (
-        !runRow ||
-        runRow.ended_at !== null ||
-        ["completed", "failed", "cancelled", "checkpointed"].includes(runRow.status)
-      ) {
-        toThrow = publicationError("run_not_active", "Run is not active", false);
         return;
       }
       if (
@@ -1242,6 +1251,7 @@ export class PublicationService {
                 now: isoNow(this.now),
                 leaseExpiresAt: new Date(this.now() + this.deps.config.publisherLeaseMs).toISOString(),
                 maxAttempts: this.deps.config.publisherMaxAttempts,
+                inProgressIds: [...this.activeJobs.keys()],
               },
               client,
             ),
@@ -1250,14 +1260,14 @@ export class PublicationService {
           const job = this.processClaimed(claimed)
             .catch(() => undefined)
             .finally(() => {
-              this.activeJobs.delete(job);
+              this.activeJobs.delete(claimed.record.id);
             });
-          this.activeJobs.add(job);
+          this.activeJobs.set(claimed.record.id, job);
         }
         if (this.activeJobs.size === 0) break;
-        await Promise.race([...this.activeJobs]);
+        await Promise.race(this.activeJobs.values());
         if (this.closing) {
-          await Promise.allSettled([...this.activeJobs]);
+          await Promise.allSettled(this.activeJobs.values());
           break;
         }
       }
@@ -1268,20 +1278,23 @@ export class PublicationService {
   }
 
   private async transitionWithLease(
-    recordId: string,
+    record: PublicationRequestRecord,
     expected: PublicationState[],
     patch: Parameters<PublicationRepository["update"]>[1],
+    beforeWrite = false,
   ): Promise<PublicationRequestRecord> {
     const updated = await withTransaction(this.deps.pool, async (client) => {
-      const current = await this.repo.lockById(client, recordId);
-      if (current === null || !expected.includes(current.state)) {
+      if (beforeWrite) await lockRunForPublication(client, record.runId, "write");
+      const current = await this.repo.lockById(client, record.id);
+      if (current === null || current.leaseOwner !== this.workerOwner || current.runId !== record.runId ||
+          current.candidateHash !== record.candidateHash || !expected.includes(current.state)) {
         throw publicationError(
           "candidate_superseded",
           "Publication state changed concurrently or was cancelled",
           false,
         );
       }
-      return this.repo.update(recordId, patch, client);
+      return this.repo.update(record.id, patch, client);
     });
     if (updated === null) {
       throw publicationError("internal_error", "Publication transition returned no row");
@@ -1289,13 +1302,23 @@ export class PublicationService {
     return updated;
   }
 
-  private async processClaimed(claimed: PublicationRequestRecord): Promise<void> {
+  private async processClaimed({ record: claimed, mode }: PublicationClaim): Promise<void> {
     const startedAt = this.now();
     const publisher = this.publisher;
     const store = this.deps.artifactStore;
+    const recoveryOnly = mode === "read_only";
     try {
+      if (mode === "inactive") {
+        await this.revokeActiveForNonApproval(claimed.runId, "run_not_active", "Run is no longer active");
+        return;
+      }
       if (publisher === null || store === null) {
         throw publicationError("publication_not_configured", "Publisher is not configured", false);
+      }
+      if (recoveryOnly && (claimed.state === "uploading" || !claimed.publishable ||
+          !claimed.approvalRecordId || !claimed.approvalConsumedAt || !claimed.candidate ||
+          claimed.candidateHash !== candidateHashOf(claimed.candidate))) {
+        throw publicationError("lease_expired", "Read-only recovery requires a previously approved publication attempt");
       }
       // Recheck a queued bundle before first access. An uncertain push or PR
       // creation must still be reconciled against GitHub during recovery.
@@ -1305,27 +1328,40 @@ export class PublicationService {
       }
       const access = await publisher.resolveRepositoryAccess(claimed);
       let record = claimed;
-      if (record.state === "uploading" || record.state === "publishing") {
+      const beforeWrite = async (operation: "push" | "create_pr"): Promise<void> => {
+        if (recoveryOnly) throw publicationError("lease_expired", "Publication recovery is read-only");
+        record = await this.transitionWithLease(
+          record,
+          operation === "push" ? ["uploading", "publishing", "pushed"] : ["pushed"],
+          {
+            state: operation === "push" ? "publishing" : "pushed",
+            failure: null,
+            leaseOwner: this.workerOwner,
+            leaseExpiresAt: new Date(this.now() + this.deps.config.publisherLeaseMs).toISOString(),
+          },
+          true,
+        );
+      };
+      if (recoveryOnly && record.state !== "pr_created") {
+        // No Git push or PR creation is permitted after the last writer's lease.
+        const head = await publisher.queryRemoteBranchForRequest(record, access.token);
+        const existing = head && head === record.headSha ? await publisher.findExistingPullRequest(record) : null;
+        if (!existing) {
+          throw publicationError("lease_expired", "Read-only recovery found no matching open pull request");
+        }
+        record = await this.transitionWithLease(record, ["publishing", "pushed"], {
+          state: "pr_created", prNumber: existing.number, prUrl: existing.url, failure: null,
+          leaseOwner: this.workerOwner,
+          leaseExpiresAt: new Date(this.now() + this.deps.config.publisherLeaseMs).toISOString(),
+        });
+      }
+      if (!recoveryOnly && (record.state === "uploading" || record.state === "publishing")) {
         const artifact = await this.repo.findArtifact(record.id, "candidate.bundle");
         if (artifact === null) {
           throw publicationError("bundle_missing", "Publication bundle artifact is missing", false);
         }
-        const onBeforePush = async (): Promise<void> => {
-          record = await this.transitionWithLease(
-            record.id,
-            ["uploading", "publishing", "pushed"],
-            {
-              state: "publishing",
-              failure: null,
-              leaseOwner: this.workerOwner,
-              leaseExpiresAt: new Date(
-                this.now() + this.deps.config.publisherLeaseMs,
-              ).toISOString(),
-            },
-          );
-        };
-        await publisher.validateAndPush(record, artifact, access.token, { onBeforePush });
-        record = await this.transitionWithLease(record.id, ["publishing"], {
+        await publisher.validateAndPush(record, artifact, access.token, { onBeforePush: () => beforeWrite("push") });
+        record = await this.transitionWithLease(record, ["publishing"], {
           state: "pushed",
           failure: null,
           leaseOwner: this.workerOwner,
@@ -1350,7 +1386,7 @@ export class PublicationService {
           this.deps.metrics.inc("publication_pushes_total");
         }
       }
-      if (record.state === "pushed") {
+      if (!recoveryOnly && record.state === "pushed") {
         const candidate = record.candidate;
         if (candidate === null) {
           throw publicationError("candidate_invalid", "Publication request has no approved candidate");
@@ -1361,15 +1397,8 @@ export class PublicationService {
           if (artifact === null) {
             throw publicationError("bundle_missing", "Publication bundle artifact is missing", false);
           }
-          const onBeforePush = async (): Promise<void> => {
-            record = await this.transitionWithLease(
-              record.id,
-              ["uploading", "publishing", "pushed"],
-              { state: "publishing", failure: null },
-            );
-          };
-          await publisher.validateAndPush(record, artifact, access.token, { onBeforePush });
-          record = await this.transitionWithLease(record.id, ["publishing"], {
+          await publisher.validateAndPush(record, artifact, access.token, { onBeforePush: () => beforeWrite("push") });
+          record = await this.transitionWithLease(record, ["publishing"], {
             state: "pushed",
             failure: null,
             leaseOwner: this.workerOwner,
@@ -1386,8 +1415,8 @@ export class PublicationService {
             false,
           );
         }
-        const prResult = await publisher.findOrCreatePullRequest(record, access.token);
-        record = await this.transitionWithLease(record.id, ["pushed"], {
+        const prResult = await publisher.findOrCreatePullRequest(record, () => beforeWrite("create_pr"));
+        record = await this.transitionWithLease(record, ["pushed"], {
           state: "pr_created",
           prNumber: prResult.pr.number,
           prUrl: prResult.pr.url,
@@ -1427,8 +1456,10 @@ export class PublicationService {
         const verifiedAt = isoNow(this.now);
         let persisted: PublicationRequestRecord | null = null;
         await withTransaction(this.deps.pool, async (client) => {
+          await lockRunForPublication(client, record.runId, "receipt");
           const locked = await this.repo.lockById(client, record.id);
-          if (locked === null || locked.state !== "pr_created") {
+          if (locked === null || locked.state !== "pr_created" || locked.leaseOwner !== this.workerOwner ||
+              locked.prNumber !== verified.number || locked.candidateHash !== record.candidateHash) {
             throw publicationError(
               "candidate_superseded",
               "Publication request changed before verification could be persisted",
@@ -1475,7 +1506,7 @@ export class PublicationService {
             receiptId: receipt.receiptId,
           };
           await client.query(
-            "UPDATE runs SET pull_request = $2::jsonb, updated_at = now() WHERE id = $1",
+            "UPDATE runs SET pull_request = $2::jsonb, updated_at = now() WHERE id = $1 AND ended_at IS NULL",
             [locked.runId, JSON.stringify(pullRequest)],
           );
           await this.deps.audit.record(
@@ -1505,66 +1536,38 @@ export class PublicationService {
         }
       }
     } catch (error) {
-      const current = await this.repo.findById(claimed.id).catch(() => null);
-      if (
-        current === null ||
-        current.state === "verified" ||
-        current.state === "failed" ||
-        current.state === "cancelled"
-      ) {
-        await this.repo.releaseLease(claimed.id, this.workerOwner).catch(() => undefined);
-        return;
-      }
       const failure = redactFailure(this.deps.redactor, toPublicationFailure(error));
-      const attempts = current.publisherAttempts;
-      const canRetry = failure.retryable && attempts < this.deps.config.publisherMaxAttempts;
+      const attempts = claimed.publisherAttempts;
+      const canRetry = mode === "publish" && failure.retryable && attempts < this.deps.config.publisherMaxAttempts;
+      // Persist the disposition and release the lease together. If persistence
+      // fails the expired lease can be recovered, including after the last write.
+      const updated = await this.transitionWithLease(
+        claimed,
+        ["uploading", "publishing", "pushed", "pr_created"],
+        {
+          ...(canRetry ? {} : { state: "failed" }),
+          failure: recoveryOnly ? { ...failure, retryable: false } : failure,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+      ).catch(() => null);
+      if (!updated) return;
       if (canRetry) {
-        const updated = await this.repo
-          .update(claimed.id, {
-            failure,
-            leaseOwner: null,
-            leaseExpiresAt: null,
-          })
-          .catch(() => null);
         this.deps.metrics.inc("publication_retries_total");
-        const retryOutcome = updated as PublicationRequestRecord | null;
-        if (retryOutcome !== null) {
-          await this.sendRunnerUpdate(retryOutcome);
-          this.notifyRunChanged(retryOutcome.runId);
-        }
       } else {
-        const updated = await this.repo
-          .update(claimed.id, {
-            state: "failed",
-            failure,
-            leaseOwner: null,
-            leaseExpiresAt: null,
-          })
-          .catch(() => null);
         this.deps.metrics.inc("publication_failures_total");
-        if (updated !== null) {
-          await this.deps.audit.recordBestEffort({
-            actor: { type: "system", login: "publisher" },
-            runId: updated.runId,
-            action: "publication_failed",
-            target: updated.id,
-            result: "failure",
-            details: {
-              requestId: updated.id,
-              code: failure.code,
-              retryable: failure.retryable,
-              attempts,
-            },
-          });
-          const failedOutcome = updated as PublicationRequestRecord | null;
-          if (failedOutcome !== null) {
-            await this.sendRunnerUpdate(failedOutcome);
-            this.notifyRunChanged(failedOutcome.runId);
-          }
-        }
+        await this.deps.audit.recordBestEffort({
+          actor: { type: "system", login: "publisher" },
+          runId: updated.runId,
+          action: "publication_failed",
+          target: updated.id,
+          result: "failure",
+          details: { requestId: updated.id, code: failure.code, retryable: updated.failure?.retryable, attempts, recoveryOnly },
+        });
       }
+      await this.sendRunnerUpdate(updated);
+      this.notifyRunChanged(updated.runId);
     } finally {
-      await this.repo.releaseLease(claimed.id, this.workerOwner).catch(() => undefined);
       this.deps.metrics.observeDuration("publication_publish_ms", this.now() - startedAt);
     }
   }

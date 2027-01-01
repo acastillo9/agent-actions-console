@@ -6,6 +6,7 @@ import type {
   RunOrchestrationSnapshot,
 } from "@agent-actions-console/protocol";
 import { CopyButton } from "./CopyButton";
+import { factoryStatusLabel } from "./factoryStatus";
 import {
   AlertTriangle,
   CheckCircle,
@@ -157,7 +158,7 @@ export function OrchestrationCard({ orchestration }: OrchestrationCardProps): Re
             data-testid="orchestration-factory-state"
             data-state={orchestration.factoryState}
           >
-            {orchestration.factoryState}
+            {factoryStatusLabel(orchestration.factoryState, orchestration.factoryStateReason, gates.verification)}
           </span>
         </div>
 

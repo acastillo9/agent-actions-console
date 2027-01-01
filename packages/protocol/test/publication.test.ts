@@ -3,6 +3,7 @@ import {
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
   PublicationCandidateSchema,
+  PublicationPolicySchema,
   RunnerPublicationUpdateSchema,
   buildPublicationPrTemplate,
   evaluateFactoryPolicy,
@@ -43,6 +44,16 @@ function candidate(overrides: Partial<PublicationCandidate> = {}): PublicationCa
 }
 
 describe("secure publication protocol contracts", () => {
+  it("allows a canonical, host-selected PR base on resume separately from the checkout SHA", () => {
+    const policy = { hosted: true, publishAvailable: true, completionRequiresPublication: true, reason: null };
+    expect(PublicationPolicySchema.parse(policy)).toEqual(policy);
+    expect(PublicationPolicySchema.parse({ ...policy, resumeBaseRef: "refs/heads/release/v1" }))
+      .toMatchObject({ resumeBaseRef: "refs/heads/release/v1" });
+    for (const resumeBaseRef of ["develop", "refs/tags/v1", "a".repeat(40), "refs/heads/../bad", "refs/heads/", "refs/heads/main "]) {
+      expect(PublicationPolicySchema.safeParse({ ...policy, resumeBaseRef }).success).toBe(false);
+    }
+  });
+
   it("validates bounded candidate contracts and canonical hash inputs", () => {
     const parsed = PublicationCandidateSchema.safeParse(candidate());
     expect(parsed.success).toBe(true);

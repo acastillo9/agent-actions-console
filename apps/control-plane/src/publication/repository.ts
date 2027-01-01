@@ -62,6 +62,11 @@ export interface PublicationRequestRecord {
   updatedAt: string;
 }
 
+export interface PublicationClaim {
+  record: PublicationRequestRecord;
+  mode: "publish" | "read_only" | "inactive";
+}
+
 export interface PublicationArtifactRecord {
   publicationRequestId: string;
   name: "candidate.bundle";
@@ -649,35 +654,46 @@ export class PublicationRepository {
       now: string;
       leaseExpiresAt: string;
       maxAttempts: number;
+      inProgressIds?: string[];
       states?: readonly PublicationState[];
     },
-    queryable: Queryable = this.pool,
-  ): Promise<PublicationRequestRecord | null> {
+    client: PoolClient,
+  ): Promise<PublicationClaim | null> {
     const states = options.states ?? ["uploading", "publishing", "pushed", "pr_created"];
-    const result = await queryable.query<PublicationRow>(
-      `SELECT * FROM publication_requests
-       WHERE status = ANY($1::text[])
-         AND publisher_attempts < $2
-         AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
-       ORDER BY updated_at ASC, created_at ASC
+    // Lock only the request here. The worker locks the run first when it
+    // rechecks eligibility before a push, PR creation or receipt commit.
+    const result = await client.query<{ id: string; mode: PublicationClaim["mode"] }>(
+      `SELECT p.id, CASE
+         WHEN r.cancel_requested_at IS NOT NULL THEN 'inactive'
+         WHEN r.status = 'failed' AND r.result->>'reason' = 'runner_unreachable' THEN 'read_only'
+         WHEN r.ended_at IS NOT NULL OR r.result IS NOT NULL OR r.status IN ('failed','cancelled','checkpointed') THEN 'inactive'
+         WHEN p.publisher_attempts >= $4 THEN 'read_only'
+         ELSE 'publish' END AS mode
+       FROM publication_requests p JOIN runs r ON r.id = p.run_id
+       WHERE p.status = ANY($1::text[])
+         AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= $2::timestamptz)
+         AND p.id <> ALL($3::uuid[])
+       ORDER BY p.updated_at ASC, p.created_at ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED`,
-      [[...states], options.maxAttempts, options.now],
+       FOR UPDATE OF p SKIP LOCKED`,
+      [[...states], options.now, options.inProgressIds ?? [], options.maxAttempts],
     );
     const row = result.rows[0];
     if (!row) return null;
-    const updated = await queryable.query<PublicationRow>(
+    // The last writer may have stopped after GitHub accepted a request. Lease
+    // the read-only check again if interrupted, without granting another write.
+    const updated = await client.query<PublicationRow>(
       `UPDATE publication_requests SET
          lease_owner = $2,
          lease_expires_at = $3::timestamptz,
-         publisher_attempts = publisher_attempts + 1,
+         publisher_attempts = publisher_attempts + $4,
          updated_at = now()
        WHERE id = $1
        RETURNING *`,
-      [row.id, owner, options.leaseExpiresAt],
+      [row.id, owner, options.leaseExpiresAt, row.mode === "publish" ? 1 : 0],
     );
     const next = updated.rows[0];
-    return next ? mapRow(next) : null;
+    return next ? { record: mapRow(next), mode: row.mode } : null;
   }
 
   async releaseLease(

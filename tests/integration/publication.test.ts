@@ -155,7 +155,7 @@ async function createIntegrationHarness(): Promise<PublicationIntegrationHarness
 
 function createRunner(
   harness: PublicationIntegrationHarness,
-  input: { controlPlaneRunId: string; githubRunId: number; objective: string },
+  input: { controlPlaneRunId: string; githubRunId: number; objective: string; ref?: string; resume?: boolean },
 ): RemoteRunner {
   const bridgeConfig = createBridgeConfig(
     {
@@ -181,13 +181,13 @@ function createRunner(
       repositoryId: 42,
       githubRunId: input.githubRunId,
       githubRunAttempt: 1,
-      ref: "main",
+      ref: input.ref ?? (input.resume ? harness.baseSha : "main"),
       sha: harness.baseSha,
       target: harness.targetDir,
       objective: input.objective,
       model: "fake-model",
       executionMode: "inline",
-      startMode: "automatic",
+      startMode: input.resume ? "manual" : "automatic",
       supervisionPolicy: "factory_v1",
       artifactDir: harness.artifactDir,
       inactivityTimeoutMs: 0,
@@ -215,7 +215,7 @@ function createRunner(
 
 async function dispatchFactoryRun(
   harness: PublicationIntegrationHarness,
-  input: { objective: string; idempotencyKey: string },
+  input: { objective: string; idempotencyKey: string; targetRef?: string },
 ): Promise<string> {
   const response = await fetchJson<{ run: { id: string } }>(
     `${harness.server.url}/api/runs`,
@@ -228,7 +228,7 @@ async function dispatchFactoryRun(
       },
       body: JSON.stringify({
         repository: "acme/target",
-        targetRef: "main",
+        targetRef: input.targetRef ?? "main",
         objective: input.objective,
         model: "fake-model",
         executionMode: "inline",
@@ -447,6 +447,101 @@ async function waitForPublication(
 }
 
 describe("secure hosted GitHub PR publication end-to-end", () => {
+  it("restores a blocked factory checkpoint at its pinned SHA and publishes to the original branch only after fresh approvals", async () => {
+    const harness = await createIntegrationHarness();
+    const objective = "factory:bad-verification factory:no-finish";
+    const targetRef = "refs/heads/release/1";
+    git(harness.bareRemote, ["update-ref", targetRef, harness.baseSha]);
+    const sourceId = await dispatchFactoryRun(harness, { objective, targetRef, idempotencyKey: "checkpoint-source" });
+    const source = await connectOperator(harness, sourceId);
+    await attachApprovalResponder(harness, source, sourceId, { finishChoice: "push_pr" });
+    const original = createRunner(harness, { controlPlaneRunId: sourceId, githubRunId: 9010, objective, ref: targetRef });
+    original.start();
+    await source.waitFor((event) => event.type === "agent_settled", 20_000);
+    await waitForCondition(async () => {
+      const snapshot = await harness.server.orchestrationRepo.snapshot(sourceId);
+      return snapshot?.factoryState === "waiting_for_human_input" && snapshot.gates.verification === "failed";
+    }, 5_000, "idle verification failure");
+    const summary = await fetchJson<{ runs: unknown[] }>(`${harness.server.url}/api/runs`, {
+      headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` },
+    });
+    expect(summary.body.runs).toContainEqual(expect.objectContaining({
+      id: sourceId, verificationState: "failed", factoryStateReason: "workflow_incomplete: verification, finish",
+    }));
+    expect(await harness.server.publications.snapshotForRun(sourceId)).toBeNull();
+    source.send({ type: "checkpoint" }, nextCommandId("checkpoint"));
+    expect(await source.waitFor((event) => event.type === "run_finalized", 20_000)).toMatchObject({
+      payload: { status: "checkpointed" },
+    });
+    expect((await original.stopped).exitCode).toBe(0);
+
+    const resume = (key: string, overrides: Record<string, unknown> = {}) =>
+      fetchJson<{ run: { id: string }; dispatch: { idempotentReplay: boolean } }>(`${harness.server.url}/api/runs`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}`, "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({ repository: "acme/target", resumeFromRunId: sourceId, ...overrides }),
+      });
+    expect((await resume("downgrade", { supervisionPolicy: "legacy" })).status).toBe(400);
+    expect((await resume("redirect", { targetRef: "main" })).status).toBe(400);
+    expect((await resume("spoof-base", { publicationBaseRef: "refs/heads/other" })).status).toBe(400);
+    const attempts = await Promise.all(["resume-a", "resume-b"].map(async (key) => ({ key, response: await resume(key) })));
+    expect(attempts.map(({ response }) => response.status).sort()).toEqual([202, 409]);
+    const { key, response } = attempts.find(({ response }) => response.status === 202)!;
+    const runId = response.body.run.id;
+    expect(response.body.run).toMatchObject({
+      ref: harness.baseSha, sha: harness.baseSha,
+      orchestration: {
+        supervisionPolicy: "factory_v1", bootstrapState: "skipped_resume", approvals: [], verificationException: null,
+      },
+    });
+    expect((await resume(key, { supervisionPolicy: "factory_v1" })).body)
+      .toMatchObject({ run: { id: runId }, dispatch: { idempotentReplay: true } });
+    expect(harness.github.dispatchRequests).toHaveLength(2);
+    expect(harness.github.dispatchRequests[1]?.inputs).toMatchObject({
+      target_ref: harness.baseSha, start_mode: "manual", supervision_policy: "factory_v1", resume_from_run_id: sourceId,
+    });
+
+    // Reject a moving checkout ref before binding the GitHub attempt or exposing the checkpoint.
+    const wrongRef = createRunner(harness, { controlPlaneRunId: runId, githubRunId: 9020, objective, ref: targetRef, resume: true });
+    wrongRef.start();
+    expect((await wrongRef.stopped).exitCode).toBe(1);
+    expect((await harness.server.runs.findById(runId))?.githubRunId).toBeNull();
+
+    // The fresh checkout has no copy of feature/demo. Only the encrypted Git bundle contains it.
+    const targetDir = join(harness.tempDir, "restore");
+    git(harness.tempDir, ["clone", "--quiet", "--no-checkout", harness.bareRemote, targetDir]);
+    git(targetDir, ["remote", "set-url", "origin", "https://github.com/acme/target.git"]);
+    git(targetDir, ["checkout", "--quiet", "--detach", harness.baseSha]);
+    const operator = await connectOperator(harness, runId);
+    const runner = createRunner({
+      ...harness, targetDir, sessionDir: join(harness.tempDir, "new-sessions"), artifactDir: join(harness.tempDir, "new-artifacts"),
+    }, { controlPlaneRunId: runId, githubRunId: 9011, objective, resume: true });
+    runner.start();
+    await waitForCondition(() => runner.currentRunId === runId, 10_000, "resume registration");
+    operator.send({ type: "start" }, nextCommandId("start"));
+    await operator.waitFor((event) => event.type === "checkpoint_restored", 15_000);
+    expect(git(targetDir, ["rev-parse", "HEAD"])).toBe(harness.headSha);
+    expect(await harness.server.orchestrationRepo.snapshot(runId)).toMatchObject({
+      approvals: [], gates: { bootstrap: "skipped_resume", designApproval: "none", planApproval: "none", finish: "none", verification: "none" },
+    });
+    expect(operator.events.some((event) => event.type === "message_completed" && event.payload.role === "user")).toBe(false);
+    expect(await harness.server.publications.snapshotForRun(runId)).toBeNull();
+    expect(harness.github.pullCreateRequests).toHaveLength(0);
+    await attachApprovalResponder(harness, operator, runId, { finishChoice: "push_pr" });
+    operator.send({ type: "prompt", message: "factory:push" }, nextCommandId("continue"));
+    await operator.waitFor((event) => event.type === "agent_settled", 20_000);
+    expect(await waitForPublication(harness, runId, "verified")).toMatchObject({
+      receipt: { runId, baseRef: targetRef, baseSha: harness.baseSha, branch: "feature/demo", headSha: harness.headSha },
+    });
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
+      payload: { status: "completed", finishOption: "push_pr", publicationReceipt: { prNumber: 1 } },
+    });
+    expect((await runner.stopped).exitCode).toBe(0);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
+    expect((await harness.server.runs.findById(sourceId))?.status).toBe("checkpointed");
+  }, 105_000);
+
   it("blocks a premature finish before candidate capture, then publishes once after the missing execution report", async () => {
     const harness = await createIntegrationHarness();
     const objective = "factory:active-execution";
