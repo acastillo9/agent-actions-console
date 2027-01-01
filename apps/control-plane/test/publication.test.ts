@@ -1461,7 +1461,74 @@ describe("verified PR updates", () => {
     expect(h.github.pullCreateRequests).toHaveLength(0);
   });
 
-  it.each(["deleted", "human", "fork", "closed", "closed after push", "unstarted", "publishing", "lost receipt", "lost approval"])(
+  it("blocks a queued PR update as soon as cancellation is recorded, before publication cleanup", async () => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    await h.approve();
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await uploadBundle(h, h.snapshot);
+    await h.server.runs.markCancelRequested(h.runId);
+    paused.mockRestore();
+    await service.drain();
+
+    expect(git(h.bareRemote, ["rev-parse", `refs/heads/${h.prior.branch}`])).toBe(h.prior.headSha);
+    expect(await service.receiptForRun(h.runId)).toBeNull();
+    expect(await service.receiptForRun(h.prior.runId)).toEqual(h.prior);
+    expect(await service.repo.feedbackInitiator(h.runId)).toBeNull();
+    await expect(service.policyForRun(h.runId)).rejects.toMatchObject({ code: "publication_disabled" });
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it.each(["approved", "rewound"])("reconciles a lost push acknowledgement without a second write: %s head", async (head) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const publisher = service["publisher"]!;
+    const ref = `refs/heads/${h.prior.branch}`;
+    const runGit = publisher["runGit"].bind(publisher);
+    let pushes = 0;
+    publisher["runGit"] = async (ctx, args, options) => {
+      const result = await runGit(ctx, args, options);
+      if (args[0] !== "push") return result;
+      pushes += 1;
+      if (pushes !== 1 || !result.ok) return result;
+      // Receive-pack committed. Drop only the acknowledgement to the publisher.
+      return { ...result, ok: false, code: null, stdout: "", stderr: "(timeout)" };
+    };
+    const claim = service.repo.claimNext.bind(service.repo);
+    let recovering = false;
+    vi.spyOn(service.repo, "claimNext").mockImplementation(async (owner, options, db) => {
+      const record = await claim(owner, options, db);
+      if (record?.state === "publishing" && record.failure?.retryable) {
+        recovering = true;
+        if (head === "rewound") git(h.bareRemote, ["update-ref", ref, h.prior.headSha]);
+      }
+      return record;
+    });
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    await service.drain();
+    expect(recovering).toBe(true);
+    expect(pushes).toBe(1);
+    const result = await service.snapshotForRun(h.runId);
+    if (head === "approved") {
+      expect(result).toMatchObject({
+        state: "verified",
+        receipt: {
+          revision: 2, previousReceiptId: h.prior.receiptId, prNumber: h.prior.prNumber, headSha: h.candidate.headSha,
+        },
+      });
+      expect(h.pr.head.sha).toBe(h.candidate.headSha);
+    } else {
+      expect(result).toMatchObject({ state: "failed", receipt: null, failure: { code: "remote_head_advanced" } });
+    }
+    expect(git(h.bareRemote, ["rev-parse", ref])).toBe(head === "approved" ? h.candidate.headSha : h.prior.headSha);
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it.each([
+    "deleted", "human", "concurrent exact", "fork", "closed", "closed after push", "unstarted",
+    "publishing", "pushed", "pr_created", "lost receipt", "lost approval",
+  ])(
     "guards the remote and recovers only an approved push: %s", async (scenario) => {
       const h = await iterationHarness();
       const approval = await h.approve();
@@ -1470,7 +1537,7 @@ describe("verified PR updates", () => {
       await uploadBundle(h, h.snapshot);
       const ref = `refs/heads/${h.prior.branch}`;
       let expected: string | null = h.prior.headSha;
-      if (scenario === "deleted" || scenario === "human" || scenario === "closed after push") {
+      if (["deleted", "human", "concurrent exact", "closed after push"].includes(scenario)) {
         // Move the branch after the last ls-remote, before receive-pack advertises refs,
         // or close the PR after pushing but before independent GET verification.
         const update = service.repo.update.bind(service.repo);
@@ -1479,6 +1546,7 @@ describe("verified PR updates", () => {
           if (patch.state === "publishing") {
             if (scenario === "deleted") git(h.bareRemote, ["update-ref", "-d", ref]);
             if (scenario === "human") git(h.bareRemote, ["update-ref", ref, h.baseSha]);
+            if (scenario === "concurrent exact") git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
           }
           if (scenario === "closed after push" && patch.state === "pushed") h.pr.state = "closed";
           return result;
@@ -1491,16 +1559,20 @@ describe("verified PR updates", () => {
       else {
         expected = h.candidate.headSha;
         git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
-        if (scenario === "publishing") await service.repo.update(h.snapshot.requestId, { state: "publishing" });
+        if (scenario === "publishing" || scenario === "pushed" || scenario === "pr_created") {
+          await service.repo.update(h.snapshot.requestId, { state: scenario });
+        }
       }
       paused.mockRestore();
       await service.drain();
       const result = await service.snapshotForRun(h.runId);
-      if (scenario === "publishing") {
+      if (["publishing", "pushed", "pr_created"].includes(scenario)) {
         expect(result).toMatchObject({ state: "verified", receipt: { revision: 2, previousReceiptId: h.prior.receiptId } });
       } else {
         expect(result).toMatchObject({ state: "failed", receipt: null });
-        if (["deleted", "human", "unstarted"].includes(scenario)) expect(result?.failure?.code).toBe("remote_head_advanced");
+        if (["deleted", "human", "concurrent exact", "unstarted"].includes(scenario)) {
+          expect(result?.failure?.code).toBe("remote_head_advanced");
+        }
       }
       expect(git(h.bareRemote, ["for-each-ref", "--format=%(objectname)", ref])).toBe(expected ?? "");
       expect(h.github.pullCreateRequests).toHaveLength(0);

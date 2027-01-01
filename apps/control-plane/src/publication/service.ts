@@ -169,7 +169,8 @@ export class PublicationService {
     if (followup !== null) {
       const run = await this.deps.runs.findById(runId, db);
       if (
-        !run || record?.supervisionPolicy !== "factory_pr_followup_v1" || record.startMode !== "automatic" ||
+        !run || run.cancelRequestedAt !== null ||
+        record?.supervisionPolicy !== "factory_pr_followup_v1" || record.startMode !== "automatic" ||
         run.ref !== followup.priorHeadSha || run.sha !== followup.priorHeadSha ||
         run.resumeFromRunId !== null || run.resumeFromCheckpointId !== null ||
         !this.deps.config.githubFeedback?.repositories.some(({ owner, name, id }) =>

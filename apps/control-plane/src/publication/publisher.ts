@@ -800,9 +800,18 @@ export class FixedPublisher {
     const push = await this.runGit(guarded, [
       "push", "--porcelain", remoteUrl, `refs/aac/candidate:${ref}`,
     ], { cwd: ctx.gitDir });
+    // A definitive refusal is not an uncertain write, even if someone else
+    // advanced the ref to our candidate. Check it before a fallible remote read.
+    if (push.stderr.includes("AAC_UNEXPECTED_REF") || /^=\t/m.test(push.stdout) ||
+        /^!\t[^\t\n]+\t\[(?:remote )?rejected\]/m.test(push.stdout)) {
+      throw remoteHeadAdvanced();
+    }
     const after = await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, ctx.token);
     if (push.ok && after === candidate.headSha && push.stdout.includes(` \trefs/aac/candidate:${ref}\t`)) return;
-    if (push.ok || after !== priorHeadSha || push.stderr.includes("AAC_UNEXPECTED_REF")) throw remoteHeadAdvanced();
+    if (!push.ok && after === candidate.headSha) {
+      throw publicationError("push_failed", "Push acknowledgement lost; recheck the approved head", true);
+    }
+    if (push.ok || after !== priorHeadSha) throw remoteHeadAdvanced();
     throw publicationError("push_failed", "Guarded fast-forward failed", true);
   }
 
@@ -824,7 +833,12 @@ export class FixedPublisher {
       if (target) {
         const existing = await this.queryRemoteBranch(ctx, remoteUrl, target.branch, token);
         const recovering = record.state === "publishing" && existing === record.headSha;
-        if (!existing || (!recovering && existing !== target.priorHeadSha)) throw remoteHeadAdvanced();
+        // After an uncertain push a bounded retry is read-only. Even a rewind
+        // to the prior head cannot authorize another write.
+        const reconcileOnly = record.state === "publishing" && record.failure !== null;
+        if (!existing || (!recovering && (reconcileOnly || existing !== target.priorHeadSha))) {
+          throw remoteHeadAdvanced();
+        }
         let candidate: PublicationCandidate;
         try {
           candidate = await this.validateBundleContents(ctx, record, artifact, token);

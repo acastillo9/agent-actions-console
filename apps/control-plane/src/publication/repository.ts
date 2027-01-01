@@ -837,7 +837,8 @@ export class PublicationRepository {
   async feedbackInitiator(runId: string, db: Queryable = this.pool): Promise<string | null> {
     const { rows } = await db.query<{ feedback_actor_id: string | null }>(
       `SELECT feedback_actor_id FROM runs WHERE id = $1 AND parent_run_id IS NOT NULL
-         AND ended_at IS NULL AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
+         AND cancel_requested_at IS NULL AND ended_at IS NULL
+         AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
       [runId],
     );
     return rows[0]?.feedback_actor_id ?? null;
