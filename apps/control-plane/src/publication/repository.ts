@@ -72,6 +72,8 @@ export interface PublicationArtifactRecord {
 }
 
 export interface PublicationReceiptRecord extends VerifiedPublicationReceipt {
+  revision: number;
+  previousReceiptId: string | null;
   createdAt: string;
 }
 
@@ -124,6 +126,8 @@ interface ArtifactRow {
 }
 
 interface ReceiptRow {
+  revision: number;
+  previous_receipt_id: string | null;
   id: string;
   publication_request_id: string;
   run_id: string;
@@ -231,6 +235,8 @@ function mapArtifactRow(row: ArtifactRow): PublicationArtifactRecord {
 function mapReceiptRow(row: ReceiptRow): PublicationReceiptRecord {
   return {
     receiptId: row.id,
+    revision: row.revision,
+    previousReceiptId: row.previous_receipt_id,
     requestId: row.publication_request_id,
     runId: row.run_id,
     repository: {
@@ -314,6 +320,8 @@ export function toPublicationSnapshot(
         ? null
         : {
             receiptId: receipt.receiptId,
+            revision: receipt.revision,
+            previousReceiptId: receipt.previousReceiptId,
             requestId: receipt.requestId,
             runId: receipt.runId,
             repository: receipt.repository,
@@ -749,6 +757,7 @@ export class PublicationRepository {
       prNumber: number;
       prUrl: string;
       verifiedAt: string;
+      previousReceiptId?: string | null;
     },
     queryable: Queryable = this.pool,
   ): Promise<PublicationReceiptRecord> {
@@ -756,8 +765,8 @@ export class PublicationRepository {
       `INSERT INTO publication_receipts
          (id, publication_request_id, run_id, repository_owner, repository_name, repository_id,
           base_ref, base_sha, branch, head_sha, candidate_hash, idempotency_key,
-          pr_number, pr_url, pr_state, verification_source, verified_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'open','github_api',$15::timestamptz)
+          pr_number, pr_url, pr_state, verification_source, verified_at, previous_receipt_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'open','github_api',$15::timestamptz,$16)
        RETURNING *`,
       [
         input.id ?? randomUUID(),
@@ -775,6 +784,7 @@ export class PublicationRepository {
         input.prNumber,
         input.prUrl,
         input.verifiedAt,
+        input.previousReceiptId ?? null,
       ],
     );
     const row = result.rows[0];
@@ -800,7 +810,7 @@ export class PublicationRepository {
   ): Promise<PublicationReceiptRecord | null> {
     const result = await queryable.query<ReceiptRow>(
       `SELECT * FROM publication_receipts WHERE run_id = $1
-       ORDER BY verified_at DESC, id DESC LIMIT 1`,
+       ORDER BY revision DESC, verified_at DESC, id DESC LIMIT 1`,
       [runId],
     );
     const row = result.rows[0];
@@ -813,8 +823,11 @@ export class PublicationRepository {
     queryable: Queryable = this.pool,
   ): Promise<PublicationReceiptRecord | null> {
     const result = await queryable.query<ReceiptRow>(
-      `SELECT * FROM publication_receipts
-       WHERE repository_id = $1 AND pr_number = $2`,
+      `SELECT p.* FROM publication_receipts p
+       JOIN github_feedback_prs f ON f.repository_id = p.repository_id AND f.pr_number = p.pr_number
+         AND f.latest_receipt_id = p.id
+       WHERE p.repository_id = $1 AND p.pr_number = $2
+       ORDER BY p.revision DESC LIMIT 1`,
       [repositoryId, prNumber],
     );
     const row = result.rows[0];

@@ -1,0 +1,161 @@
+import type { Pool, PoolClient } from "pg";
+import {
+  MAX_CI_REPAIR_ROUNDS,
+  PrFollowupTargetSchema,
+  type PrFeedbackTrigger,
+  type PrFollowupTarget,
+  type VerifiedPublicationReceipt,
+} from "@agent-actions-console/protocol";
+import type { Queryable } from "../runs/repository.js";
+
+export interface FollowupReservation {
+  runId: string;
+  receipt: VerifiedPublicationReceipt;
+  trigger: PrFeedbackTrigger;
+  sourceKey: string;
+  actorId: string;
+}
+
+export class FeedbackReservationError extends Error {
+  constructor(readonly code: "STALE_RECEIPT" | "PR_BUSY" | "CI_LIMIT" | "CI_HEAD_USED" | "INVALID_CHILD") {
+    super(code);
+  }
+}
+
+export class FeedbackRepository {
+  constructor(private readonly pool: Pool) {}
+
+  /** Null means an ordinary run, not a child whose immutable prerequisite expired. */
+  async targetForRun(runId: string, queryable: Queryable = this.pool): Promise<PrFollowupTarget | null> {
+    const { rows } = await queryable.query<{
+      parent_run_id: string | null;
+      publication_receipt_id: string | null;
+      supervision_policy: string | null;
+      pr_number: string | number | null;
+      head_sha: string | null;
+      branch: string | null;
+      base_ref: string | null;
+      base_sha: string | null;
+    }>(
+      `SELECT r.parent_run_id, r.publication_receipt_id, o.supervision_policy,
+              p.pr_number, p.head_sha, p.branch, p.base_ref, p.base_sha
+       FROM runs r
+       LEFT JOIN run_orchestration o ON o.run_id = r.id
+       LEFT JOIN publication_receipts p ON p.id = r.publication_receipt_id AND p.run_id = r.parent_run_id
+         AND p.repository_id = r.repository_id AND p.repository_owner = r.repository_owner
+         AND p.repository_name = r.repository_name
+       WHERE r.id = $1`,
+      [runId],
+    );
+    const row = rows[0];
+    if (!row) throw new FeedbackReservationError("INVALID_CHILD");
+    if (row.parent_run_id === null && row.supervision_policy !== "factory_pr_followup_v1") return null;
+    const target = PrFollowupTargetSchema.safeParse({
+      parentRunId: row.parent_run_id,
+      publicationReceiptId: row.publication_receipt_id,
+      prNumber: Number(row.pr_number),
+      priorHeadSha: row.head_sha,
+      branch: row.branch,
+      baseRef: row.base_ref,
+      baseSha: row.base_sha,
+    });
+    if (!target.success) throw new FeedbackReservationError("STALE_RECEIPT");
+    return target.data;
+  }
+
+  async isFollowupResume(runId: string, queryable: Queryable = this.pool): Promise<boolean> {
+    const result = await queryable.query<{ marked: boolean }>(
+      "SELECT feedback_resume_receipt_id IS NOT NULL AS marked FROM runs WHERE id = $1",
+      [runId],
+    );
+    const row = result.rows[0];
+    if (!row) throw new FeedbackReservationError("INVALID_CHILD");
+    return row.marked;
+  }
+
+  /** Resumes block competing work without inheriting the original child's update rights. */
+  async liveForPr(
+    repositoryId: number,
+    prNumber: number,
+    queryable: Queryable = this.pool,
+  ): Promise<{ runId: string; trigger: PrFeedbackTrigger | null } | null> {
+    const { rows } = await queryable.query<{ id: string; trigger: PrFeedbackTrigger | null }>(
+      `WITH RECURSIVE revisions AS (
+         SELECT id, run_id FROM publication_receipts WHERE repository_id = $1 AND pr_number = $2
+       ), lineage (id, trigger) AS (
+         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.id = p.run_id
+         UNION
+         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.publication_receipt_id = p.id
+         UNION
+         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.feedback_resume_receipt_id = p.id
+         WHERE NOT EXISTS (SELECT 1 FROM runs source WHERE source.id = r.resume_from_run_id)
+         UNION
+         SELECT r.id, l.trigger FROM runs r JOIN lineage l ON r.resume_from_run_id = l.id
+       )
+       SELECT r.id, l.trigger FROM lineage l JOIN runs r ON r.id = l.id
+       WHERE r.ended_at IS NULL OR r.status NOT IN ('completed','failed','cancelled','checkpointed')
+          OR EXISTS (SELECT 1 FROM checkpoints c WHERE c.source_run_id = r.id
+                     AND c.status = 'available' AND c.expires_at > now())
+          OR EXISTS (SELECT 1 FROM publication_requests q WHERE q.run_id = r.id
+                     AND q.status NOT IN ('verified','failed','cancelled'))
+       ORDER BY r.created_at DESC LIMIT 1`,
+      [repositoryId, prNumber],
+    );
+    const row = rows[0];
+    return row ? { runId: row.id, trigger: row.trigger } : null;
+  }
+
+  /** Called after inserting the queued run, within the same dispatch transaction. */
+  async reserve(client: PoolClient, input: FollowupReservation): Promise<void> {
+    const { receipt, runId, trigger, sourceKey, actorId } = input;
+    const { repository, prNumber } = receipt;
+    const locked = await client.query<{ latest_receipt_id: string; ci_repair_heads: string[] }>(
+      `SELECT latest_receipt_id, ci_repair_heads FROM github_feedback_prs
+       WHERE repository_id = $1 AND pr_number = $2 FOR UPDATE`,
+      [repository.id, prNumber],
+    );
+    const pr = locked.rows[0];
+    if (!pr || pr.latest_receipt_id !== receipt.receiptId) throw new FeedbackReservationError("STALE_RECEIPT");
+    const prior = await client.query(
+      `SELECT p.id FROM publication_receipts p
+       JOIN runs r ON r.id = p.run_id AND r.repository_id = p.repository_id
+         AND r.repository_owner = p.repository_owner AND r.repository_name = p.repository_name
+       WHERE p.id = $1 AND p.run_id = $2 AND p.repository_id = $3 AND p.repository_owner = $4
+         AND p.repository_name = $5 AND p.pr_number = $6 AND p.pr_url = $7 AND p.head_sha = $8
+         AND p.branch = $9 AND p.base_ref = $10 AND p.base_sha = $11 AND p.candidate_hash = $12
+         AND p.publication_request_id = $13 AND p.idempotency_key = $14
+       FOR SHARE OF p, r`,
+      [
+        receipt.receiptId, receipt.runId, repository.id, repository.owner, repository.name, prNumber,
+        receipt.prUrl, receipt.headSha, receipt.branch, receipt.baseRef, receipt.baseSha,
+        receipt.candidateHash, receipt.requestId, receipt.idempotencyKey,
+      ],
+    );
+    if (!prior.rowCount) throw new FeedbackReservationError("STALE_RECEIPT");
+    if (await this.liveForPr(repository.id, prNumber, client)) throw new FeedbackReservationError("PR_BUSY");
+    if (trigger === "ci") {
+      if (pr.ci_repair_heads.includes(receipt.headSha)) throw new FeedbackReservationError("CI_HEAD_USED");
+      if (pr.ci_repair_heads.length >= MAX_CI_REPAIR_ROUNDS) throw new FeedbackReservationError("CI_LIMIT");
+    }
+    const linked = await client.query(
+      `UPDATE runs SET parent_run_id = $2, publication_receipt_id = $3, feedback_trigger = $4,
+         feedback_source_key = $5, feedback_actor_id = $6
+       WHERE id = $1 AND status = 'queued' AND ended_at IS NULL AND parent_run_id IS NULL
+         AND repository_id = $7 AND repository_owner = $8 AND repository_name = $9 AND ref = $10
+         AND resume_from_run_id IS NULL AND resume_from_checkpoint_id IS NULL`,
+      [
+        runId, receipt.runId, receipt.receiptId, trigger, sourceKey, actorId,
+        repository.id, repository.owner, repository.name, receipt.headSha,
+      ],
+    );
+    if (!linked.rowCount) throw new FeedbackReservationError("INVALID_CHILD");
+    await this.targetForRun(runId, client);
+    if (trigger === "ci") {
+      await client.query(
+        `UPDATE github_feedback_prs SET ci_repair_heads = array_append(ci_repair_heads, $3)
+         WHERE repository_id = $1 AND pr_number = $2`,
+        [repository.id, prNumber, receipt.headSha],
+      );
+    }
+  }
+}
