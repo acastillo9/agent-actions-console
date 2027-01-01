@@ -90,10 +90,15 @@ export class PiRpcClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
     this.process = new PiProcess({
       executable: options.executable,
+      sandbox: options.sandbox,
       args: options.args,
       cwd: options.cwd,
       ...(options.env !== undefined ? { env: options.env } : {}),
       maxRecordBytes: options.maxRecordBytes ?? EVENT_LIMITS.maxRecordBytes,
+    });
+
+    options.sandbox?.onDenied((code) => {
+      this.emitDiagnostic({ level: "warn", source: "process", message: `Sandbox egress denied (${code})` });
     });
 
     this.process.onRecord((record) => this.handleRecord(record));

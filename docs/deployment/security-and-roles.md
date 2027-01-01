@@ -125,8 +125,9 @@ checkpoint, and resume are denied even when the caller knows the run ID.
 - `dialog_response` uses a separate command lane; `abort` with `clearQueue` sends `clear_queue`
   first.
 - Only `agent_settled` ends active work.
-- The companion extension command guard is defense-in-depth, not a sandbox. Pi and extensions run
-  with the job's OS permissions in the trusted checkout.
+- The trusted Actions workflow runs Pi and its extensions inside a
+  [Linux sandbox](/architecture#linux-runner-sandbox). The host proxy keeps provider keys outside
+  the guest. The companion command guard provides an additional check.
 - Checkpoint capture and restore fail closed on unsafe boundaries, conflicts, corruption,
   incompatible versions, or repository mismatch.
 

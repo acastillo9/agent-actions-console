@@ -233,9 +233,10 @@ on a trusted same-repository ref with pinned actions/Node/pnpm/Pi/Superpowers, `
 `id-token: write`, validated inputs (`target_repository_owner/name/id`, `target_ref`, bounded
 objective, allowlisted model, `execution_mode`, `start_mode`, `supervision_policy`, required
 `control_plane_run_id`/`checkout_nonce`, optional `resume_from_run_id`, optional bounded
-`inactivity_timeout_ms`), `PI_AUTH_JSON` secret written
-mode 0600 ephemerally, 330-minute job timeout (runner deadline default 325 minutes with
-inactivity/awaiting-human defaults 30 minutes), and bounded redacted 7-day artifact upload. The
+`inactivity_timeout_ms`), a [Linux sandbox](docs/architecture.md#linux-runner-sandbox) with
+host-only `PI_AUTH_JSON` credentials and a decoy in Pi's `auth.json`, 330-minute job timeout
+(runner deadline default 325 minutes with inactivity/awaiting-human defaults 30 minutes), and
+bounded redacted 7-day artifact upload. The
 agent job never receives repository-write credentials and blocks agent-side push/PR/merge. Detached
 CI never offers local merge. Hosted publication is performed only by the separate fixed
 control-plane publisher after an authorized human approves the exact committed candidate; it

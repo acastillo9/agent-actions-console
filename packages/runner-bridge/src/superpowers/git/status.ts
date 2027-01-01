@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { ARTIFACT_LIMITS } from "@agent-actions-console/protocol";
+import { runnerGitEnv } from "../../git-env.js";
 
 export interface GitStatusEntry {
   code: string;
@@ -34,16 +35,6 @@ export interface GitCollectOptions {
   timeoutMs?: number;
 }
 
-const GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  GIT_EXTERNAL_DIFF: "",
-  GIT_PAGER: "cat",
-  PAGER: "cat",
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_OPTIONAL_LOCKS: "0",
-  GIT_CONFIG_NOSYSTEM: "1",
-};
-
 interface GitExecResult {
   ok: boolean;
   stdout: string;
@@ -63,7 +54,7 @@ function runGit(
     shell: false,
     timeout: options.timeoutMs ?? ARTIFACT_LIMITS.maxGitCommandMs,
     maxBuffer: options.maxBuffer ?? ARTIFACT_LIMITS.maxDiffBytes,
-    env: GIT_ENV,
+    env: runnerGitEnv,
     windowsHide: true,
   });
   const stdout = typeof result.stdout === "string" ? result.stdout : "";

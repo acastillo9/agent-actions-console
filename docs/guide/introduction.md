@@ -77,10 +77,9 @@ reference.
 ## Safety model
 
 ::: warning Treat runs as sensitive and potentially consequential
-Pi and its extensions execute with the runner's OS permissions. Only allowlist trusted repositories
-and refs, use disposable repositories for experiments, and keep model credentials in Pi's normal
-configuration or repository secrets. Redaction is deterministic best-effort protection, not a
-complete secret detector or a security boundary.
+Hosted runs isolate Pi and its tools in a [Linux sandbox](/architecture#linux-runner-sandbox).
+The local bridge defaults to your OS permissions and Pi credentials. In both modes, use trusted
+repositories and refs and disposable targets for experiments. Redaction is best effort.
 :::
 
 The system never automatically pushes, opens a pull request, merges, approves a dialog, or restores

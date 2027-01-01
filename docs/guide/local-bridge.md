@@ -31,8 +31,11 @@ flowchart LR
   commands.
 - Extension UI dialogs are surfaced to the operator. They are never answered automatically.
 
-The bridge is **not** a sandbox for the target repository or model credentials. Use a disposable
-target and a trusted checkout of Pi and Superpowers.
+By default, local Pi runs with your permissions and normal provider configuration. Use a disposable
+target and a trusted checkout of Pi and Superpowers. To opt into [hosted-style isolation](/operations#runner-isolation)
+on Linux, build the bridge, install bubblewrap and OpenSSL, and pass `--sandbox`, `--model`, a
+local `--pi-bin` path, local extension paths, and a `--session-dir` outside the Git checkout. Supply
+`PI_AUTH_JSON` through the host's secret environment. Optional `PUBLIC_URL` allows health reads.
 
 ## Typical invocation
 

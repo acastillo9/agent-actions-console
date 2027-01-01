@@ -39,19 +39,43 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).not.toMatch(/npm\s+install\s+-g/);
   });
 
-  it("starts a private test database only for the verified console target before Pi runs", () => {
-    const start = workflow.indexOf("- name: Prepare PostgreSQL for console tests");
-    const credentials = workflow.indexOf("- name: Configure Pi credentials");
+  it("starts the verified console target's private test database inside the namespace", () => {
+    const start = workflow.indexOf("- name: Select PostgreSQL tools for sandboxed console tests");
+    const credentials = workflow.indexOf("- name: Start remote Pi bridge");
     expect(start).toBeGreaterThan(workflow.indexOf("Target repository identity did not match"));
     expect(start).toBeLessThan(credentials);
     const setup = workflow.slice(start, credentials);
     expect(setup).toContain("if: inputs.target_repository_id == github.repository_id");
-    expect(setup).toContain("--auth-local=peer --auth-host=reject");
-    expect(setup).toContain("-h '' -k");
-    expect(setup).toContain("SELECT 1");
-    expect(setup).toMatch(/TEST_DATABASE_URL=.*>> "\$GITHUB_ENV"/);
+    expect(setup).toMatch(/SANDBOX_PG_BIN=.*>> "\$GITHUB_ENV"/);
     expect(setup).not.toMatch(/\btarget\/|secrets\.|POSTGRES_PASSWORD|PGPASSWORD/);
-    expect(workflow).toMatch(/Stop PostgreSQL for console tests\s+if: always\(\) && inputs.target_repository_id == github.repository_id/);
+    expect(workflow).not.toMatch(/pg_ctl|TEST_DATABASE_URL/);
+    const guest = readFileSync(resolve(ROOT, "packages/runner-bridge/src/sandbox/guest.ts"), "utf8");
+    expect(guest).toContain('"--auth-local=peer", "--auth-host=reject"');
+    expect(guest).toContain("-h '' -k");
+    expect(guest).toContain("SELECT 1");
+    expect(guest).toContain("process.env.TEST_DATABASE_URL = url");
+  });
+
+  it("requires the Linux canary before secrets and only supplies provider credentials to the sandbox host", () => {
+    const install = "bash scripts/ci/prepare-runner-sandbox.sh";
+    const canary = "node --test tests/static/sandbox-canary.mjs";
+    const verify = readFileSync(resolve(ROOT, ".github/workflows/verify.yml"), "utf8");
+    for (const source of [verify, workflow]) {
+      expect(source.indexOf(install)).toBeGreaterThan(0);
+      expect(source.indexOf(canary)).toBeGreaterThan(source.indexOf(install));
+      expect(source).not.toMatch(/continue-on-error: true|sandbox-canary\.mjs\s*\|\|/);
+    }
+    const bridge = workflow.indexOf("- name: Start remote Pi bridge");
+    expect(bridge).toBeGreaterThan(workflow.indexOf(canary));
+    expect(workflow.match(/secrets\.PI_AUTH_JSON/g)).toHaveLength(1);
+    expect(workflow.slice(0, bridge)).not.toContain("PI_AUTH_JSON");
+    expect(workflow.slice(bridge)).toContain("PI_AUTH_JSON: ${{ secrets.PI_AUTH_JSON }}");
+    expect(workflow.slice(bridge)).toContain("SANDBOX_REGISTRY_HOSTS: ${{ vars.SANDBOX_REGISTRY_HOSTS }}");
+    expect(workflow).toMatch(/exec node [^\n]+dist\/cli\.js" --remote --sandbox /);
+    expect(workflow).not.toMatch(/auth\.json|PI_CODING_AGENT_DIR|(?:printf|echo).*\$\{?PI_AUTH_JSON/);
+    const prepare = readFileSync(resolve(ROOT, "scripts/ci/prepare-runner-sandbox.sh"), "utf8");
+    expect(prepare).toContain("bubblewrap openssl");
+    expect(prepare).not.toMatch(/sysctl -w|chmod [^\n]*[+4]s|\|\| true/);
   });
 
   it("validates dispatch inputs and never interpolates them or secrets into shell scripts", () => {
@@ -101,7 +125,6 @@ describe("trusted GitHub Actions workflow and installer", () => {
         expect(trimmed).not.toMatch(/\$\{\{\s*(inputs|secrets)\./);
       }
     }
-    expect(workflow).toMatch(/printf '%s' "\$\{PI_AUTH_JSON\}" >/);
     expect(workflow).not.toMatch(/\becho\b[^\n]*\$\{?PI_AUTH_JSON/);
     expect(workflow).not.toMatch(/set -x/);
     expect(workflow).not.toContain("CONTROL_PLANE_RUNNER_TOKEN");
@@ -174,7 +197,9 @@ describe("trusted GitHub Actions workflow and installer", () => {
     expect(workflow).toContain(
       'SUBAGENTS_DIR="${AGENT_RESOURCES_DIR}/pi/node_modules/pi-subagents"',
     );
-    expect(workflow).toContain('export PATH="${PI_BIN_DIR}:${PATH}"');
+    expect(installScript).toContain('PNPM_VERSION="11.5.3"');
+    expect(installScript).toContain('"pnpm": "${PNPM_VERSION}"');
+    expect(workflow).not.toContain('export PATH="${PI_BIN_DIR}:${PATH}"');
     expect(workflow).toContain('if [ "${RUN_EXECUTION_MODE:-inline}" = "subagent" ]; then');
     expect(workflow).toContain('--extension "${SUBAGENTS_DIR}" --execution-mode subagent');
     expect(workflow).toContain("path: .agent-runner");

@@ -148,19 +148,26 @@ do not need these files.
 
 | Secret | Purpose |
 |---|---|
-| `PI_AUTH_JSON` | Pi provider authentication JSON. The workflow writes it to an ephemeral agent directory with mode `0600` for the job only and never prints it. |
+| `PI_AUTH_JSON` | Pi provider authentication JSON consumed by the host egress proxy. The sandbox receives only a random placeholder for the selected provider. |
 
 #### Model providers, GitHub Copilot, and multi-provider disambiguation
 
-The control plane and web UI never call LLM APIs or store AI subscription credentials; `runner-bridge` spawns pinned Pi `1.12.0` (`pi --mode rpc`) and delegates all model authentication to Pi.
+The control plane and web UI never call LLM APIs or store AI subscription credentials. The
+host bridge launches pinned Pi `1.12.0` inside [bubblewrap](/operations#runner-isolation) and
+authenticates matching inference requests outside the sandbox. Use a literal `api_key` for
+OpenCode Go or Copilot, or GitHub.com Copilot OAuth. Command-based keys are unsupported.
 
-- **GitHub Copilot subscriptions:** Pi supports `github-copilot` OAuth (`pi auth login github-copilot`, GitHub device-code flow). In `auth.json`, the `refresh` field stores the reusable GitHub OAuth token, which Pi exchanges at `https://api.github.com/copilot_internal/v2/token` for short-lived Copilot API tokens without rotating `refresh`. Ephemeral GitHub Actions runners can therefore refresh Copilot API tokens automatically across multi-hour runs without writing secrets back to GitHub. Re-run `pi auth login github-copilot` and update `PI_AUTH_JSON` only if the underlying GitHub OAuth token is revoked or expires under org/enterprise policy.
+- **GitHub Copilot subscriptions:** Run `pi auth login github-copilot` in a trusted local environment.
+  The host exchanges the `refresh` field at `https://api.github.com/copilot_internal/v2/token` and
+  caches the short-lived token in memory. The guest cannot perform this exchange. The proxy accepts
+  the individual, business and enterprise `githubcopilot.com` API hosts. Custom enterprise login
+  domains are unsupported. Renew the repository secret if the underlying OAuth token expires or is revoked.
 - **GPT-6.3 Astra:** Use the pinned Pi CLI with the Copilot account intended for the runner. Run
   `pi auth check --provider github-copilot` and confirm `pi --list-models gpt-6.3-astra` lists
   `github-copilot` and `gpt-6.3-astra`. These checks send no model prompt. Account and organization
   policy determine access.
-- **Multiple providers:** Bare names such as `kimi-k3.1-pro` can be ambiguous. Configure explicit
-  `provider/model` entries in `ALLOWED_MODELS` and `JIRA_PROJECT_MAPPINGS`.
+- **Multiple providers:** The sandbox maps the two bare workflow names to OpenCode Go. Prefer
+  explicit `provider/model` entries in `ALLOWED_MODELS` and `JIRA_PROJECT_MAPPINGS`.
 - **Reasoning effort (`thinking_level`):** Pi accepts `--thinking <level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Supported levels by allowlisted model in Pi `1.12.0`:
   - `github-copilot/gpt-6.3-astra`: `low`, `medium`, `high`, `xhigh`, `max`
   - `github-copilot/gemini-4-neon`: `low`, `medium`, `high`, `xhigh`
@@ -172,6 +179,7 @@ The control plane and web UI never call LLM APIs or store AI subscription creden
 | Variable | Required | Purpose |
 |---|---|---|
 | `CONTROL_PLANE_URL` | Yes | Private HTTPS base URL of the control plane, for example `https://console.example.com`. |
+| `SANDBOX_REGISTRY_HOSTS` | No | Exact public registry DNS names, comma-separated. Leave empty unless the target needs unauthenticated HTTPS package reads, e.g. `registry.npmjs.org`. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
 | `INACTIVITY_TIMEOUT_MS` | No | Inactivity timeout; default `1800000` (30 minutes). |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | No | Pending-dialog timeout; default `1800000`. Never auto-approves. |
@@ -188,7 +196,8 @@ The fixed workflow accepts only validated inputs:
 - `model` — `kimi-k3.1-pro`, `deepseek-v4.1-flash`, `opencode-go/kimi-k3.1-pro`,
   `opencode-go/deepseek-v4.1-flash`, `github-copilot/gemini-4-neon`, or
   `github-copilot/gpt-6.3-astra`. To enable another model, update both the input choices and the
-  runtime allowlist in the central workflow, then update the control plane's `ALLOWED_MODELS`.
+  runtime allowlist in the central workflow, review the proxy mapping in `sandbox/provider.ts`,
+  then update the control plane's `ALLOWED_MODELS`.
   Confirm your Pi provider credentials accept the exact model identifier.
 - `thinking_level` — optional reasoning effort (`default`, `off`, `minimal`, `low`, `medium`,
   `high`, `xhigh`, `max`; `default` lets Pi inherit the model's default effort).

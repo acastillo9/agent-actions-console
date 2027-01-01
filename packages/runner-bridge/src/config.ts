@@ -9,6 +9,7 @@ import {
   type ExecutionMode,
   type ThinkingLevel,
 } from "@agent-actions-console/protocol";
+import type { PiSandbox } from "./sandbox/launch.js";
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -24,6 +25,7 @@ export interface BridgeConfig {
   port: number;
   cwd: string;
   piBin: string;
+  sandbox?: PiSandbox;
   sessionDir: string;
   extensions: string[];
   skills: string[];
@@ -348,6 +350,7 @@ Options:
   --port <port>                 Local port, 0 for ephemeral (default: ${DEFAULTS.port})
   --cwd <dir>                   Target repository cwd (default: current directory)
   --pi-bin <path|command>       Pi executable (default: $PI_BIN or "pi")
+  --sandbox                     Linux bubblewrap + host egress proxy (required for remote Actions)
   --session-dir <dir>           Session directory (default: ./.agent-actions-console/sessions)
   --extension <path|spec>       Repeatable. Local path or pinned npm:/git: package spec
   --skill <path>                Repeatable. Local skill file or directory

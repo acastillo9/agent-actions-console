@@ -60,6 +60,12 @@ jobs:
       - name: Build packages and web bundle
         run: pnpm build
 
+      - name: Verify Linux runner sandbox with synthetic credentials
+        run: |
+          set -euo pipefail
+          bash scripts/ci/prepare-runner-sandbox.sh
+          node --test tests/static/sandbox-canary.mjs
+
   integration:
     name: Integration tests
     runs-on: ubuntu-latest
