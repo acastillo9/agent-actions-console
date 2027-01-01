@@ -24,6 +24,7 @@ export interface PublisherPullRequest {
   url: string;
   state: "open" | "closed";
   merged: boolean;
+  unmergedNonFork: boolean;
   repositoryId: number | null;
   repositoryFullName: string;
   baseRef: string;
@@ -85,6 +86,8 @@ export function parsePublisherPullRequest(raw: unknown): PublisherPullRequest | 
     url,
     state,
     merged: raw.merged === true,
+    unmergedNonFork: raw.merged === false && nestedRecord(base, "repo")?.fork === false &&
+      nestedRecord(head, "repo")?.fork === false && (!repository || repository.fork !== true),
     repositoryId,
     repositoryFullName,
     baseRef,
@@ -129,7 +132,7 @@ export class PublisherGitHubClient {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      return await this.fetchImpl(url, { ...init, redirect: "error", signal: controller.signal });
     } catch {
       throw publicationError("remote_unavailable", "Publisher GitHub API request failed", true);
     } finally {

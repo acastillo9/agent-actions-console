@@ -834,6 +834,19 @@ export class PublicationRepository {
     return row ? mapReceiptRow(row) : null;
   }
 
+  async feedbackInitiator(runId: string, db: Queryable = this.pool): Promise<string | null> {
+    const { rows } = await db.query<{ feedback_actor_id: string | null }>(
+      `SELECT feedback_actor_id FROM runs WHERE id = $1 AND parent_run_id IS NOT NULL
+         AND ended_at IS NULL AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
+      [runId],
+    );
+    return rows[0]?.feedback_actor_id ?? null;
+  }
+
+  async lockApproval(client: PoolClient, id: string): Promise<void> {
+    await client.query("SELECT id FROM run_approval_records WHERE id = $1 FOR UPDATE", [id]);
+  }
+
   async bindApprovalRecord(
     approvalRecordId: string,
     publicationRequestId: string,

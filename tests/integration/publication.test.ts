@@ -17,6 +17,9 @@ import {
 } from "@agent-actions-console/control-plane";
 import {
   RemoteRunner,
+  buildWorkflowProjection,
+  capturePublicationCandidate,
+  createPublicationBundle,
   createBridgeConfig,
   createRemoteConfig,
 } from "@agent-actions-console/runner-bridge";
@@ -61,7 +64,7 @@ interface PublicationIntegrationHarness {
   sessionDir: string;
 }
 
-async function createIntegrationHarness(): Promise<PublicationIntegrationHarness> {
+async function createIntegrationHarness(feedback = false): Promise<PublicationIntegrationHarness> {
   const db = await createTestDatabase();
   const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-int-"));
   const dispatchKeys = generateTestRsaKeyPair("integration-dispatch-key");
@@ -113,6 +116,11 @@ async function createIntegrationHarness(): Promise<PublicationIntegrationHarness
       apiBaseUrl: github.url,
     },
     publishingEnabled: true,
+    ...(feedback ? {
+      githubFeedback: {
+        repositories: [{ owner: "acme", name: "target", id: 42 }], webhookSecret: "dedicated-iteration-test-secret-012345",
+      },
+    } : {}),
     publisherConcurrency: 1,
     publisherLeaseMs: 500,
     publisherTimeoutMs: 60_000,
@@ -480,8 +488,8 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     expect(harness.github.pullCreateRequests).toHaveLength(1);
   }, 105_000);
 
-  it("publishes one verified PR after candidate-bound push_pr approval and finalizes with verified receipt", async () => {
-    const harness = await createIntegrationHarness();
+  it("publishes one verified PR and advances that PR only after independent approval of a child", async () => {
+    const harness = await createIntegrationHarness(true);
     const runId = await dispatchFactoryRun(harness, {
       objective: "factory:push",
       idempotencyKey: "publication-push-1",
@@ -617,6 +625,57 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     const operatorText = JSON.stringify(operator.events);
     expect(operatorText).not.toContain("inst-token-");
     expect(operatorText).not.toContain("integration publication feature");
+
+    // Admit a fresh child, then drive its host-side handoff with new evidence.
+    const { server, targetDir } = harness;
+    const prior = (await server.publications.receiptForRun(runId))!;
+    const childId = await server.feedbackService!.iterate(runId, {
+      type: "operator", id: "123", login: "initiator",
+    }, "publication-followup-1");
+    const { followup } = await server.publications.policyForRun(childId);
+    if (!followup) throw new Error("missing iteration target");
+    const timestamp = new Date().toISOString();
+    await harness.db.pool.query(
+      `UPDATE runs SET status='runner_connecting', latest_workflow_projection=$2 WHERE id=$1`,
+      [childId, {
+        ...buildWorkflowProjection([]),
+        phases: ["execution", "review"].map((phase) => ({ phase, status: "completed", summary: "done", source: "reported", updatedAt: timestamp })),
+        verifications: [{ id: "delta", command: "node --test", suite: null, outcome: "passed", evidence: "pass",
+          source: "observed", independentlyVerified: true, timestamp }],
+      }],
+    );
+    await server.orchestrationRepo.update(childId, { bootstrapState: "prompt_accepted" });
+    const child = (await server.runs.findById(childId))!;
+    writeFileSync(join(targetDir, "fix.txt"), "review fix\n");
+    git(targetDir, ["add", "fix.txt"]);
+    git(targetDir, ["commit", "-qm", "fix review feedback"]);
+    const candidate = await capturePublicationCandidate({
+      cwd: targetDir, runId: childId, repository: prior.repository, baseRef: prior.baseRef, baseSha: prior.baseSha, followup,
+    });
+    expect(candidate.diff.files.map(({ path }) => path)).toEqual(["fix.txt"]);
+    const { snapshot: request } = await server.publications.createCandidateForRun(child, { candidate, toolCallId: "fix" });
+    const selectedChoice = "Update existing pull request";
+    const approval = await server.orchestrationRepo.upsertApproval({
+      runId: childId, kind: "finish", outcome: "approved", approved: true, selectedChoice,
+      structuredApprovalId: "approval:fix", dialogRequestId: "finish-fix", toolCallId: "fix",
+      actorId: "456", actorType: "operator", actorRole: "approver", actorLogin: "reviewer",
+    });
+    await server.publications.handleApprovalDecision(childId, approval, {
+      protocolVersion: PROTOCOL_VERSION, commandId: nextCommandId(), type: "dialog_response", requestId: "finish-fix",
+      response: { value: selectedChoice }, publicationRequestId: request.requestId, candidateHash: request.candidateHash!,
+    });
+    const bundle = await createPublicationBundle({ cwd: targetDir, candidate });
+    await server.publications.storeBundle(child, request.requestId, {
+      candidate, bundle: { bytes: bundle.bytes, sha256: bundle.sha256, data: bundle.data.toString("base64") },
+    });
+    await server.publications.drain();
+    const updated = (await server.publications.receiptForRun(childId))!;
+    expect(updated.prNumber).toBe(prior.prNumber);
+    expect(updated).toMatchObject({ revision: 2, previousReceiptId: prior.receiptId, prUrl: prior.prUrl,
+      headSha: candidate.headSha, baseSha: prior.baseSha });
+    expect(await server.publications.receiptForRun(runId)).toEqual(prior);
+    expect(git(harness.bareRemote, ["rev-parse", `refs/heads/${prior.branch}`])).toBe(candidate.headSha);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
   }, 180_000);
 
   it("keep_branch completes without publication, and changed candidate after approval fails closed", async () => {

@@ -38,6 +38,7 @@ RUN apk add --no-cache git ca-certificates \
 
 COPY --from=builder --chown=aac:aac /prod/control-plane /app/apps/control-plane
 COPY --from=builder --chown=aac:aac --chmod=0755 /app/apps/control-plane/scripts/publisher-askpass.sh /app/apps/control-plane/scripts/publisher-askpass.sh
+COPY --from=builder --chmod=0755 /app/apps/control-plane/scripts/publisher-hooks/pre-push /app/apps/control-plane/scripts/publisher-hooks/pre-push
 COPY --from=builder --chown=aac:aac /app/apps/web/dist /app/apps/web/dist
 
 ENV NODE_ENV=production

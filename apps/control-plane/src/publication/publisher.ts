@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
+  accessSync,
+  constants,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -19,6 +22,7 @@ import {
   normalizePublicationBaseRef,
   publicationBaseBranchName,
   publicationCandidateCanonicalString,
+  publicationDiffBaseSha,
   type PublicationCandidate,
   type PublicationDiffFile,
   type PublicationDiffStatus,
@@ -54,6 +58,7 @@ export interface PublisherGitContext {
   gitDir: string;
   askpassPath: string | null;
   token: string | null;
+  expectedPush?: string;
 }
 
 interface GitResult {
@@ -70,6 +75,12 @@ const GIT_PATH = process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
 const PUBLISHER_ASKPASS_PATH = fileURLToPath(
   new URL("../../scripts/publisher-askpass.sh", import.meta.url),
 );
+
+const PUBLISHER_HOOKS = fileURLToPath(new URL("../../scripts/publisher-hooks/", import.meta.url));
+
+function remoteHeadAdvanced(): PublicationError {
+  return publicationError("remote_head_advanced", "Verified pull request branch is missing or has moved");
+}
 
 function hashBytes(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex");
@@ -209,6 +220,7 @@ export class FixedPublisher {
       PAGER: "cat",
       GIT_MERGE_AUTOEDIT: "no",
     };
+    if (ctx.expectedPush !== undefined) env.AAC_EXPECTED_PUSH = ctx.expectedPush;
     if (ctx.askpassPath !== null) env.GIT_ASKPASS = ctx.askpassPath;
     if (ctx.token !== null) env.AAC_PUBLISHER_TOKEN = ctx.token;
     return env;
@@ -338,9 +350,11 @@ export class FixedPublisher {
       );
       return fetch.ok;
     };
-    let fetched = await tryFetch(candidate.baseSha);
+    const base = publicationDiffBaseSha(candidate);
+    let fetched = await tryFetch(base);
     if (!fetched) {
-      fetched = await tryFetch(`+${candidate.baseRef}:refs/aac/base`);
+      const ref = candidate.followup ? `refs/heads/${candidate.branch}` : candidate.baseRef;
+      fetched = await tryFetch(`+${ref}:refs/aac/base`);
     }
     if (!fetched) {
       throw publicationError(
@@ -351,7 +365,7 @@ export class FixedPublisher {
     }
     const present = await this.runGit(
       ctx,
-      ["cat-file", "-e", `${candidate.baseSha}^{commit}`],
+      ["cat-file", "-e", `${base}^{commit}`],
       { cwd: ctx.gitDir, allowFailure: true, maxBytes: 8_192 },
     );
     if (!present.ok) {
@@ -378,7 +392,7 @@ export class FixedPublisher {
         "--no-renames",
         "--no-ext-diff",
         "--no-textconv",
-        candidate.baseSha,
+        publicationDiffBaseSha(candidate),
         candidate.headSha,
       ],
       { cwd: ctx.gitDir, maxBytes: 8 * 1024 * 1024 },
@@ -433,7 +447,7 @@ export class FixedPublisher {
         "--no-renames",
         "--no-ext-diff",
         "--no-textconv",
-        candidate.baseSha,
+        publicationDiffBaseSha(candidate),
         candidate.headSha,
       ],
       { cwd: ctx.gitDir, maxBytes: 8 * 1024 * 1024 },
@@ -679,9 +693,18 @@ export class FixedPublisher {
     if (!resolved.ok || resolved.stdout.trim() !== candidate.headSha) {
       throw publicationError("bundle_invalid", "Candidate bundle landed at an unexpected commit");
     }
+    const diffBase = publicationDiffBaseSha(candidate);
+    if (candidate.followup) {
+      const original = await this.runGit(ctx, ["merge-base", "--is-ancestor", candidate.baseSha, diffBase], {
+        cwd: ctx.gitDir, maxBytes: 8_192,
+      });
+      if (!original.ok || diffBase === candidate.headSha) {
+        throw publicationError("base_ancestry_failed", "Update must advance the verified head on its original base");
+      }
+    }
     const ancestry = await this.runGit(
       ctx,
-      ["merge-base", "--is-ancestor", candidate.baseSha, candidate.headSha],
+      ["merge-base", "--is-ancestor", diffBase, candidate.headSha],
       { cwd: ctx.gitDir, allowFailure: true, maxBytes: 8_192 },
     );
     if (!ancestry.ok) {
@@ -692,7 +715,7 @@ export class FixedPublisher {
     }
     const countResult = await this.runGit(
       ctx,
-      ["rev-list", "--count", `${candidate.baseSha}..${candidate.headSha}`],
+      ["rev-list", "--count", `${diffBase}..${candidate.headSha}`],
       { cwd: ctx.gitDir, maxBytes: 8_192 },
     );
     const commitCount = Number(countResult.stdout.trim());
@@ -739,20 +762,88 @@ export class FixedPublisher {
     return candidate;
   }
 
+  async revalidateBundle(
+    record: PublicationRequestRecord,
+    artifact: PublicationArtifactRecord,
+    token: string,
+  ): Promise<void> {
+    const ctx = this.createTempContext(token, this.remoteUrlFor(record.repository));
+    try {
+      await this.validateBundleContents(ctx, record, artifact, token);
+    } finally {
+      this.cleanupContext(ctx);
+    }
+  }
+
+  private async guardedFastForward(
+    ctx: PublisherGitContext,
+    remoteUrl: string,
+    candidate: PublicationCandidate,
+    priorHeadSha: string,
+    onBeforePush: () => Promise<void>,
+  ): Promise<void> {
+    const hook = join(PUBLISHER_HOOKS, "pre-push");
+    try {
+      // Git silently skips non-executable hooks. Never fall back to an unguarded update.
+      if (!lstatSync(hook).isFile()) throw new Error();
+      accessSync(hook, constants.X_OK);
+    } catch {
+      throw publicationError("push_failed", "Trusted publisher pre-push guard unavailable");
+    }
+    const ref = `refs/heads/${candidate.branch}`;
+    const guarded = {
+      ...ctx, hooksDir: PUBLISHER_HOOKS,
+      expectedPush: `refs/aac/candidate ${candidate.headSha} ${ref} ${priorHeadSha}`,
+    };
+    // Persist the in-flight state only after every preflight check succeeded.
+    await onBeforePush();
+    const push = await this.runGit(guarded, [
+      "push", "--porcelain", remoteUrl, `refs/aac/candidate:${ref}`,
+    ], { cwd: ctx.gitDir });
+    const after = await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, ctx.token);
+    if (push.ok && after === candidate.headSha && push.stdout.includes(` \trefs/aac/candidate:${ref}\t`)) return;
+    if (push.ok || after !== priorHeadSha || push.stderr.includes("AAC_UNEXPECTED_REF")) throw remoteHeadAdvanced();
+    throw publicationError("push_failed", "Guarded fast-forward failed", true);
+  }
+
   /**
    * Validates the stored bundle without executing repository code and pushes
    * only the exact deterministic feature ref (no force/tags/delete/base push).
-   * A same-head remote branch is a retry success; a conflicting head fails.
+   * Updates accept the approved new head only while recovering an in-flight push.
    */
   async validateAndPush(
     record: PublicationRequestRecord,
     artifact: PublicationArtifactRecord,
     token: string,
-    options: { onBeforePush: () => Promise<void> },
+    options: { onBeforePush: () => Promise<void>; priorPrUrl?: string },
   ): Promise<void> {
     const remoteUrl = this.remoteUrlFor(record.repository);
     const ctx = this.createTempContext(token, remoteUrl);
     try {
+      const target = record.candidate?.followup;
+      if (target) {
+        const existing = await this.queryRemoteBranch(ctx, remoteUrl, target.branch, token);
+        const recovering = record.state === "publishing" && existing === record.headSha;
+        if (!existing || (!recovering && existing !== target.priorHeadSha)) throw remoteHeadAdvanced();
+        let candidate: PublicationCandidate;
+        try {
+          candidate = await this.validateBundleContents(ctx, record, artifact, token);
+          await this.verifyPullRequest(record, target.prNumber, token, options.priorPrUrl, existing);
+        } catch (error) {
+          // A deletion can also surface as a failed fetch or a GitHub 404.
+          if (await this.queryRemoteBranch(ctx, remoteUrl, target.branch, token) !== existing) {
+            throw remoteHeadAdvanced();
+          }
+          throw error;
+        }
+        if (await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, token) !== existing) {
+          throw remoteHeadAdvanced();
+        }
+        if (recovering) return;
+        await this.guardedFastForward(ctx, remoteUrl, candidate, target.priorHeadSha, options.onBeforePush);
+        return;
+      }
+      if (options.priorPrUrl !== undefined) throw publicationError("candidate_changed", "Missing PR update target");
       const candidate = await this.validateBundleContents(ctx, record, artifact, token);
       const existing = await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, token);
       if (existing !== null) {
@@ -817,6 +908,7 @@ export class FixedPublisher {
       if (candidate === null) {
         throw publicationError("candidate_invalid", "Publication request has no approved candidate");
       }
+      if (candidate.followup) throw publicationError("candidate_invalid", "PR updates require the guarded publisher");
       const existing = await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, token);
       if (existing === candidate.headSha) return;
       if (existing !== null) {
@@ -915,6 +1007,7 @@ export class FixedPublisher {
     if (candidate === null) {
       throw publicationError("candidate_invalid", "Publication request has no approved candidate");
     }
+    if (candidate.followup) throw publicationError("candidate_invalid", "PR updates cannot create a pull request");
     const owner = record.repository.owner;
     const name = record.repository.name;
     const existing = await this.deps.github.listPullRequests(owner, name, candidate.branch);
@@ -1001,6 +1094,8 @@ export class FixedPublisher {
     record: PublicationRequestRecord,
     prNumber: number,
     token: string,
+    priorPrUrl?: string,
+    expectedHead?: string,
   ): Promise<PublisherPullRequest> {
     void token;
     const candidate = record.candidate;
@@ -1012,6 +1107,15 @@ export class FixedPublisher {
       record.repository.name,
       prNumber,
     );
+    if (candidate.followup) {
+      const head = expectedHead ?? candidate.headSha;
+      if (pr.headSha !== head) throw remoteHeadAdvanced();
+      if (pr.number !== candidate.followup.prNumber || pr.url !== priorPrUrl || !pr.unmergedNonFork ||
+          !this.exactPrMatch(pr, { ...candidate, headSha: head }, record.repository)) {
+        throw publicationError("pr_verification_failed", "Pull request no longer matches the verified revision");
+      }
+      return pr;
+    }
     if (!this.exactPrMatch(pr, candidate, record.repository)) {
       throw publicationError(
         "pr_verification_failed",

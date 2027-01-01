@@ -624,6 +624,7 @@ export class OperatorSocketManager {
         record.runId,
         projection,
         command,
+        { type: record.actor.type, id: record.actor.userId, role: currentRole },
       );
       if (!check.ok) {
         await this.deps.audit.recordBestEffort({

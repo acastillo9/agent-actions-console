@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
@@ -74,7 +74,7 @@ interface PublicationHarness {
 }
 
 async function createHarness(
-  options: { featureCommit?: (dir: string) => void } = {},
+  options: { featureCommit?: (dir: string) => void; feedback?: boolean } = {},
 ): Promise<PublicationHarness> {
   const db = await createTestDatabase();
   const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-cp-"));
@@ -132,6 +132,11 @@ async function createHarness(
         apiBaseUrl: github.url,
       },
       publishingEnabled: true,
+      ...(options.feedback ? {
+        githubFeedback: {
+          repositories: [{ owner: "acme", name: "target", id: 42 }], webhookSecret: "dedicated-iteration-test-secret-012345",
+        },
+      } : {}),
       publisherConcurrency: 1,
       publisherLeaseMs: 500,
       publisherTimeoutMs: 60_000,
@@ -227,6 +232,7 @@ function projectionForFinish(): WorkflowProjectionSnapshot {
     approvals: [
       {
         id: "approval:finish",
+        toolCallId: "tc-finish",
         kind: "finish",
         status: "pending",
         summary: "Approve finish",
@@ -1124,10 +1130,14 @@ describe("publication non-approval, one-shot, fail-closed, and recovery", () => 
     expect(harness.github.pulls).toHaveLength(1);
     expect(harness.github.pullCreateRequests).toHaveLength(1);
 
-    await harness.db.pool.query(
-      "DELETE FROM publication_receipts WHERE publication_request_id = $1",
+    // Rewind both writes of the atomic receipt transaction to simulate a crash
+    // before it committed. Deleting only the receipt leaves a durable high-water mark.
+    const rewindReceipt = () => harness.db.pool.query(
+      `WITH removed AS (DELETE FROM publication_receipts WHERE publication_request_id = $1 RETURNING id)
+       DELETE FROM github_feedback_prs WHERE latest_receipt_id IN (SELECT id FROM removed)`,
       [created.snapshot.requestId],
     );
+    await rewindReceipt();
     await restarted.publications.repo.update(created.snapshot.requestId, {
       state: "pr_created",
       failure: null,
@@ -1146,10 +1156,7 @@ describe("publication non-approval, one-shot, fail-closed, and recovery", () => 
     expect(harness.github.pullCreateRequests).toHaveLength(1);
     expect(harness.github.pulls).toHaveLength(1);
 
-    await harness.db.pool.query(
-      "DELETE FROM publication_receipts WHERE publication_request_id = $1",
-      [created.snapshot.requestId],
-    );
+    await rewindReceipt();
     await restarted.publications.repo.update(created.snapshot.requestId, {
       state: "pushed",
       failure: null,
@@ -1340,4 +1347,163 @@ describe("publication non-approval, one-shot, fail-closed, and recovery", () => 
     });
   }, 240_000);
 
+});
+
+async function iterationHarness(forgery?: "sibling" | "manifest") {
+  const parent = await createHarness({ feedback: true });
+  const { server, targetDir, bareRemote, db, github, baseSha, headSha } = parent;
+  const repository = parent.candidate.repository;
+  const branch = "feature/demo";
+  git(bareRemote, ["fetch", "-q", targetDir, `${branch}:refs/heads/${branch}`]);
+  const pr = github.addPullRequest({ owner: "acme", name: "target", baseRef: "main", baseSha, headRef: branch, headSha });
+  const base = {
+    runId: parent.runId, repository, baseRef: "refs/heads/main", baseSha, headSha, branch,
+    candidateHash: publicationCandidateHash(parent.candidate), idempotencyKey: "a".repeat(64),
+  };
+  const request = await server.publications.repo.create({ ...base, state: "verified", publishable: true });
+  const prior = await server.publications.repo.insertReceipt({
+    ...base, requestId: request.id, prNumber: pr.number, prUrl: pr.html_url, verifiedAt: new Date().toISOString(),
+  });
+  await db.pool.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [parent.runId]);
+  const child = await server.runs.create({
+    id: randomUUID(), repository, ref: headSha, sha: headSha, model: "fake-model", executionMode: "inline",
+    status: "runner_connecting", githubRunId: 1001, githubRunAttempt: 1,
+  });
+  await db.pool.query(
+    `UPDATE runs SET parent_run_id=$2, publication_receipt_id=$3, feedback_trigger='mention',
+       feedback_source_key='mention-1', feedback_actor_id='123', latest_workflow_projection=$4 WHERE id=$1`,
+    [child.id, parent.runId, prior.receiptId, projectionForFinish()],
+  );
+  await server.orchestrationRepo.ensure(child.id, { startMode: "automatic", supervisionPolicy: "factory_pr_followup_v1" });
+  await server.orchestrationRepo.update(child.id, { bootstrapState: "prompt_accepted" });
+  const { followup } = await server.publications.policyForRun(child.id);
+  if (!followup) throw new Error("missing prior");
+  writeFileSync(join(targetDir, "fix.txt"), "fix\n");
+  git(targetDir, ["add", "."]);
+  git(targetDir, ["commit", "-qm", "review fix"]);
+  const candidate = await capturePublicationCandidate({
+    cwd: targetDir, repository, runId: child.id, baseRef: followup.baseRef, baseSha, followup,
+  });
+  if (forgery === "sibling") {
+    git(targetDir, ["branch", "-m", "original-feature"]);
+    git(targetDir, ["checkout", "-qb", branch, "main"]);
+    git(targetDir, ["cherry-pick", "original-feature"]);
+    candidate.headSha = git(targetDir, ["rev-parse", "HEAD"]);
+  } else if (forgery === "manifest") {
+    candidate.diff.files[0]!.path = "other.txt";
+  }
+  const harness = { ...parent, runId: child.id, candidate };
+  const { snapshot } = await submitCandidate(harness);
+  const command = finishDialogCommand(snapshot.requestId, snapshot.candidateHash!);
+  const approve = async (actorId = "456") => {
+    const approval = await server.orchestrationRepo.upsertApproval({
+      runId: child.id, kind: "finish", outcome: "approved", approved: true,
+      selectedChoice: "Push branch and create pull request", toolCallId: "tc-finish",
+      structuredApprovalId: "approval:finish", dialogRequestId: command.requestId,
+      actorType: "operator", actorId, actorLogin: "reviewer", actorRole: "approver",
+    });
+    await server.publications.handleApprovalDecision(child.id, approval, command);
+    return approval;
+  };
+  return { ...harness, approve, prior, snapshot, command, pr };
+}
+
+describe("verified PR updates", () => {
+  it("allows only the exact single advertised tuple in the executable trusted hook", () => {
+    const guard = join(ROOT, "apps/control-plane/scripts/publisher-hooks/pre-push");
+    const expected = `refs/aac/candidate ${"a".repeat(40)} refs/heads/feature/demo ${"b".repeat(40)}`;
+    const check = (input: string) => spawnSync(guard, { input, env: { AAC_EXPECTED_PUSH: expected } }).status;
+    expect(check(`${expected}\n`)).toBe(0);
+    for (const line of ["", `${expected}\n${expected}`, expected.replace("feature/demo", "main"),
+      expected.replace("a".repeat(40), "c".repeat(40)), expected.replace("b".repeat(40), "0".repeat(40))]) {
+      expect(check(`${line}\n`)).toBe(1);
+    }
+  });
+
+  it.each(["sibling", "manifest"] as const)("rejects a forged incremental %s", async (forgery) => {
+    const h = await iterationHarness(forgery);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    await h.server.publications.drain();
+    expect(await h.server.publications.snapshotForRun(h.runId)).toMatchObject({
+      state: "failed", receipt: null, failure: { code: forgery === "sibling" ? "base_ancestry_failed" : "candidate_changed" },
+    });
+    expect(git(h.bareRemote, ["rev-parse", `refs/heads/${h.prior.branch}`])).toBe(h.prior.headSha);
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it("denies the initiator at the dialog and at durable binding, using immutable user ID", async () => {
+    const h = await iterationHarness();
+    const bind = (id: string) => h.server.publications.validateOperatorDialogBinding(
+      h.runId, projectionForFinish(), h.command, { id, type: "operator", role: "approver" },
+    );
+    expect(await bind("123")).toMatchObject({ ok: false });
+    expect(await bind("456")).toEqual({ ok: true });
+    await h.approve("123");
+    expect(await h.server.publications.snapshotForRun(h.runId)).toMatchObject({ state: "failed", receipt: null });
+  });
+
+  it.each(["actor", "later decline", "candidate"])("rejects changed %s before consuming approval", async (change) => {
+    const h = await iterationHarness();
+    const approval = await h.approve();
+    if (change === "later decline") {
+      await h.server.orchestrationRepo.upsertApproval({
+        runId: h.runId, kind: "finish", outcome: "declined", approved: false, selectedChoice: null,
+        structuredApprovalId: "later", dialogRequestId: "later", recordedAt: new Date(Date.now() + 1000).toISOString(),
+      });
+    } else if (change === "actor") {
+      await h.db.pool.query("UPDATE run_approval_records SET actor_id='123' WHERE id=$1", [approval.id]);
+    } else {
+      await h.db.pool.query("UPDATE run_approval_records SET candidate_hash=$2 WHERE id=$1", [approval.id, "b".repeat(64)]);
+    }
+    await expect(uploadBundle(h, h.snapshot)).rejects.toMatchObject({ code: "approval_mismatch" });
+    expect((await h.server.publications.repo.approvalRecordById(approval.id))?.approvalConsumedAt).toBeNull();
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it.each(["deleted", "human", "fork", "closed", "closed after push", "unstarted", "publishing", "lost receipt", "lost approval"])(
+    "guards the remote and recovers only an approved push: %s", async (scenario) => {
+      const h = await iterationHarness();
+      const approval = await h.approve();
+      const service = h.server.publications;
+      const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+      await uploadBundle(h, h.snapshot);
+      const ref = `refs/heads/${h.prior.branch}`;
+      let expected: string | null = h.prior.headSha;
+      if (scenario === "deleted" || scenario === "human" || scenario === "closed after push") {
+        // Move the branch after the last ls-remote, before receive-pack advertises refs,
+        // or close the PR after pushing but before independent GET verification.
+        const update = service.repo.update.bind(service.repo);
+        vi.spyOn(service.repo, "update").mockImplementation(async (id, patch, db) => {
+          const result = await update(id, patch, db);
+          if (patch.state === "publishing") {
+            if (scenario === "deleted") git(h.bareRemote, ["update-ref", "-d", ref]);
+            if (scenario === "human") git(h.bareRemote, ["update-ref", ref, h.baseSha]);
+          }
+          if (scenario === "closed after push" && patch.state === "pushed") h.pr.state = "closed";
+          return result;
+        });
+        expected = scenario === "deleted" ? null : scenario === "human" ? h.baseSha : h.candidate.headSha;
+      } else if (scenario === "fork") h.pr.head.repo.fork = true;
+      else if (scenario === "closed") h.pr.state = "closed";
+      else if (scenario === "lost receipt") await h.db.pool.query("DELETE FROM publication_receipts WHERE id=$1", [h.prior.receiptId]);
+      else if (scenario === "lost approval") await h.db.pool.query("UPDATE run_approval_records SET approval_consumed_at=NULL WHERE id=$1", [approval.id]);
+      else {
+        expected = h.candidate.headSha;
+        git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
+        if (scenario === "publishing") await service.repo.update(h.snapshot.requestId, { state: "publishing" });
+      }
+      paused.mockRestore();
+      await service.drain();
+      const result = await service.snapshotForRun(h.runId);
+      if (scenario === "publishing") {
+        expect(result).toMatchObject({ state: "verified", receipt: { revision: 2, previousReceiptId: h.prior.receiptId } });
+      } else {
+        expect(result).toMatchObject({ state: "failed", receipt: null });
+        if (["deleted", "human", "unstarted"].includes(scenario)) expect(result?.failure?.code).toBe("remote_head_advanced");
+      }
+      expect(git(h.bareRemote, ["for-each-ref", "--format=%(objectname)", ref])).toBe(expected ?? "");
+      expect(h.github.pullCreateRequests).toHaveLength(0);
+    },
+  );
 });
