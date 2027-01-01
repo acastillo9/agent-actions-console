@@ -86,6 +86,9 @@ import { OrchestrationService } from "./orchestration/service.js";
 import { PublicationService } from "./publication/service.js";
 import { PublicationError } from "./publication/errors.js";
 import type { JiraSyncRunSnapshot } from "@agent-actions-console/protocol";
+import { FeedbackClient } from "./github/client.js";
+import { FeedbackService } from "./github/service.js";
+import { GITHUB_WEBHOOK_MAX_BYTES, GitHubWebhookError, parseGitHubWebhook } from "./github/webhook.js";
 import { JiraClient } from "./jira/client.js";
 import { JiraOutboxRepository } from "./jira/outbox.js";
 import { JiraRepository } from "./jira/repository.js";
@@ -162,6 +165,7 @@ export class ControlPlaneServer {
   readonly oidcVerifier?: GitHubOidcVerifier;
   readonly dispatchService: DispatchService;
   readonly checkoutGrants: CheckoutGrantService;
+  readonly feedbackService: FeedbackService | null;
   readonly jiraRepo: JiraRepository;
   readonly jiraOutbox: JiraOutboxRepository;
   readonly jiraService: JiraService | null;
@@ -282,6 +286,13 @@ export class ControlPlaneServer {
       onCancelRequested: (runId) => this.runnerManager.onCancelRequested(runId),
       now: this.now,
     });
+    this.feedbackService = this.config.githubFeedback ? new FeedbackService({
+      config: this.config.githubFeedback,
+      pool: this.pool,
+      client: new FeedbackClient(this.config, this.githubClient),
+      dispatch: this.dispatchService,
+      audit: this.audit,
+    }) : null;
     this.checkoutGrants = new CheckoutGrantService({
       config: this.config,
       pool: this.pool,
@@ -473,6 +484,7 @@ export class ControlPlaneServer {
     }, maintenanceInterval);
     this.maintenanceTimer.unref?.();
     void this.runMaintenance();
+    this.feedbackService?.start();
     this.jiraService?.start();
     this.jiraSyncService?.start();
 
@@ -493,6 +505,7 @@ export class ControlPlaneServer {
       }
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
+      await this.feedbackService?.close();
       await this.jiraService?.close().catch(() => undefined);
       await this.jiraSyncService?.close().catch(() => undefined);
       await this.publications.close().catch(() => undefined);
@@ -1176,6 +1189,29 @@ export class ControlPlaneServer {
       return reply;
     });
 
+    this.app.register(async (instance) => {
+      instance.addContentTypeParser("application/json", { parseAs: "buffer", bodyLimit: GITHUB_WEBHOOK_MAX_BYTES },
+        (_request, body, done) => done(null, body));
+      instance.post("/api/integrations/github/webhook", { bodyLimit: GITHUB_WEBHOOK_MAX_BYTES }, async (request, reply) => {
+        if (!this.feedbackService || !this.config.githubFeedback) {
+          return reply.code(404).send({ error: "FEEDBACK_DISABLED" });
+        }
+        try {
+          if (!Buffer.isBuffer(request.body)) throw new GitHubWebhookError(415);
+          const event = parseGitHubWebhook(request.body, request.headers, this.config.githubFeedback);
+          const accepted = event && await this.feedbackService.enqueue(event);
+          await this.audit.recordBestEffort({
+            actor: { type: "github" }, action: "github_webhook", result: "success",
+            correlationId: event?.deliveryId ?? null, details: { queued: Boolean(accepted) },
+          });
+          return reply.code(202).send({ accepted: true });
+        } catch (error) {
+          await this.audit.recordBestEffort({ actor: { type: "github" }, action: "github_webhook", result: "denied" });
+          return reply.code(error instanceof GitHubWebhookError ? error.status : 500).send({ error: "WEBHOOK_REJECTED" });
+        }
+      });
+    });
+
     const jiraWebhookBodyLimit = this.config.jira?.maxWebhookBytes ?? 256 * 1024;
     this.app.register(async (instance) => {
       instance.addContentTypeParser(
@@ -1516,6 +1552,34 @@ export class ControlPlaneServer {
         };
       },
     );
+
+    this.app.post("/api/runs/:id/iterate", { preHandler: requireOperator }, async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const run = UUID_PATTERN.test(id) ? await this.runs.findById(id) : null;
+      if (!run) return reply.code(404).send({ error: "RUN_NOT_FOUND" });
+      const repository = { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId };
+      if (!await this.requireRole(request, reply, repository, "iterate", run.id)) return;
+      const { type, userId, login } = this.actorOf(request);
+      const audit = { actor: { type, id: userId, login }, runId: run.id, action: "run_iterate" };
+      try {
+        if (!this.feedbackService || !this.config.githubFeedback?.repositories.some((repo) =>
+          repo.id === repository.id && repo.owner === repository.owner && repo.name === repository.name)) {
+          throw new DispatchError(404, "FEEDBACK_DISABLED", "Iteration unavailable");
+        }
+        const key = request.headers["idempotency-key"];
+        if (typeof key !== "string" || !z.object({}).strict().optional().safeParse(request.body).success ||
+            !z.object({}).strict().safeParse(request.query).success) {
+          throw new DispatchError(400, "INVALID_REQUEST", "Provide only an Idempotency-Key header");
+        }
+        const runId = await this.feedbackService.iterate(run.id, audit.actor, key);
+        await this.audit.recordBestEffort({ ...audit, result: "success", target: runId });
+        return reply.code(202).send({ runId });
+      } catch (error) {
+        const code = error instanceof DispatchError ? error.code : "INTERNAL_ERROR";
+        await this.audit.recordBestEffort({ ...audit, result: "denied", details: { code } });
+        this.handleDispatchError(reply, error);
+      }
+    });
 
     this.app.post(
       "/api/runs/:id/cancel",

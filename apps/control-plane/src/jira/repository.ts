@@ -8,6 +8,7 @@ import {
   type JiraTransitionKind,
   type JiraWorkItemState,
   type ThinkingLevel,
+  type VerifiedPublicationReceipt,
 } from "@agent-actions-console/protocol";
 import { withTransaction } from "../db/migrations.js";
 import type { Queryable } from "../runs/repository.js";
@@ -104,6 +105,7 @@ export interface WorkItemRecord {
   runStatus: string | null;
   runReason: string | null;
   publicationRef: WorkItemPublicationRef | null;
+  priorPublicationRef: WorkItemPublicationRef | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -173,6 +175,7 @@ interface WorkItemRow {
   run_status: string | null;
   run_reason: string | null;
   publication_ref: WorkItemPublicationRef | null;
+  prior_publication_ref: WorkItemPublicationRef | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -255,6 +258,7 @@ function mapWorkItemRow(row: WorkItemRow): WorkItemRecord {
     runStatus: row.run_status,
     runReason: row.run_reason,
     publicationRef: row.publication_ref,
+    priorPublicationRef: row.prior_publication_ref,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -960,6 +964,41 @@ export class JiraRepository {
     return row ? mapWorkItemRow(row) : null;
   }
 
+  async linkFollowup(
+    client: PoolClient,
+    workItemId: string,
+    receipt: VerifiedPublicationReceipt,
+    childId: string,
+    dispatchId: string,
+  ): Promise<boolean> {
+    const item = await this.findWorkItemById(workItemId, client);
+    if (!item) return false;
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`jira-work:${item.siteKey}:${item.issueId}`]);
+    const latest = await this.findLatestWorkItemByIssue(item.siteKey, item.issueId, client);
+    const active = await this.findActiveWorkItemByIssue(item.siteKey, item.issueId, client);
+    if (latest?.id !== workItemId || (active && active.id !== workItemId)) return false;
+
+    const { receiptId, prNumber, prUrl, branch, headSha, candidateHash, baseRef, baseSha, verifiedAt } = receipt;
+    const prior: WorkItemPublicationRef = {
+      receiptId, prNumber, prUrl, branch, headSha, candidateHash, baseRef, baseSha, verifiedAt,
+    };
+    // The previous owner may be a non-publishing attempt against the same receipt.
+    const linked = await client.query(
+      `UPDATE work_items w SET run_id=$2, dispatch_request_id=$3, state='dispatched', active=true,
+         prior_publication_ref=$4::jsonb, publication_ref=NULL, run_status=NULL, run_reason=NULL,
+         objective=NULL, closed_at=NULL, cancelled_at=NULL, dispatched_at=now(), dispatch_started_at=now(),
+         last_error_code=NULL, last_error_message=NULL, lease_owner=NULL, lease_expires_at=NULL, updated_at=now()
+       WHERE w.id=$1 AND w.repository_id=$5 AND w.repository_owner=$6 AND w.repository_name=$7
+         AND EXISTS (SELECT 1 FROM runs r WHERE r.id=w.run_id AND r.work_item_id=w.id AND r.ended_at IS NOT NULL
+           AND (r.id=$8 OR (r.publication_receipt_id=$9 AND r.parent_run_id=$8)))`,
+      [workItemId, childId, dispatchId, JSON.stringify(prior), receipt.repository.id,
+        receipt.repository.owner, receipt.repository.name, receipt.runId, receiptId],
+    );
+    if (!linked.rowCount) return false;
+    await client.query("UPDATE runs SET work_item_id=$2 WHERE id=$1", [childId, workItemId]);
+    return true;
+  }
+
   async closeEndedWorkItems(limit: number = 100): Promise<number> {
     const rows = await this.pool.query<{
       id: string;
@@ -1050,13 +1089,14 @@ export class JiraRepository {
            publication_ref = COALESCE($5::jsonb, publication_ref),
            last_error_code = CASE WHEN $2 = 'failed' AND last_error_code IS NULL THEN 'run_failed' ELSE last_error_code END,
            updated_at = now()
-         WHERE id = $1 AND active = true`,
+         WHERE id = $1 AND active = true AND run_id = $6`,
         [
           row.id,
           state,
           row.run_id === null ? "missing" : row.run_status,
           reason,
           publicationRef === null ? null : JSON.stringify(publicationRef),
+          row.run_id,
         ],
       );
       closed += updated.rowCount ?? 0;

@@ -7,6 +7,7 @@ import {
   SUPERVISION_POLICIES,
   ThinkingLevelSchema,
   type ControlRunStatus,
+  type VerifiedPublicationReceipt,
   type StartMode,
   type SupervisionPolicy,
   type ThinkingLevel,
@@ -28,6 +29,8 @@ import { toRunDetail, type RunDetail } from "../runs/repository.js";
 import type { OrchestrationRepository } from "../orchestration/repository.js";
 import type { OrchestrationService } from "../orchestration/service.js";
 import type { PublicationService } from "../publication/service.js";
+import { FeedbackQueue, type Delivery } from "../github/queue.js";
+import { FeedbackRepository, FeedbackReservationError } from "../github/repository.js";
 import type { JiraRepository } from "../jira/repository.js";
 import type { DispatchRepository } from "./repository.js";
 
@@ -71,6 +74,26 @@ const DispatchInputSchema = z
 export type DispatchInput = z.infer<typeof DispatchInputSchema>;
 
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function manualFeedbackKey(actorId: string, key: string): string {
+  if (!IDEMPOTENCY_KEY_PATTERN.test(key)) {
+    throw new DispatchError(400, "INVALID_REQUEST", "Idempotency-Key header is required");
+  }
+  return `manual:${actorId}:${sha256Hex(key)}`;
+}
+
+// Slash is outside the public key alphabet. Keep the real actor for the shared rate limit.
+function followupKey(sourceKey: string): string {
+  return `feedback/${sha256Hex(sourceKey)}`;
+}
+
+export interface FollowupDispatchInput {
+  receipt: VerifiedPublicationReceipt;
+  objective: string;
+  actor: { id: string; login: string; type: "operator" | "dev-token" | "github" };
+  sourceKey: string;
+  delivery?: Delivery;
+}
 
 function validateTargetRef(ref: string): string {
   if (
@@ -217,6 +240,42 @@ export class DispatchService {
     actor: { id: string; login: string; type: DispatchActorType },
     idempotencyKey: string | undefined,
   ): Promise<DispatchResult> {
+    return this.dispatchPending(rawBody, actor, idempotencyKey);
+  }
+
+  async replayFollowup(parentRunId: string, actorId: string, sourceKey: string): Promise<string | null> {
+    const prior = await this.deps.dispatch.findByKey(actorId, followupKey(sourceKey));
+    if (!prior) return null;
+    if (prior.request.parentRunId !== parentRunId || !prior.runId) {
+      throw new DispatchError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was reused for a different request");
+    }
+    if (prior.state === "failed") throw new DispatchError(502, "DISPATCH_FAILED", "Dispatch previously failed");
+    return prior.runId;
+  }
+
+  async dispatchFollowup(input: FollowupDispatchInput): Promise<DispatchResult> {
+    const { receipt, actor } = input;
+    const { owner, name, id } = receipt.repository;
+    if (!this.deps.config.githubFeedback?.repositories.some((r) => r.id === id && r.owner === owner && r.name === name)) {
+      throw new DispatchError(403, "REPOSITORY_NOT_ALLOWED", "Feedback is not enabled for this repository");
+    }
+    const parent = await this.deps.runs.findById(receipt.runId);
+    if (!parent || !parent.model || !parent.executionMode) throw new FeedbackReservationError("STALE_RECEIPT");
+    validateObjective(input.objective);
+    const key = followupKey(input.delivery ? `${id}:${input.sourceKey}` : input.sourceKey);
+    return this.dispatchPending({
+      repository: `${owner}/${name}`, targetRef: receipt.headSha, model: parent.model,
+      thinkingLevel: parent.thinkingLevel ?? undefined, executionMode: parent.executionMode,
+      startMode: "automatic", supervisionPolicy: "factory_v1", objective: "Address verified pull request feedback",
+    }, actor, key, { ...input, workItemId: parent.workItemId });
+  }
+
+  private async dispatchPending(
+    rawBody: unknown,
+    actor: { id: string; login: string; type: DispatchActorType | "github" },
+    idempotencyKey: string | undefined,
+    followup?: FollowupDispatchInput & { workItemId: string | null },
+  ): Promise<DispatchResult> {
     const validated = this.parseAndValidate(rawBody, actor);
     if (!validated.ok) {
       await this.deps.audit.recordBestEffort({
@@ -228,10 +287,7 @@ export class DispatchService {
       });
       throw validated.error;
     }
-    if (
-      idempotencyKey === undefined ||
-      !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)
-    ) {
+    if (!idempotencyKey || (!followup && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey))) {
       throw new DispatchError(400, "INVALID_REQUEST", "Idempotency-Key header is required");
     }
     const input = validated.input;
@@ -316,9 +372,12 @@ export class DispatchService {
         );
       }
       validateTargetRef(targetRef);
-      objective = validateObjective(
-        input.objective ?? sourceRun.objective ?? "Resume checkpointed run",
+      // A feedback objective is host-only, including when a checkpoint is resumed.
+      const source = await this.deps.pool.query<{ feedback: boolean }>(
+        "SELECT publication_receipt_id IS NOT NULL AS feedback FROM runs WHERE id=$1", [sourceRun.id],
       );
+      objective = validateObjective(input.objective ??
+        (source.rows[0]?.feedback === false ? sourceRun.objective : null) ?? "Resume checkpointed run");
       model = input.model ?? checkpoint.summary.model ?? sourceRun.model ?? "";
       thinkingLevel =
         input.thinkingLevel ?? checkpoint.summary.thinkingLevel ?? sourceRun.thinkingLevel ?? null;
@@ -365,6 +424,7 @@ export class DispatchService {
       resumeFromRunId,
       checkpointId,
       hasPendingAnswer: pendingAnswer !== null,
+      ...(followup ? { parentRunId: followup.receipt.runId, receiptId: followup.receipt.receiptId } : {}),
     };
     const requestHash = sha256Hex(
       stableJson({ ...requestSummary, pendingAnswerHash: pendingAnswer === null ? null : sha256Hex(pendingAnswer) }),
@@ -434,6 +494,7 @@ export class DispatchService {
         result: "failure",
         details: { reason: "github_repository_lookup_failed" },
       });
+      if (followup && error instanceof GitHubApiError && isRetryableGitHubStatus(error.status)) throw error;
       throw new DispatchError(502, "GITHUB_API_ERROR", "GitHub repository validation failed");
     }
 
@@ -447,13 +508,20 @@ export class DispatchService {
     const inserted = await withTransaction(this.deps.pool, async (client) => {
       // Serialize per-repository active count and actor rate-limit checks.
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-repo:${repositoryId}`]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-actor:${actor.id}`]);
+      const feedback = new FeedbackRepository(this.deps.pool);
+      if (followup) {
+        const existing = await this.deps.dispatch.findByKey(actor.id, idempotencyKey, client);
+        if (existing) return { inserted: false as const, existing };
+      }
+      const coalesced = followup && !followup.delivery ? await feedback.activeChild(client, followup.receipt) : null;
       const activeRuns = await client.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM runs
          WHERE repository_id = $1 AND ended_at IS NULL
            AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
         [repositoryId],
       );
-      if (Number(activeRuns.rows[0]?.count ?? 0) >= this.deps.config.maxRunsPerRepository) {
+      if (!coalesced && Number(activeRuns.rows[0]?.count ?? 0) >= this.deps.config.maxRunsPerRepository) {
         throw new DispatchError(429, "TOO_MANY_ACTIVE_RUNS", "Repository has too many active runs");
       }
       const hourAgo = new Date(this.now() - 60 * 60 * 1000).toISOString();
@@ -477,13 +545,21 @@ export class DispatchService {
           requestHash,
           repository: { owner, name, id: repositoryId },
           workflowRef,
-          request: requestSummary,
-          runId: newRunId,
+          request: coalesced ? { ...requestSummary, coalesced: true } : requestSummary,
+          runId: coalesced ?? newRunId,
         },
         client,
       );
       if (!dispatchInserted.inserted) {
         return { inserted: false as const, existing: dispatchInserted.record };
+      }
+      if (coalesced) {
+        // This key consumes actor quota but never creates or sends another dispatch.
+        await this.deps.dispatch.markDispatched(dispatchId, coalesced, client);
+        await this.deps.audit.record({
+          actor, runId: coalesced, action: "run_iterate_coalesced", result: "success", correlationId: idempotencyKey,
+        }, client);
+        return { inserted: false as const, existing: { ...dispatchInserted.record, state: "dispatched" as const } };
       }
       const run = await this.deps.runs.create(
         {
@@ -493,9 +569,9 @@ export class DispatchService {
           githubRunId: null,
           githubRunAttempt: null,
           ref: targetRef,
-          sha: checkpointId !== null ? targetRef : "0".repeat(40),
+          sha: checkpointId !== null || followup ? targetRef : "0".repeat(40),
           target: undefined,
-          objective,
+          objective: followup?.objective ?? objective,
           model,
           ...(thinkingLevel !== null ? { thinkingLevel } : {}),
           executionMode,
@@ -516,7 +592,7 @@ export class DispatchService {
         run.id,
         {
           startMode,
-          supervisionPolicy,
+          supervisionPolicy: followup ? "factory_pr_followup_v1" : supervisionPolicy,
           bootstrapState:
             resumeFromRunId !== null
               ? "skipped_resume"
@@ -526,6 +602,19 @@ export class DispatchService {
         },
         client,
       );
+      if (followup) {
+        const { receipt, delivery, workItemId, sourceKey } = followup;
+        const trigger = !delivery ? "manual" : delivery.action === "completed" ? "ci" : "mention";
+        await feedback.reserve(client, {
+          receipt, trigger, sourceKey, runId: run.id, actorId: actor.id,
+        });
+        if (workItemId && !await this.deps.jira?.linkFollowup(client, workItemId, receipt, run.id, dispatchId)) {
+          throw new DispatchError(409, "WORK_ITEM_SUPERSEDED", "Jira work item is no longer current");
+        }
+        if (delivery && !await FeedbackQueue.admit(client, delivery, receipt.receiptId, run.id)) {
+          throw new FeedbackReservationError("PR_BUSY");
+        }
+      }
       return { inserted: true as const, run };
     });
 

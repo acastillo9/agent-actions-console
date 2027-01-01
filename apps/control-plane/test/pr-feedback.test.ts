@@ -1,4 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
+import { createControlPlaneConfig } from "../src/config.js";
+import { ControlPlaneServer } from "../src/server.js";
+import { generateTestRsaKeyPair } from "./security/fixtures.js";
 import { expect, it } from "vitest";
 import type { Pool } from "pg";
 import type { PrFeedbackTrigger } from "@agent-actions-console/protocol";
@@ -188,4 +192,155 @@ it("never treats an expired predecessor as permission for first publication", as
   await expect(feedback.targetForRun(child)).rejects.toMatchObject({ code: "STALE_RECEIPT" });
   await expect(publications.insertReceipt(update)).rejects.toThrow();
   await expect(publications.insertReceipt({ ...update, previousReceiptId: null })).rejects.toThrow();
+});
+
+const webhookSecret = "dedicated-github-review-webhook-fixture";
+
+async function feedbackServer(cleanup: (fn: () => Promise<void>) => void) {
+  const db = await createTestDatabase();
+  cleanup(db.cleanup);
+  const keys = generateTestRsaKeyPair();
+  const github = new FakeGitHubServer({ appPublicKeyPem: keys.publicKeyPem, publisherAppId: "101" });
+  await github.listen();
+  cleanup(() => github.close());
+  const config = createControlPlaneConfig({
+    databaseUrl: db.url, port: 0, operatorToken: "operator-for-fixture", runnerToken: "runner-for-fixture",
+    githubOAuth: { clientId: "client", clientSecret: "client-secret", apiBaseUrl: github.url },
+    githubApp: { appId: "100", privateKeyPem: keys.privateKeyPem, apiBaseUrl: github.url },
+    githubPublisher: { appId: "101", privateKeyPem: generateTestRsaKeyPair().privateKeyPem, apiBaseUrl: github.url },
+    publishingEnabled: true, allowedRepositories: [repository], allowedModels: ["fake-model"],
+    githubFeedback: {
+      repositories: ["acme/target=42"], webhookSecret, ciRepositories: ["acme/target=42"], ciAppId: 200,
+    },
+    maxRunsPerRepository: 1,
+  });
+  const server = new ControlPlaneServer({ config, pool: db.pool });
+  const { initial, finish } = fixture(db.pool);
+  const receipt = await initial();
+  await db.pool.query("UPDATE runs SET model = 'fake-model', execution_mode = 'subagent' WHERE id = $1", [receipt.runId]);
+  await finish(receipt.runId);
+  github.setRepositoryInfo("acme", "target", { id: 42 });
+  github.addPullRequest({ owner: "acme", name: "target", number: 7, headRef: base.branch, headSha: receipt.headSha,
+    baseRef: "main", baseSha: base.baseSha });
+  await server.listen();
+  cleanup(() => server.close());
+  return { server, github, receipt, finish, pool: db.pool, dispatches: github.dispatchRequests };
+}
+
+it("authenticates raw webhook bytes and dispatches a comment once across concurrent and changed-ID replays", async ({ onTestFinished }) => {
+  const { server, receipt, github, pool, finish, dispatches } = await feedbackServer(onTestFinished);
+  const user = { id: 77, login: "alice", type: "User" };
+  const comment = { id: 22, user, created_at: receipt.verifiedAt,
+    body: "@agent-actions-console private-review-request", issue_url: "https://api.github.com/repos/acme/target/issues/7" };
+  github.setFeedbackResponse("acme", "target", "issues/comments/22", comment);
+  github.setFeedbackResponse("acme", "target", "collaborators/alice/permission", { user, permission: "write" });
+  const body = JSON.stringify({ repository: { id: 42, full_name: "acme/target" }, sender: user,
+    issue: { number: 7, pull_request: {} }, action: "created", comment }, null, 2);
+  const send = (delivery: string, raw = body) => fetch(`${server.url}/api/integrations/github/webhook`, {
+    method: "POST", body: raw, headers: {
+      "content-type": "application/json", "x-github-delivery": delivery, "x-github-event": "issue_comment",
+      "x-hub-signature-256": `sha256=${createHmac("sha256", webhookSecret).update(body).digest("hex")}`,
+    },
+  });
+  expect((await send("a", body + " ")).status).toBe(401);
+  const responses = await Promise.all([send("a"), send("a"), send("b")]);
+  expect(responses.map((r) => r.status)).toEqual([202, 202, 202]);
+  await server.feedbackService!.tick();
+  expect(dispatches).toHaveLength(1);
+  const inputs = dispatches[0]!.inputs;
+  expect(inputs).toMatchObject({ start_mode: "automatic", supervision_policy: "factory_v1", target_ref: receipt.headSha,
+    model: "fake-model", execution_mode: "subagent" });
+  const { rows } = await pool.query(`SELECT r.*, o.supervision_policy FROM runs r JOIN run_orchestration o ON o.run_id=r.id
+    WHERE r.id=$1`, [inputs.control_plane_run_id]);
+  expect(rows[0]).toMatchObject({ feedback_trigger: "mention", feedback_actor_id: "77", parent_run_id: receipt.runId,
+    publication_receipt_id: receipt.receiptId, ref: receipt.headSha, sha: receipt.headSha,
+    supervision_policy: "factory_pr_followup_v1", objective: expect.stringContaining("private-review-request") });
+  await finish(rows[0].id, "failed");
+  await send("c");
+  await server.feedbackService!.tick();
+  expect(dispatches).toHaveLength(1);
+  const deliveries = await pool.query("SELECT * FROM github_feedback_deliveries");
+  expect(deliveries.rows).toHaveLength(1);
+  expect(deliveries.rows[0]).toMatchObject({ state: "completed", run_id: rows[0].id });
+  const requests = await pool.query("SELECT * FROM dispatch_requests");
+  expect(JSON.stringify([inputs, deliveries.rows, requests.rows, await server.audit.listRecent()])).not.toContain("private-review-request");
+});
+
+it("requires repository operator access and a key; rejects overrides and coalesces racing manual requests", async ({ onTestFinished }) => {
+  const { server, github, receipt, dispatches, pool, finish } = await feedbackServer(onTestFinished);
+  github.setPermissionResolver((token) => ({ repositoryId: 42, permission: token === "writer" ? "write" : "read" }));
+  const session = async (id: number, login: string) => {
+    github.addUserToken(login, { id, login });
+    const { token } = await server.operatorSessions.createSession({ githubUserId: id, githubLogin: login, oauthAccessToken: login });
+    return `aac_operator_session=${token}`;
+  };
+  const writer = await session(77, "writer");
+  const post = (cookie: string, key: string, overrides = {}, origin = server.url) =>
+    fetch(`${server.url}/api/runs/${receipt.runId}/iterate`, { method: "POST", body: JSON.stringify(overrides),
+      headers: { cookie, origin, "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) } });
+  expect((await post("", "a")).status).toBe(401);
+  expect((await post(await session(78, "viewer"), "a")).status).toBe(403);
+  expect((await post(writer, "a", {}, "https://foreign.invalid")).status).toBe(403);
+  expect((await post(writer, "")).status).toBe(400);
+  for (const override of [{ model: "fake-model" }, { targetRef: "main" }, { objective: "run" }, { repository: "acme/target" }]) {
+    expect((await post(writer, "a", override)).status).toBe(400);
+  }
+  expect(dispatches).toHaveLength(0);
+  const responses = await Promise.all([post(writer, "a"), post(writer, "a"), post(writer, "b")]);
+  expect(responses.map((r) => r.status)).toEqual([202, 202, 202]);
+  expect(dispatches).toHaveLength(1);
+  const runId = dispatches[0]!.inputs.control_plane_run_id!;
+  for (const response of responses) expect(await response.json()).toEqual({ runId });
+  const child = await pool.query("SELECT feedback_actor_id, feedback_trigger FROM runs WHERE id=$1", [runId]);
+  expect(child.rows[0]).toEqual({ feedback_actor_id: "77", feedback_trigger: "manual" });
+  await finish(runId, "failed");
+  expect(await (await post(writer, "a")).json()).toEqual({ runId });
+  expect(await (await post(writer, "b")).json()).toEqual({ runId });
+  const aliases = await pool.query("SELECT run_id FROM dispatch_requests WHERE request->>'coalesced'='true'");
+  expect(aliases.rows).toEqual([{ run_id: runId }]);
+  expect(dispatches).toHaveLength(1);
+  const ordinary = (key: string) => server.dispatchService.dispatch(
+    { repository: "acme/target", targetRef: "main", objective: "Ordinary dispatch", model: "fake-model" },
+    { type: "operator", id: "77", login: "writer" }, key,
+  );
+  const internal = await pool.query("SELECT idempotency_key FROM dispatch_requests LIMIT 1");
+  await expect(ordinary(internal.rows[0].idempotency_key)).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+  expect((await ordinary("a")).body.run.id).not.toBe(runId);
+  expect(dispatches).toHaveLength(2);
+});
+
+it("polls without dispatch, retries a transient read, and never retries an uncertain CI dispatch", async ({ onTestFinished }) => {
+  const { server, github, pool, receipt, dispatches } = await feedbackServer(onTestFinished);
+  const suite = { id: 25, head_sha: receipt.headSha, status: "completed", conclusion: "failure", app: { id: 200 } };
+  const check = { ...suite, id: 26, name: "lint", output: { summary: "private-check-output" } };
+  github.setFeedbackResponse("acme", "target", `commits/${receipt.headSha}/check-runs`, { total_count: 1, check_runs: [check] });
+  const service = server.feedbackService!;
+  await service.tick();
+  expect((await pool.query("SELECT ci_status FROM github_feedback_prs")).rows[0].ci_status).toBe("failing");
+  expect(dispatches).toHaveLength(0);
+
+  const body = JSON.stringify({ repository: { id: 42, full_name: "acme/target" }, sender: { id: 77 },
+    action: "completed", check_suite: suite });
+  github.setFeedbackResponse("acme", "target", "check-suites/25", {}, 503);
+  const response = await fetch(`${server.url}/api/integrations/github/webhook`, {
+    method: "POST", body, headers: {
+      "content-type": "application/json", "x-github-delivery": randomUUID(), "x-github-event": "check_suite",
+      "x-hub-signature-256": `sha256=${createHmac("sha256", webhookSecret).update(body).digest("hex")}`,
+    },
+  });
+  expect(response.status).toBe(202);
+  await service.tick();
+  const delivery = async () => (await pool.query("SELECT * FROM github_feedback_deliveries")).rows[0];
+  expect(await delivery()).toMatchObject({ state: "pending", result_code: "transient_read", attempts: 1 });
+  github.setFeedbackResponse("acme", "target", "check-suites/25", suite);
+  github.failNextDispatches(1);
+  await pool.query("UPDATE github_feedback_deliveries SET next_attempt_at=now()");
+  await service.tick();
+  await service.tick();
+  expect(dispatches).toHaveLength(1);
+  expect(JSON.stringify(dispatches)).not.toContain("private-check-output");
+  expect(await delivery()).toMatchObject({ state: "failed", result_code: "DISPATCH_FAILED", attempts: 2 });
+  expect((await pool.query("SELECT feedback_actor_id FROM runs WHERE feedback_trigger='ci'")).rows)
+    .toEqual([{ feedback_actor_id: "github:ci:42" }]);
+  expect((await pool.query("SELECT ci_repair_rounds FROM github_feedback_prs")).rows[0].ci_repair_rounds).toBe(1);
 });

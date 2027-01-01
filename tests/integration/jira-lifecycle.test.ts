@@ -758,7 +758,10 @@ describe("Jira lifecycle synchronization and rollout", () => {
   it(
     "runs To Do -> Ready -> supervised factory -> verified PR -> Jira In Review with no auto-merge or Done",
     async () => {
-      const harness = await createLifecycleHarness();
+      const harness = await createLifecycleHarness({ configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret: "dedicated-feedback-secret-for-jira-test" },
+        dispatchTimeoutMs: 60_000,
+      } });
       const issue = addIssue(harness, {
         key: "PROJ-301",
         summary: "factory:push lifecycle delivery",
@@ -961,6 +964,46 @@ describe("Jira lifecycle synchronization and rollout", () => {
         [issue.issueId],
       );
       expect(afterConflict.rows[0]).toEqual({ work_items: "1", runs: "1" });
+
+      // Queue the stale closure behind the admission's row lock. Both readers
+      // see the finished parent until admission commits the child pointer.
+      const { server, db } = harness;
+      await server.jiraService!.close();
+      await db.pool.query("UPDATE work_items SET active=true, state='dispatched' WHERE id=$1", [workItem.id]);
+      const blocker = await db.pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT id FROM work_items WHERE id=$1 FOR UPDATE", [workItem.id]);
+        const iterate = () => fetch(`${server.url}/api/runs/${runId}/iterate`, {
+          method: "POST", headers: { authorization: `Bearer ${DEV_OPERATOR_TOKEN}`, "idempotency-key": randomUUID() },
+        });
+        const waiting = (count: number) => waitForCondition(async () => {
+          const blocked = await db.pool.query(`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+            AND wait_event_type='Lock' AND query LIKE '%work_items%'`);
+          return blocked.rows.length >= count;
+        }, 5_000, "work item lock wait");
+        const iteration = iterate();
+        await waiting(1);
+        const staleClosure = server.jiraRepo.closeEndedWorkItems();
+        await waiting(2);
+        await blocker.query("COMMIT");
+        const response = await iteration;
+        expect(response.status).toBe(202);
+        const { runId: child } = await response.json() as { runId: string };
+        expect(await staleClosure).toBe(0);
+        const linked = await server.jiraRepo.findWorkItemById(String(workItem.id));
+        expect(linked).toMatchObject({ runId: child, active: true, publicationRef: null,
+          priorPublicationRef: { receiptId: receipt!.receiptId } });
+        expect((await server.runs.findById(child))?.workItemId).toBe(workItem.id);
+        const { desiredState } = (await server.jiraOutbox.syncSnapshotForWorkItem(String(workItem.id)))!;
+        expect(desiredState).toBe('in_progress');
+        await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [child]);
+        await server.jiraRepo.closeEndedWorkItems();
+        expect((await iterate()).status).toBe(202);
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+      }
 
       // No secrets, raw issue content, or credentials in DB/audit/outbox/comments.
       const scans = await Promise.all([

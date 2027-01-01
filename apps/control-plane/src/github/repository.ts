@@ -3,6 +3,7 @@ import {
   MAX_CI_REPAIR_ROUNDS,
   PrFollowupTargetSchema,
   type PrFeedbackTrigger,
+  type PrFeedbackSnapshot,
   type PrFollowupTarget,
   type VerifiedPublicationReceipt,
 } from "@agent-actions-console/protocol";
@@ -24,6 +25,48 @@ export class FeedbackReservationError extends Error {
 
 export class FeedbackRepository {
   constructor(private readonly pool: Pool) {}
+
+  async latestForEvent(repositoryId: number, prNumber: number | null, headSha: string | null) {
+    const { rows } = await this.pool.query<{ id: string; run_id: string }>(
+      `SELECT p.id, p.run_id FROM publication_receipts p
+       JOIN github_feedback_prs f ON f.latest_receipt_id=p.id
+       WHERE p.repository_id=$1 AND ($2::bigint IS NULL OR p.pr_number=$2)
+         AND ($3::text IS NULL OR p.head_sha=$3) LIMIT 2`, [repositoryId, prNumber, headSha],
+    );
+    if (rows.length > 1) throw new FeedbackReservationError("STALE_RECEIPT");
+    return rows[0];
+  }
+
+  /** Only an unfinished direct sibling for this exact revision may back a manual alias. */
+  async activeChild(client: PoolClient, receipt: VerifiedPublicationReceipt): Promise<string | null> {
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT r.id FROM runs r JOIN github_feedback_prs f ON f.latest_receipt_id=r.publication_receipt_id
+       JOIN publication_receipts p ON p.id=f.latest_receipt_id AND p.run_id=r.parent_run_id
+       WHERE r.repository_id=$1 AND f.repository_id=$1 AND f.pr_number=$2 AND r.parent_run_id=$3
+         AND r.publication_receipt_id=$4 AND r.ended_at IS NULL AND r.cancel_requested_at IS NULL
+         AND r.status NOT IN ('completed','failed','cancelled','checkpointed')
+       LIMIT 1 FOR SHARE OF r, f, p`,
+      [receipt.repository.id, receipt.prNumber, receipt.runId, receipt.receiptId],
+    );
+    return rows[0]?.id ?? null;
+  }
+
+  async nextRefresh(repositoryIds: number[]): Promise<string | null> {
+    const { rows } = await this.pool.query<{ run_id: string }>(
+      `SELECT p.run_id FROM github_feedback_prs f JOIN publication_receipts p ON p.id=f.latest_receipt_id
+       WHERE f.repository_id=ANY($1::bigint[]) AND (checked_at IS NULL OR checked_at < now()-interval '5 minutes')
+       ORDER BY checked_at NULLS FIRST LIMIT 1`, [repositoryIds],
+    );
+    return rows[0]?.run_id ?? null;
+  }
+
+  async recordStatus(receipt: VerifiedPublicationReceipt, status: PrFeedbackSnapshot["ciStatus"]): Promise<void> {
+    await this.pool.query(
+      `UPDATE github_feedback_prs SET ci_status=$4, checked_at=now()
+       WHERE repository_id=$1 AND pr_number=$2 AND latest_receipt_id=$3`,
+      [receipt.repository.id, receipt.prNumber, receipt.receiptId, status],
+    );
+  }
 
   /** Null means an ordinary run, not a child whose immutable prerequisite expired. */
   async targetForRun(runId: string, queryable: Queryable = this.pool): Promise<PrFollowupTarget | null> {
