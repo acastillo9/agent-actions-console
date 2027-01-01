@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { readBounded, type DnsTarget, type Exchange } from "./upstream.js";
+import { COPILOT_TOKEN_HOST, readBounded, type DnsTarget, type Exchange } from "./upstream.js";
 
 // These are the endpoints and request formats in the pinned Pi 1.12.0 catalog.
 // Neither the target checkout nor a field in auth.json may supply an origin.
 const COPILOT: DnsTarget = { endpoint: "copilot-individual", hostname: "api.individual.githubcopilot.com" };
-const COPILOT_TOKEN_ENDPOINT: DnsTarget = { endpoint: "copilot-token", hostname: "api.github.com" };
+const COPILOT_TOKEN_ENDPOINT: DnsTarget = { endpoint: "copilot-token", hostname: COPILOT_TOKEN_HOST };
 const COPILOT_HEADERS = {
   "user-agent": "GitHubCopilotChat/0.35.0",
   "editor-version": "vscode/1.107.0",

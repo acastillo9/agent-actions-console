@@ -158,6 +158,8 @@ authenticates matching inference requests outside the sandbox. Use a literal `ap
 OpenCode Go or Copilot, or GitHub.com Copilot OAuth. Command-based keys are unsupported.
 
 - **GitHub Copilot subscriptions:** Run `pi auth login github-copilot` in a trusted local environment.
+  The runner host needs HTTPS access to `1.1.1.1:443` and `1.0.0.1:443` (`cloudflare-dns.com`) for the fixed
+  `api.github.com` A-record query. See [runner isolation](/operations#runner-isolation).
   The host exchanges the `refresh` field at `https://api.github.com/copilot_internal/v2/token` and
   caches the short-lived token in memory. The guest cannot perform this exchange. The proxy accepts
   the individual, business and enterprise `githubcopilot.com` API hosts. Custom enterprise login

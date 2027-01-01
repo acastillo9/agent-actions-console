@@ -4,17 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { connect } from "node:tls";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startEgress, type EgressConfig } from "../../src/sandbox/proxy.js";
 import { publicAddress, requestPublic, type Exchange, type Outbound } from "../../src/sandbox/upstream.js";
+import { dnsReply, githubAnswer } from "./dns-fixture.js";
 
-const resolve4 = vi.hoisted(() => vi.fn());
+const { resolve4, get } = vi.hoisted(() => ({ resolve4: vi.fn(), get: vi.fn() }));
 vi.mock("node:dns/promises", () => ({
   lookup: vi.fn(),
   Resolver: class { resolve4 = resolve4; },
 }));
 vi.mock(import("node:https"), async (original) => ({
   ...await original(),
+  get,
   request: () => { throw new Error("unexpected external request"); },
 }));
 
@@ -29,6 +31,10 @@ const copilot = "api.individual.githubcopilot.com";
 const inference = "/inference/go/openai/v1/chat/completions";
 const config = { authJson, model: "opencode-go/kimi-k3.1-pro", publicUrl: "https://console.example.org" };
 const cleanups: Array<() => void> = [];
+
+beforeEach(() => {
+  get.mockReset().mockImplementation(dnsReply(githubAnswer("140.82.113.6")));
+});
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
@@ -127,6 +133,7 @@ describe("host egress policy", () => {
     ], { "content-type": "text/event-stream; charset=utf-8", "set-cookie": [`key=${key}`], "x-debug": key }));
     await f.preflight(new AbortController().signal);
     expect(resolve4).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
     expect(Object.keys(JSON.parse(f.auth))).toEqual(["opencode-go"]);
     expect(f.auth).not.toContain(key);
     expect(f.auth).not.toContain(refresh);
@@ -184,6 +191,9 @@ describe("host egress policy", () => {
     expect(f.auth).not.toContain("refresh");
     expect(f.auth).not.toContain("old-access");
     expect((await f.send("api.github.com", "/copilot_internal/v2/token")).status).toBe(403);
+    expect((await f.send("cloudflare-dns.com", "/dns-query?name=api.github.com&type=A")).status).toBe(403);
+    expect((await f.send("1.1.1.1")).status).toBe(403);
+    expect(get).not.toHaveBeenCalled();
     for (let i = 0; i < 2; i++) {
       const response = await f.send(copilot, "/responses", { model: "gpt-6.3-astra" });
       expect(response.body).toBe("[REDACTED][REDACTED]");
@@ -196,10 +206,11 @@ describe("host egress policy", () => {
   });
 
   it("preflights the Copilot routes without sending credentials or a model request", async () => {
-    resolve4.mockResolvedValue(["140.82.112.21"]);
+    resolve4.mockImplementation(async (name: string) => name === "api.github.com." ? ["127.0.0.1"] : ["140.82.112.21"]);
     const f = await fixture({ model: "github-copilot/gpt-6.3-astra" });
     await f.preflight(new AbortController().signal);
-    expect(resolve4.mock.calls).toEqual([["api.github.com."], [`${copilot}.`]]);
+    expect(get).toHaveBeenCalledOnce();
+    expect(resolve4).toHaveBeenCalledExactlyOnceWith(`${copilot}.`);
     expect(f.calls).toHaveLength(0);
     expect(f.denials).toEqual([]);
   });
@@ -212,12 +223,13 @@ describe("host egress policy", () => {
     });
     await expect(f.preflight(new AbortController().signal)).rejects.toThrow(/^Sandbox DNS check failed \(copilot-individual: dns-error\)$/);
     expect(resolve4).toHaveBeenCalledExactlyOnceWith(`${copilot}.`);
+    expect(get).not.toHaveBeenCalled();
     expect(f.denials).toEqual(["upstream: copilot-individual: dns-error"]);
     expect(f.calls).toHaveLength(0);
   });
 
   it("reports a blocked token exchange separately and stops before inference", async () => {
-    resolve4.mockResolvedValue(["10.2.3.4"]);
+    get.mockImplementationOnce(dnsReply(githubAnswer("10.2.3.4")));
     const f = await fixture({ model: "github-copilot/gpt-6.3-astra" }, requestPublic);
     await expect(f.preflight(new AbortController().signal)).rejects.toThrow(/copilot-token: private/);
     expect(f.calls).toHaveLength(0);
@@ -228,10 +240,11 @@ describe("host egress policy", () => {
     resolve4.mockResolvedValue(["140.82.112.21"]);
     const f = await fixture({ model: "github-copilot/gpt-6.3-astra" }, requestPublic);
     await f.preflight(new AbortController().signal);
-    resolve4.mockResolvedValueOnce(["127.0.0.1"]);
+    get.mockImplementationOnce(dnsReply(githubAnswer("127.0.0.1")));
     const result = await f.send(copilot, "/responses", { model: "gpt-6.3-astra" });
     expect(result).toMatchObject({ status: 403, body: "" });
     expect(f.calls).toHaveLength(1);
+    expect(get).toHaveBeenCalledTimes(2);
     expect(f.denials).toEqual(["address: copilot-token: loopback"]);
   });
 
@@ -243,7 +256,8 @@ describe("host egress policy", () => {
       authJson: JSON.stringify({ "github-copilot": { type: "oauth", refresh, access, expires: Date.now() + 360_000 } }),
     }, async () => reply([access], {}, 403));
     await f.preflight(new AbortController().signal);
-    expect(resolve4.mock.calls).toEqual([["api.github.com."], ["api.enterprise.githubcopilot.com."]]);
+    expect(get).toHaveBeenCalledOnce();
+    expect(resolve4).toHaveBeenCalledExactlyOnceWith("api.enterprise.githubcopilot.com.");
     expect(await f.send(copilot, "/responses", { model: "gpt-6.3-astra" })).toMatchObject({ status: 403, body: "" });
     expect(f.calls[0]).toMatchObject({ hostname: "api.enterprise.githubcopilot.com", endpoint: "copilot-enterprise" });
     expect(f.denials).toEqual([]);

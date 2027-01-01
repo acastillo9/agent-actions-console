@@ -113,6 +113,7 @@ flowchart LR
   Pi --> Bridge
   Bridge -- "Unix socket" --> Egress
   Egress -- "Authenticated HTTPS" --> Model["Selected model API"]
+  Egress -- "Copilot OAuth: api.github.com A query" --> DNS["Cloudflare DNS over HTTPS"]
   Lifecycle --> LocalRun
   OpWS -- "WSS BridgeEvent tail" --> Socket
   API -- "history + run list/detail + checkpoint metadata" --> Hydrate
@@ -143,10 +144,12 @@ memory. The local loopback bridge uses its normal Pi configuration unless `--san
    entirely on the host. For Copilot, `LocalRun.start()` checks DNS after runner registration and
    before checkpoint restore or Pi startup. This lets the console record a failed check before
    bootstrap sends a prompt. The check makes no authentication or inference requests.
-   `upstream.ts` queries absolute DNS A records for the fixed Copilot endpoints, validates the
-   entire answer again on each connection, pins one public IPv4 address and verifies TLS against
-   the configured host name. The proxy drops upstream error bodies, redirects and sensitive
-   headers, and filters injected credentials even across streamed response chunks.
+   For Copilot OAuth, `upstream.ts` resolves the token host `api.github.com` through a fixed
+   Cloudflare DNS-over-HTTPS request. The resolver receives only the public A-record question.
+   Copilot inference hosts still use the runner's DNS servers. For each connection the proxy
+   validates a fresh answer in full, pins one public IPv4 address and verifies TLS against the
+   original host name. It drops upstream error bodies, redirects and sensitive headers, and
+   filters injected credentials even across streamed response chunks.
 4. The only other routes are unauthenticated health reads at the configured control-plane URL
    and optional registry reads. Denials use the existing `diagnostic` event with a fixed reason,
    at most once per reason per run. DNS failures include fixed endpoint and failure labels.

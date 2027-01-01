@@ -79,6 +79,7 @@ flowchart LR
   Client --> Pi --> SP
   Pi -->|Unix socket| Egress
   Egress -->|verified HTTPS| Provider["Selected model API"]
+  Egress -->|fixed public A query for Copilot OAuth| DNS["Cloudflare DNS over HTTPS"]
   Client --> Session
   Client -->|runner-auth checkpoint API| TLS
 ```
@@ -309,11 +310,17 @@ flowchart LR
   authority, pins a public IPv4 DNS result for each upstream connection, rejects mixed public and
   special-use answers (including loopback, RFC1918 and link-local `169.254.169.254`), and verifies
   upstream TLS using the original DNS name. IP literals, IPv6, wildcards and redirects are denied.
-  For the fixed Copilot token and model endpoints, the host queries absolute A records through
-  the runner's configured DNS servers. This avoids local host aliases and search suffixes. Each
-  connection requires a fresh all-public result, including when a refreshed token selects a new
-  plan endpoint. The proxy never falls back to a preflight address or another resolution method
-  after an unsafe answer.
+  Some hosted runners resolve `api.github.com` to loopback. For Copilot OAuth only, the host
+  sends a fixed A-record question for that name to `1.1.1.1:443` with TLS identity and HTTP Host
+  `cloudflare-dns.com`. Only a transient connection failure before response headers can trigger
+  a second attempt at `1.0.0.1:443` with the same TLS identity and deadline.
+  Cloudflare sees the runner's source IP, query and timing. No guest input,
+  provider credentials or repository data enter the query. The resolver adds no guest route.
+  The host rejects redirects, encoded or oversized responses, truncated answers, aliases, unrelated
+  names and non-A records. It independently validates the complete IP set and verifies GitHub's
+  certificate for `api.github.com` before sending credentials. Resolver failure stops the request;
+  there is no fallback to runner DNS or a cached preflight address. Inference endpoints continue
+  to use fresh absolute A queries through the runner's DNS servers, including after a plan change.
   The only authenticated guest operation is a POST matching the selected model, provider route and
   random decoy in the guest's `auth.json`. Copilot OAuth refresh uses a fixed host-only GitHub
   endpoint; an account token can select only a known Copilot API host. Credential-free reads are
