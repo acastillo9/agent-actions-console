@@ -11,6 +11,7 @@ import {
   type BrowserCommand,
   type JiraSyncTarget,
   type JiraSyncCategory,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 import {
   ControlPlaneServer,
@@ -26,7 +27,7 @@ import {
 } from "@agent-actions-console/runner-bridge";
 import { createTestDatabase, type TestDatabase } from "../../apps/control-plane/test/db-helper.js";
 import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/fixtures.js";
-import { FakeGitHubServer } from "../fixtures/fake-github.js";
+import { FakeGitHubServer, sendGitHubFeedback } from "../fixtures/fake-github.js";
 import {
   FakeJiraServer,
   sendJiraWebhook,
@@ -434,7 +435,7 @@ async function waitForIssueStatus(
 
 function createLifecycleRunner(
   harness: LifecycleHarness,
-  input: { runId: string; githubRunId: number; objective: string },
+  input: { runId: string; githubRunId: number; objective: string; pin?: string; thinkingLevel?: ThinkingLevel },
 ): RemoteRunner {
   const bridgeConfig = createBridgeConfig(
     {
@@ -460,8 +461,9 @@ function createLifecycleRunner(
       repositoryId: 42,
       githubRunId: input.githubRunId,
       githubRunAttempt: 1,
-      ref: "main",
-      sha: harness.baseSha,
+      ref: input.pin ?? "main",
+      sha: input.pin ?? harness.baseSha,
+      ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
       target: harness.targetDir,
       objective: input.objective,
       model: "kimi-k3.1-pro",
@@ -480,7 +482,8 @@ function createLifecycleRunner(
     { CONTROL_PLANE_RUNNER_TOKEN: DEV_RUNNER_TOKEN },
     ROOT,
   );
-  const runner = new RemoteRunner({ bridgeConfig, remoteConfig, env: {}, onLog: () => undefined });
+  const env = input.pin ? { FAKE_PI_FOLLOWUP_CWD: harness.targetDir } : {};
+  const runner = new RemoteRunner({ bridgeConfig, remoteConfig, env, onLog: () => undefined });
   cleanups.push(async () => {
     await Promise.race([
       runner.cancel("test cleanup").catch(() => undefined),
@@ -754,6 +757,166 @@ describe("Jira lifecycle synchronization and rollout", () => {
       mode: "enabled",
     });
   }, 60_000);
+
+  it("takes a signed review through a pinned child, fresh finish and the same verified Jira PR", async () => {
+    const webhookSecret = "dedicated-review-webhook-secret-for-jira";
+    const harness = await createLifecycleHarness({
+      configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret },
+        dispatchTimeoutMs: 60_000,
+      },
+      jiraOverrides: { effortFieldId: "customfield_10043" },
+    });
+    const { server, github, jira, bareRemote, tempDir } = harness;
+    // Drive the worker explicitly so the negative identity case cannot race the next delivery.
+    const feedback = server.feedbackService!;
+    await feedback.close();
+    const issue = addIssue(harness, { summary: "factory:push supervised revision" });
+    jira.setExtraField(issue.issueId, "customfield_10043", "high");
+    expect((await sendReadyWebhook(harness, issue)).status).toBe(202);
+    const item = await waitForWorkItem(harness, issue.issueId, (row) => row.state === "dispatched");
+    const parentId = String(item.run_id);
+    const parentOperator = await connectOperator(harness, parentId);
+    await attachApprovalResponder(harness, parentOperator, parentId, issue.issueId, { finishChoice: "push_pr" });
+    const transport = {
+      model: "kimi-k3.1-pro", thinking_level: "high", execution_mode: "inline",
+      start_mode: "automatic", supervision_policy: "factory_v1",
+    };
+    const initial = github.dispatchRequests[0]!.inputs;
+    expect(initial).toMatchObject({ ...transport, control_plane_run_id: parentId });
+    const parent = createLifecycleRunner(harness, {
+      runId: parentId, githubRunId: 9401, objective: initial.objective!, thinkingLevel: "high",
+    });
+    parent.start();
+    await waitForPublicationState(harness, parentId, "verified");
+    parentOperator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    await parentOperator.waitFor((event) => event.type === "run_finalized");
+    expect((await parent.stopped).exitCode).toBe(0);
+    const prior = (await server.publications.receiptForRun(parentId))!;
+    const states: string[] = [];
+    const observe = async (state: JiraSyncCategory, status: string) => {
+      await waitForIssueStatus(harness, issue.issueId, status);
+      const sync = await waitForSyncState(harness, String(item.id), (row) => row.applied_state === state);
+      states.push(String(sync.applied_state));
+    };
+    await observe("in_review", "In Review");
+
+    const user = { id: 77, login: "reviewer", type: "User" };
+    const review = {
+      id: 91, user, commit_id: prior.headSha, state: "CHANGES_REQUESTED",
+      body: `@agent-actions-console private-review-fix ${webhookSecret}`,
+      pull_request_url: `https://api.github.com/repos/acme/target/pulls/${prior.prNumber}`,
+    };
+    const payload = {
+      repository: { id: 42, full_name: "acme/target" }, sender: user,
+      pull_request: { number: prior.prNumber, head: { sha: prior.headSha } },
+    };
+    github.setFeedbackResponse("acme", "target", "collaborators/reviewer/permission", { user, permission: "write" });
+    // A signed inline request whose live author differs is not authorization.
+    github.setFeedbackResponse("acme", "target", "pulls/comments/91", { ...review, user: { ...user, id: 78 } });
+    expect((await sendGitHubFeedback(server.url, webhookSecret, "pull_request_review_comment", {
+      ...payload, action: "created", comment: review,
+    })).status).toBe(202);
+    await feedback.tick();
+    expect(github.dispatchRequests).toHaveLength(1);
+    const ignored = await harness.db.pool.query("SELECT state, result_code FROM github_feedback_deliveries");
+    expect(ignored.rows).toEqual([{ state: "ignored", result_code: "unverified" }]);
+    github.setFeedbackResponse("acme", "target", `pulls/${prior.prNumber}/reviews/91`, review);
+    expect((await sendGitHubFeedback(server.url, webhookSecret, "pull_request_review", {
+      ...payload, action: "submitted", review,
+    })).status).toBe(202);
+    await feedback.tick();
+    expect(github.dispatchRequests).toHaveLength(2);
+    const inputs = github.dispatchRequests[1]!.inputs;
+    const childId = inputs.control_plane_run_id!;
+    expect(childId).not.toBe(parentId);
+    expect(inputs).toMatchObject({
+      ...transport, target_ref: prior.headSha, objective: "Address verified pull request feedback",
+    });
+    const child = await harness.db.pool.query(
+      `SELECT objective, feedback_actor_id, feedback_trigger, parent_run_id, publication_receipt_id, work_item_id
+       FROM runs WHERE id=$1`, [childId],
+    );
+    expect(child.rows[0]).toMatchObject({
+      feedback_actor_id: "77", feedback_trigger: "mention", parent_run_id: parentId,
+      publication_receipt_id: prior.receiptId, work_item_id: item.id,
+      objective: expect.stringContaining("private-review-fix"),
+    });
+    expect(child.rows[0].objective).not.toContain(webhookSecret);
+    expect(JSON.stringify([inputs, await server.audit.listRecent()])).not.toContain("private-review-fix");
+    await observe("in_progress", "In Progress");
+
+    const targetDir = join(tempDir, "followup");
+    git(tempDir, ["clone", "--quiet", "--no-checkout", bareRemote, targetDir]);
+    git(targetDir, ["checkout", "--quiet", "--detach", inputs.target_ref!]);
+    git(targetDir, ["remote", "set-url", "origin", "https://github.com/acme/target.git"]);
+    const operator = await connectOperator(harness, childId);
+    const runner = createLifecycleRunner({
+      ...harness, targetDir, sessionDir: join(tempDir, "child-sessions"), artifactDir: join(tempDir, "child-artifacts"),
+    }, {
+      runId: childId, githubRunId: 9402, objective: inputs.objective!, pin: inputs.target_ref!, thinkingLevel: "high",
+    });
+    runner.start();
+    const dialog = await operator.waitFor((event) => event.type === "extension_ui_request" && event.payload.method === "select");
+    if (dialog.type !== "extension_ui_request") throw new Error("Expected a finish dialog");
+    const choice = "Update existing pull request";
+    expect(dialog.payload).toMatchObject({ title: expect.stringMatching(/^Finish approval/), options: [choice, "Keep branch (no push)"] });
+    const prompts = await harness.db.pool.query(
+      "SELECT request->>'message' AS message FROM commands WHERE run_id=$1 AND command_type='prompt' AND sender='bootstrap'",
+      [childId],
+    );
+    expect(prompts.rows).toEqual([{ message: child.rows[0].objective }]);
+    await waitForPublicationState(harness, childId, "awaiting_approval");
+    const pending = (await server.publications.snapshotForRun(childId))!;
+    expect(pending.candidate?.followup).toMatchObject({ publicationReceiptId: prior.receiptId, priorHeadSha: prior.headSha });
+    expect(pending.candidate?.diff.files.map((file) => file.path)).toEqual(["review-fix.txt"]);
+    expect(git(targetDir, ["branch", "--show-current"])).toBe(prior.branch);
+    expect(git(targetDir, ["rev-parse", "HEAD^"])).toBe(prior.headSha);
+    const remoteHead = () => git(bareRemote, ["rev-parse", `refs/heads/${prior.branch}`]);
+    expect(remoteHead()).toBe(prior.headSha);
+    expect(await server.publications.receiptForRun(childId)).toBeNull();
+    operator.send({
+      type: "dialog_response", requestId: dialog.payload.requestId, response: { value: choice },
+      publicationRequestId: pending.requestId, candidateHash: pending.candidateHash!,
+    }, nextCommandId("update"));
+    await operator.waitFor((event) => event.type === "workflow_report" && event.payload.reportType === "approval" &&
+      event.payload.approvalKind === "finish" && event.payload.approved === true && event.payload.selectedChoice === choice);
+    await waitForPublicationState(harness, childId, "verified");
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
+      payload: { status: "completed", finishOption: "push_pr", publicationReceipt: { runId: childId, prNumber: prior.prNumber } },
+    });
+    expect((await runner.stopped).exitCode).toBe(0);
+    expect(await server.runs.findById(childId)).toMatchObject({ githubRunId: 9402, ref: prior.headSha, sha: prior.headSha });
+    const orchestration = await server.orchestrationRepo.snapshot(childId);
+    expect(orchestration).toMatchObject({
+      supervisionPolicy: "factory_pr_followup_v1", factoryState: "completed", verificationException: null,
+      gates: { bootstrap: "satisfied", execution: "completed", review: "completed", verification: "passed", publication: "verified" },
+      approvals: [{
+        kind: "finish", approved: true, selectedChoice: choice, actorId: "dev", dialogRequestId: dialog.payload.requestId,
+        publicationRequestId: pending.requestId, candidateHash: pending.candidateHash, approvalConsumedAt: expect.any(String),
+      }],
+    });
+    const originalDecision = await server.orchestrationRepo.findLatestFinishApproval(parentId);
+    expect(originalDecision?.approved).toBe(true);
+    expect(orchestration!.approvals[0]!.id).not.toBe(originalDecision!.id);
+    expect(await server.publications.receiptForRun(parentId)).toEqual(prior);
+    const updated = (await server.publications.receiptForRun(childId))!;
+    expect(updated).toMatchObject({
+      revision: 2, previousReceiptId: prior.receiptId, prNumber: prior.prNumber, prUrl: prior.prUrl,
+      headSha: git(targetDir, ["rev-parse", "HEAD"]), baseSha: prior.baseSha, verificationSource: "github_api",
+    });
+    expect(remoteHead()).toBe(updated.headSha);
+    expect(github.pullCreateRequests).toHaveLength(1);
+    expect(github.pulls).toMatchObject([{ number: prior.prNumber, merged: false, state: "open" }]);
+    await observe("in_review", "In Review");
+    expect(states).toEqual(['in_review','in_progress','in_review']);
+    await waitForWorkItem(harness, issue.issueId, (row) => row.run_id === childId && row.active === false);
+    expect(await server.jiraOutbox.syncSnapshotForWorkItem(String(item.id))).toMatchObject({
+      verifiedPublication: { receiptId: updated.receiptId, prUrl: prior.prUrl },
+    });
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(2);
+  }, 180_000);
 
   it(
     "runs To Do -> Ready -> supervised factory -> verified PR -> Jira In Review with no auto-merge or Done",

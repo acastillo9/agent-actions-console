@@ -24,13 +24,14 @@ import {
   createRemoteConfig,
 } from "@agent-actions-console/runner-bridge";
 import { createTestDatabase, type TestDatabase } from "../../apps/control-plane/test/db-helper.js";
-import { FakeGitHubServer } from "../fixtures/fake-github.js";
+import { FakeGitHubServer, sendGitHubFeedback } from "../fixtures/fake-github.js";
 import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/fixtures.js";
 import { DEV_OPERATOR_TOKEN, DEV_RUNNER_TOKEN, fetchJson, waitForCondition } from "./phase4-helpers.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const fakePi = join(ROOT, "tests/fixtures/fake-pi.ts");
 const targetRepo = join(ROOT, "tests/fixtures/target-repo");
+const feedbackSecret = "dedicated-iteration-test-secret-012345";
 const cleanups: Array<() => Promise<void> | void> = [];
 const gitEnv = {
   ...process.env,
@@ -118,7 +119,8 @@ async function createIntegrationHarness(feedback = false): Promise<PublicationIn
     publishingEnabled: true,
     ...(feedback ? {
       githubFeedback: {
-        repositories: [{ owner: "acme", name: "target", id: 42 }], webhookSecret: "dedicated-iteration-test-secret-012345",
+        repositories: ["acme/target=42"], webhookSecret: feedbackSecret,
+        ciRepositories: ["acme/target=42"], ciAppId: 200,
       },
     } : {}),
     publisherConcurrency: 1,
@@ -629,7 +631,36 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     // Admit a fresh child, then drive its host-side handoff with new evidence.
     const { server, targetDir } = harness;
     const prior = (await server.publications.receiptForRun(runId))!;
-    const childId = await server.feedbackService!.iterate(runId, {
+    // Fail one automatic attempt per head, on either side of the manual update.
+    // The second notification comes via Actions, not a replay of the first suite.
+    const feedback = server.feedbackService!;
+    await feedback.close();
+    const failRepair = async (event: "check_suite" | "workflow_run", headSha: string, suiteId: number) => {
+      const suite = { id: suiteId, head_sha: headSha, status: "completed", conclusion: "failure", app: { id: 200 } };
+      const workflow = { ...suite, id: 404, check_suite_id: suiteId };
+      const check = { ...suite, id: 405, name: "lint", output: { summary: `private-lint-output ${feedbackSecret}` } };
+      const { github, db } = harness;
+      github.setFeedbackResponse("acme", "target", `commits/${headSha}/check-runs`, { total_count: 1, check_runs: [check] });
+      github.setFeedbackResponse("acme", "target", `check-suites/${suiteId}`, suite);
+      github.setFeedbackResponse("acme", "target", "actions/runs/404", workflow);
+      const before = github.dispatchRequests.length;
+      expect((await sendGitHubFeedback(server.url, feedbackSecret, event, {
+        repository: { id: 42, full_name: "acme/target" }, sender: { id: 99 }, action: "completed",
+        [event]: event === "check_suite" ? suite : workflow,
+      })).status).toBe(202);
+      await feedback.tick();
+      expect(github.dispatchRequests).toHaveLength(before + 1);
+      const inputs = github.dispatchRequests.at(-1)!.inputs;
+      expect(inputs.target_ref).toBe(headSha);
+      expect(JSON.stringify([inputs, await server.audit.listRecent()])).not.toContain("private-lint-output");
+      const repairId = inputs.control_plane_run_id!;
+      const repair = await server.runs.findById(repairId);
+      expect(repair?.objective).toContain("private-lint-output");
+      expect(repair?.objective).not.toContain(feedbackSecret);
+      await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [repairId]);
+    };
+    await failRepair("check_suite", prior.headSha, 401);
+    const childId = await feedback.iterate(runId, {
       type: "operator", id: "123", login: "initiator",
     }, "publication-followup-1");
     const { followup } = await server.publications.policyForRun(childId);
@@ -675,6 +706,10 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
       headSha: candidate.headSha, baseSha: prior.baseSha });
     expect(await server.publications.receiptForRun(runId)).toEqual(prior);
     expect(git(harness.bareRemote, ["rev-parse", `refs/heads/${prior.branch}`])).toBe(candidate.headSha);
+    await harness.db.pool.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [childId]);
+    await failRepair("workflow_run", updated.headSha, 402);
+    const budget = await harness.db.pool.query("SELECT ci_repair_rounds, ci_repair_heads FROM github_feedback_prs");
+    expect(budget.rows).toEqual([{ ci_repair_rounds: 2, ci_repair_heads: [prior.headSha, updated.headSha] }]);
     expect(harness.github.pullCreateRequests).toHaveLength(1);
   }, 180_000);
 

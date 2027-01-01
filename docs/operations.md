@@ -530,7 +530,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
 
 ## Durable data, audit, and recovery behavior
 
-- PostgreSQL migrations 1–10 are applied automatically under an advisory lock and are idempotent:
+- PostgreSQL migrations 1–11 are applied automatically under an advisory lock and are idempotent:
   migration 1 creates baseline run/event/command tables; migration 2 adds Phase 4 auth/dispatch/
   checkpoint/audit tables (`operator_sessions`, `oauth_states`, `runner_sessions`, `oidc_replays`,
   `dispatch_requests`, `checkpoints`/`checkpoint_artifacts`, append-only `audit_log`), workflow/run
@@ -543,6 +543,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   migration 7 adds central workflow repository identity (`runs.workflow_repository_*`),
   `runs.checkout_binding_hash`, central-repo workflow-run uniqueness, and
   `runner_checkout_grants`. Migrations 8–9 add thinking level and OAuth refresh columns.
+  Migration 11 adds revision-linked receipts, child ownership, the feedback queue and PR ledger.
   Publication bundle bytes/session/checkpoint artifacts live only in the encrypted artifact store
   with metadata/references in PostgreSQL.
 - **History rollout:** migration 10 indexes previews and projection anchors, backfills the latest
@@ -739,7 +740,7 @@ endpoints; restore/download follow the same boundary.
 
 ## Secure GitHub PR publication (Plan 2)
 
-- **Enable/policy:** `PUBLISHING_ENABLED` defaults false; hosted `push_pr` is available only for
+- **Enable/policy:** `PUBLISHING_ENABLED` defaults false; initial hosted `push_pr` is available only for
   `factory_v1` runs when a complete separate Publisher App + encrypted artifact store are configured.
   Without it, `push_pr` is unavailable in both UI and companion guard, and generic confirm/design/
   plan/free text/keep choices never unlock publication. Legacy/manual runs remain unchanged.
@@ -757,7 +758,7 @@ endpoints; restore/download follow the same boundary.
   failure reports. Bundle bytes live only in the encrypted artifact store under
   `publications/<requestId>/candidate.bundle`; browser/API/event/audit/artifact metadata never
   include bundle bytes, storage keys, or tokens. Artifacts are removed by run/artifact retention.
-- **Fixed publisher:** the control-plane image includes `git` and a static executable
+- **Fixed publisher (initial publication):** the control-plane image includes `git` and a static executable
   `apps/control-plane/scripts/publisher-askpass.sh` helper; `/tmp` remains `noexec` in production
   and no askpass script is written to temp storage. The
   publisher validates the bundle without executing repository code/hooks (isolated temp Git
@@ -793,6 +794,62 @@ endpoints; restore/download follow the same boundary.
   PR number/HTTPS URL/open state, `github_api` source and `verifiedAt`) is authoritative for a
   successful publication and later Jira In Review sync. Agent-reported PR URLs in workflow
   projections are explicitly `reported`/unverified and never sufficient.
+
+## Verified PR follow-ups (AAC-17)
+
+**Off by default in production and development.** Leave all `GITHUB_PR_*` variables unset.
+Partial configuration fails startup. Before enabling, back up the database and artifact store,
+deploy the matching control plane and runner code, check that the image includes the executable
+`apps/control-plane/scripts/publisher-hooks/pre-push` guard, and confirm that ordinary
+secure publication works. No workflow changes, agent write permissions or extra runner secrets.
+
+1. Start with one test repository. Set `GITHUB_PR_FOLLOWUP_REPOSITORIES` to a comma-separated
+   exact subset of `ALLOWED_REPOSITORIES` (`owner/name=immutable_id`). Require `PUBLISHING_ENABLED=true`,
+   the separate Publisher App, encrypted artifacts and existing dispatch configuration. On target
+   installations the **dispatch App** also needs Pull requests, Checks, Actions and Metadata read
+   for PRs/comments, checks, workflow runs and collaborator permissions. Feedback tokens request
+   only these reads for one target. Keep central dispatch/cancel and checkout tokens separate.
+2. Set a dedicated random `GITHUB_PR_WEBHOOK_SECRET` (32–512 characters); never reuse Jira,
+   session, OAuth or artifact secrets. Optionally set `GITHUB_PR_MENTION` (default
+   `@agent-actions-console`). Restart and try **Iterate on PR** on a completed, verified run.
+   Repository operator or higher may POST `/api/runs/:id/iterate` with normal session/Origin,
+   `Idempotency-Key` and no overrides. Reuse the key for transport retries; 202 returns `runId`,
+   possibly an already active child. General dispatch remains admin-only.
+3. Configure a GitHub JSON webhook at `https://<console-host>/api/integrations/github/webhook`
+   with the same secret. Preserve raw bytes, `X-Hub-Signature-256`, `X-GitHub-Delivery` and
+   `X-GitHub-Event` through TLS ingress. Subscribe to `pull_request_review` (submitted),
+   `pull_request_review_comment` and PR `issue_comment` (created). Test a leading mention by a
+   human with write, maintain or admin access. Inspect the incremental diff and passing checks;
+   a **different** human approver/admin must select **Update existing pull request**. Verify
+   one PR, next receipt revision and, if linked, the Jira round trip. Keep branch never updates.
+4. Subscribe to completed `check_suite` and `workflow_run` notifications first for status only.
+   Current-head checks are also refreshed periodically (due after five minutes, one due PR per
+   worker tick); unknown or stale data is not evidence. Only then opt into repairs by setting
+   **both** `GITHUB_PR_CI_REPOSITORIES` (exact subset of follow-up repositories) and
+   `GITHUB_PR_CI_APP_ID` (positive numeric ID of the trusted CI App, not its installation ID).
+   Require a live completed failure and a still-failing latest check from that App. One admitted
+   attempt per head; **`MAX_CI_REPAIR_ROUNDS = 2` per PR across revisions**, including failed
+   attempts. Manual work does not reset this. Normal dispatch quotas and concurrency still apply.
+
+**Triage and recovery.** Webhooks are limited to 256 KiB. HTTP 202 may mean ignored or duplicate;
+inspect delivery state/result codes, audit correlation and run status, not raw bodies. The worker
+checks every two seconds, claims one event with a three-minute lease and allows five claims within
+five minutes, deferring pending publication/finalization and transient reads. Never retry uncertain
+Actions dispatch blindly: reconcile by run ID, allow registration/timeout, then reassess the live
+PR before a fresh request. A successful rerun, ambiguous association, stale or edited-away mention,
+closed/forked PR, missing predecessor, live checkpoint or superseded Jira item cannot authorize work.
+Resuming a checkpoint confers no publication rights. For `remote_head_advanced` or verification
+failure, inspect the remote and receipt; never reset, recreate or force the branch. Only recovery
+of an approved in-flight push may reconcile its exact new head; no duplicate PR or approval reuse.
+
+**Retention and rollback.** Receipts follow run retention (default 30 days); old deliveries expire
+on that window outside live leases. The per-PR repair ledger survives individual run purges while
+any PR receipt remains. Audit follows its separate 365-day policy. To stop automatic repairs remove
+both CI settings and restart. To roll back fully, stop webhook delivery and new requests, drain or
+explicitly cancel active work and reconcile in-flight publication first. Unset all five settings,
+restart and verify the action and ingress are disabled. This does not undo a push or cancel a run.
+Keep the migrated database and a revision-aware image; do not downgrade onto pending updates,
+truncate the ledger or replay old events. Check queued deliveries before re-enabling.
 
 ## Jira intake and lifecycle synchronization (Plans 3–4)
 

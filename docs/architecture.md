@@ -613,7 +613,7 @@ flowchart LR
   policy/config and distinct dispatch/publisher app IDs (`describeConfig` omits secrets).
   `PublisherGitHubClient` requests repository-scoped installation tokens with only
   `contents: write` + `pull_requests: write`; `FixedPublisher` uses isolated temp Git config/home/
-  empty hooks, fixed argv `shell:false`, remote fetch/verify of base/bundle/ancestry/tree/diff/
+  empty hooks for initial publication, fixed argv `shell:false`, remote fetch/verify of base/bundle/ancestry/tree/diff/
   candidate hash, no candidate code execution, exact feature ref push only (no force/tags/delete/
   base/arbitrary remote), same-head retry, `remote_conflict` on different head, fixed redacted PR
   template, exact PR reuse/create conflict handling, uncertain create/query recovery, independent
@@ -627,6 +627,40 @@ flowchart LR
   unverified/PR-less results fail visibly (`publication_failed`/`workflow_incomplete`). Run detail
   exposes bounded `publication`; `RunResult` distinguishes reported vs verified receipts; checkpoint/
   resume never creates/replays publication.
+
+## Iterating on a verified PR (AAC-17)
+
+A follow-up is a new run, not a reopened session. With [explicit opt-in](./operations.md#verified-pr-follow-ups-aac-17),
+`POST /api/runs/:id/iterate` and the leased GitHub webhook worker share one admission path.
+`github_feedback_deliveries` deduplicates delivery IDs and source identities. `github_feedback_prs`
+tracks the latest receipt, cached current-head checks and automatic repair heads per repository ID
+and PR number. Refreshing that cache never requests work. Run list and detail show the revision,
+CI freshness, budget and active child or eligible action; a historical receipt cannot become current
+just because the newest run expires.
+
+1. Re-read GitHub and require the current verified PR. Serialize admission under the existing
+   dispatch limits and PR lock. Link the initiating actor, trigger, `parent_run_id` and
+   `publication_receipt_id` in the pending transaction. Wait for the publisher's run to end;
+   only one attempt may be live, including checkpoints and resumes. A concurrent manual request
+   can return the active child. Admitted CI work spends a round even if dispatch or execution fails.
+2. Reuse protocol v1 and the trusted workflow. Inherit model, thinking level and execution mode;
+   send `automatic`, `factory_v1`, the verified head SHA as target ref, and only the placeholder
+   `Address verified pull request feedback`. Production requires matching OIDC, checkout grant
+   and correlated registration including exact ref **and** SHA. Only the host supplies
+   `factory_pr_followup_v1`, the immutable PR target and the redacted feedback objective. The
+   runner attaches the clean pinned checkout to the exact feature branch before Pi starts.
+3. Reuse automatic bootstrap, skipping only design and plan. Require fresh execution, review,
+   passing verification with no unresolved failures or exception, and a structured finish.
+   `keep_branch` does not publish. Updating binds a new independent human decision to the exact
+   request and candidate, including previous receipt, PR, prior head and original base ref/SHA.
+   Preview, bundle and verify the delta from the prior head. Only the fixed publisher can advance
+   that feature ref. It verifies the same open PR at the new SHA before appending the next
+   `publication_receipts` revision. No PR creation on this path.
+4. Admission also transfers the existing Jira work item to the child under the issue lock.
+   Preserve earlier evidence separately for Ready re-entry protection. The monotonic outbox
+   moves **In Review → In Progress** and can return to **In Review** only on this child's own
+   verified receipt. Waiting, failed, cancelled, checkpointed and non-publishing outcomes still
+   follow the ordinary mappings. Stale closure checks the owner and cannot close the new run.
 
 ## Jira Cloud intake and dispatch scheduling (Plan 3)
 

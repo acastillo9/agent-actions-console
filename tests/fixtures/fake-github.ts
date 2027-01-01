@@ -1,7 +1,25 @@
-import { createVerify } from "node:crypto";
+import { createHmac, createVerify, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+
+export function sendGitHubFeedback(
+  controlPlaneUrl: string,
+  secret: string,
+  event: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const body = JSON.stringify(payload);
+  return fetch(`${controlPlaneUrl}/api/integrations/github/webhook`, {
+    method: "POST", body,
+    headers: {
+      "content-type": "application/json",
+      "x-github-delivery": randomUUID(),
+      "x-github-event": event,
+      "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+    },
+  });
+}
 
 export interface FakeOAuthUser {
   id: number;

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -929,6 +931,24 @@ function runPhase3Scenario(message: string): void {
   })();
 }
 
+const followup = process.env.RUN_SUPERVISION_POLICY === "factory_pr_followup_v1";
+
+// Only the lifecycle harness can opt its disposable checkout into a real delta.
+// No prompt content supplies file names, Git arguments or fixture directives.
+function commitFollowupFix(): void {
+  const cwd = process.cwd();
+  if (cwd !== process.env.FAKE_PI_FOLLOWUP_CWD || !cwd.startsWith(join(tmpdir(), "aac-jira-lifecycle-"))) {
+    throw new Error("Expected a disposable follow-up checkout");
+  }
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+    cwd, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+  }).trim();
+  if (git("rev-parse", "--show-toplevel") !== cwd) throw new Error("Expected an isolated Git repository");
+  writeFileSync("review-fix.txt", "Address review feedback\n", { flag: "wx" });
+  git("add", "--", "review-fix.txt");
+  git("-c", "user.name=Fixture", "-c", "user.email=test@example.com", "commit", "-qm", "Review fix", "--", "review-fix.txt");
+}
+
 function runFactoryScenario(message: string): void {
   emitUserMessage(message);
   emit({ type: "agent_start" });
@@ -944,7 +964,7 @@ function runFactoryScenario(message: string): void {
     assistantText: "Running factory workflow. ",
   };
   activeRun = run;
-  const skip = (token: string): boolean => message.includes(token);
+  const skip = (token: string): boolean => !followup && message.includes(token);
   const retryFinish = skip("factory:retry-finish");
   const finishWith = (text: string): void => {
     emitDelta(text);
@@ -959,7 +979,7 @@ function runFactoryScenario(message: string): void {
     summary: string,
     choices: Array<{ label: string; approved: boolean }>,
     options: { artifactPath?: string; timeoutMs?: number } = {},
-  ): Promise<{ response: JsonRecord; value: string | null }> => {
+  ): Promise<void> => {
     emit({
       type: "tool_execution_start",
       toolCallId,
@@ -971,6 +991,25 @@ function runFactoryScenario(message: string): void {
         choices,
       },
     });
+    if (followup && kind === "finish") {
+      // Exercise the real companion's host readiness check and selection handling over fake Pi RPC.
+      const { createApprovalState, executeApprovalTool } = await import("../../packages/pi-extension/src/approvals.ts");
+      const unsupported = (): never => { throw new Error("Unexpected follow-up dialog"); };
+      const result = await executeApprovalTool({ kind, summary, choices }, {
+        mode: "rpc", cwd: process.cwd(), hasUI: true,
+        ui: {
+          input: async (title, placeholder, opts) => dialogValueOf(await requestDialog({
+            method: "input", title, placeholder, timeout: opts?.timeout,
+          }, opts?.timeout)) ?? undefined,
+          select: async (title, labels) => dialogValueOf(await requestDialog({
+            method: "select", title, options: labels,
+          })) ?? undefined,
+          confirm: unsupported, editor: unsupported, notify: unsupported,
+        },
+      }, createApprovalState(), undefined, toolCallId);
+      emit({ type: "tool_execution_end", toolCallId, toolName: "request_superpowers_approval", result, isError: false });
+      return;
+    }
     if (kind === "finish" && process.env.RUN_SUPERVISION_POLICY === "factory_v1") {
       const check = await requestDialog({
         method: "input", title: "superpowers-dashboard:finish-check:v1", placeholder: toolCallId, timeout: 5_000,
@@ -981,7 +1020,7 @@ function runFactoryScenario(message: string): void {
           result: { content: [{ type: "text", text: `Finish blocked: ${check.value ?? "unavailable"}` }] },
           isError: true,
         });
-        return { response: check, value: null };
+        return;
       }
     }
     const response = await requestDialog(
@@ -1030,12 +1069,11 @@ function runFactoryScenario(message: string): void {
       },
       isError: false,
     });
-    return { response, value };
   };
   void (async () => {
     const designPath = "docs/superpowers/specs/2026-12-20-factory-design.md";
     const planPath = "docs/superpowers/plans/2026-12-20-factory-plan.md";
-    if (!retryFinish && !skip("factory:no-design")) {
+    if (!followup && !retryFinish && !skip("factory:no-design")) {
       reportPhaseTool("tc-factory-phase-design", {
         phase: "design_review",
         status: "active",
@@ -1053,7 +1091,7 @@ function runFactoryScenario(message: string): void {
         { artifactPath: designPath },
       );
     }
-    if (!retryFinish && !skip("factory:no-plan")) {
+    if (!followup && !retryFinish && !skip("factory:no-plan")) {
       reportPhaseTool("tc-factory-phase-plan", {
         phase: "plan_review",
         status: "active",
@@ -1071,6 +1109,7 @@ function runFactoryScenario(message: string): void {
         { artifactPath: planPath },
       );
     }
+    if (followup) commitFollowupFix();
     if (skip("factory:active-execution")) {
       reportPhaseTool("tc-factory-phase-exec", { phase: "execution", status: "active", summary: "Started execution" });
     } else if ((!retryFinish && !skip("factory:no-execution")) || skip("factory:complete-execution")) {
@@ -1078,7 +1117,7 @@ function runFactoryScenario(message: string): void {
         phase: "execution",
         status: "completed",
         summary: "Execution completed inline",
-        artifactPath: planPath,
+        ...(followup ? {} : { artifactPath: planPath }),
       });
     }
     if (!retryFinish && !skip("factory:no-review")) {
@@ -1134,7 +1173,7 @@ function runFactoryScenario(message: string): void {
     }
     if (!skip("factory:no-finish")) {
       const finishChoices = [
-        { label: "Push branch and create pull request", approved: true },
+        { label: followup ? "Update existing pull request" : "Push branch and create pull request", approved: true },
         { label: "Keep branch (no push)", approved: false },
       ];
       if (skip("factory:finish-free-text")) {
@@ -1201,7 +1240,7 @@ function startScenario(message: string, rawEmitMalformed: boolean): void {
   if (rawEmitMalformed) {
     emitRaw("this line is not json\n");
   }
-  if (message.includes("factory")) {
+  if (followup || message.includes("factory")) {
     runFactoryScenario(message);
     return;
   }
