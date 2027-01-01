@@ -53,6 +53,7 @@ export interface RunWorkspaceProps {
   headerInfo?: RunHeaderInfo & { runnerConnected?: boolean | null };
   orchestration?: RunOrchestrationSnapshot | null;
   supervisionPolicy?: SupervisionPolicy;
+  canApproveUpdate?: boolean;
   publication?: PublicationSnapshot | null;
   connectionLabel?: string;
   shutdownLabel?: string;
@@ -73,8 +74,9 @@ const REQUIREMENTS: Record<FactoryGateName, string> = {
   publication: "verified PR receipt",
 };
 
-function missingRequirements(missing: FactoryGateName[]): string | undefined {
-  return missing.length ? `Missing: ${missing.map((name) => REQUIREMENTS[name]).join(", ")}.` : undefined;
+function missingRequirements(missing: FactoryGateName[], followup: boolean): string | undefined {
+  const labels = missing.map((name) => followup && name === "verification" ? "passing verification" : REQUIREMENTS[name]);
+  return labels.length ? `Missing: ${labels.join(", ")}.` : undefined;
 }
 
 const TABS: Array<{ id: WorkflowTab; label: string }> = [
@@ -99,6 +101,7 @@ export function RunWorkspace({
   headerInfo,
   orchestration,
   supervisionPolicy,
+  canApproveUpdate = false,
   publication,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
@@ -243,14 +246,18 @@ export function RunWorkspace({
     };
   }, [needsAction]);
 
-  const factory = (orchestration?.supervisionPolicy ?? supervisionPolicy) === "factory_v1";
+  const policy = orchestration?.supervisionPolicy ?? supervisionPolicy ?? "legacy";
+  const followup = policy === "factory_pr_followup_v1";
+  const factory = followup || policy === "factory_v1";
   const terminal = state.runFinalized !== null || headerInfo?.endedAt != null ||
     RUN_FINAL_STATUSES.some((status) => status === (headerInfo?.status ?? orchestration?.factoryState));
   const gates = factory && !terminal ? orchestration?.gates : undefined;
   const unavailable = factory && !terminal && !gates ? "The host could not confirm workflow readiness." : undefined;
-  const finishBlockedReason = gates ? missingRequirements(missingFactoryPrerequisites(gates)) : unavailable;
+  const finishBlockedReason = gates ? missingRequirements(missingFactoryPrerequisites(gates, policy), followup) : unavailable;
   const shutdownWarning = gates
-    ? missingRequirements(evaluateFactoryGates(gates, { requirePublicationForPushPr: true }).unmetGates)
+    ? missingRequirements(evaluateFactoryGates(gates, {
+        supervisionPolicy: policy, requirePublicationForPushPr: true,
+      }).unmetGates, followup)
     : unavailable;
   const showWarning = Boolean(shutdownWarning) && (confirmShutdown ||
     (state.run.status === "ready" && state.lastSettled !== null));
@@ -412,7 +419,7 @@ export function RunWorkspace({
 
           <div className="main-column">
             {!finishDialog || pendingDialogCount > 1 ? (
-              <DialogHost dialogs={otherDialogs} connected={connected} onRespond={handleDialogResponse} />
+              <DialogHost followup={followup} dialogs={otherDialogs} connected={connected} onRespond={handleDialogResponse} />
             ) : null}
             {pendingDialogCount > 0 ? (
               <p className="muted" data-testid="pending-dialog-count">
@@ -434,6 +441,8 @@ export function RunWorkspace({
               onRespondDialog={handleDialogResponse}
               onSendPrompt={handlePrompt}
               publication={publication}
+              followup={followup}
+              canApproveUpdate={canApproveUpdate}
               publicationBindingRequired={factory || (orchestration === undefined && publication !== undefined)}
               finishBlockedReason={finishBlockedReason}
             />

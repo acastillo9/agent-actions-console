@@ -145,6 +145,41 @@ describe("RunDetail polling lifecycle", () => {
     vi.useRealTimers();
   });
 
+  it("refreshes only visible terminal PR metadata, including active or paused work, without reopening history", async () => {
+    const child = "33333333-3333-4333-8333-333333333333";
+    const prFeedback = {
+      receiptId: "22222222-2222-4222-8222-222222222222", revision: 1, headSha: "a".repeat(40),
+      prNumber: 42, prUrl: "https://github.com/acme/target/pull/42", isCurrentRevision: true,
+      ciStatus: "unknown", checkedAt: null, ciRepairEnabled: false, ciRepairRounds: 0,
+      canIterate: true, parentRunId: null, trigger: null, activeChild: null,
+    } as const;
+    const run = makeRunDetail({ status: "completed", endedAt: finalEvent.timestamp, prFeedback });
+    mocks.getRun.mockResolvedValueOnce(run).mockResolvedValue({ ...run, prFeedback: {
+      ...prFeedback, ciStatus: "passing", checkedAt: finalEvent.timestamp, activeChild: { runId: child, trigger: "ci" },
+    } });
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onOpenRun={vi.fn()} onUnauthorized={vi.fn()}
+      session={{ authenticated: true, repositories: [{ owner: "acme", name: "target", role: "approver" }] }} />);
+    await advancePolling(0);
+    expect(screen.getByText("CI unknown")).toBeTruthy();
+    expect(screen.getByText("Iterate on PR")).toBeTruthy();
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advancePolling(60_000);
+    expect(mocks.getRun).toHaveBeenCalledTimes(1);
+    visibility = "visible";
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(screen.getByText("CI passing")).toBeTruthy();
+    expect(screen.getByRole("link", { name: /active or paused/i }).getAttribute("href")).toBe(`/runs/${child}`);
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+    mocks.getRun.mockResolvedValue({ ...run, prFeedback: { ...prFeedback, isCurrentRevision: false } });
+    await advancePolling(30_000);
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+    expect(mocks.getRun.mock.calls.map(([url]) => url)).toEqual([
+      `/api/runs/${run.id}/snapshot`, `/api/runs/${run.id}`, `/api/runs/${run.id}`,
+    ]);
+    expect(mocks.socketConnect).toHaveBeenCalledTimes(1);
+  });
+
   it("hydrates a terminal run once, without a detail refresh, and resumes at its exact cursor", async () => {
     const store = new RunStore();
     store.applyEvent(finalEvent);

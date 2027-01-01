@@ -103,6 +103,17 @@ describe("RunWorkspace dashboard layout", () => {
     fireEvent.click(screen.getByTestId("shutdown-button"));
     expect(sendCommand).toHaveBeenCalledExactlyOnceWith({ type: "shutdown" });
 
+    const followup = { ...orchestration, supervisionPolicy: "factory_pr_followup_v1" as const,
+      gates: { ...gates, designApproval: "pending" as const, planApproval: "pending" as const } };
+    rerender(<RunWorkspace {...props} state={pendingState} orchestration={followup} />);
+    expect(screen.queryByTestId("dialog-option-0")).toBeNull();
+    expect(screen.getByTestId("orchestration-gate-designApproval").textContent).toContain("skipped");
+    expect(screen.getByTestId("orchestration-gate-planApproval").textContent).toContain("skipped");
+    expect(screen.getByTestId("finish-blocked").textContent).toContain("verification");
+    expect(screen.getByTestId("shutdown-warning").textContent).not.toContain("design approval");
+    rerender(<RunWorkspace {...props} orchestration={{ ...followup, gates: { ...followup.gates, verification: "passed" } }} />);
+    expect(screen.queryByTestId("shutdown-warning")).toBeNull();
+
     rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, supervisionPolicy: "legacy" }} />);
     expect(screen.queryByTestId("shutdown-warning")).toBeNull();
     rerender(<RunWorkspace {...props} orchestration={{ ...orchestration, factoryState: "failed" }} />);

@@ -8,6 +8,7 @@ import {
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type PublicationSnapshot,
+  type PrFeedbackSnapshot,
   type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
@@ -114,6 +115,7 @@ export interface RunSummary {
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
   jiraSync?: JiraSyncRunSnapshot;
+  prFeedback?: PrFeedbackSnapshot;
 }
 
 export interface RunDetail extends RunSummary {

@@ -80,6 +80,7 @@ import {
   toRunSummary,
   type Queryable,
   type RunRecord,
+  type RunSummary,
 } from "./runs/repository.js";
 import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
@@ -87,6 +88,7 @@ import { PublicationService } from "./publication/service.js";
 import { PublicationError } from "./publication/errors.js";
 import type { JiraSyncRunSnapshot } from "@agent-actions-console/protocol";
 import { FeedbackClient } from "./github/client.js";
+import { FeedbackRepository } from "./github/repository.js";
 import { FeedbackService } from "./github/service.js";
 import { GITHUB_WEBHOOK_MAX_BYTES, GitHubWebhookError, parseGitHubWebhook } from "./github/webhook.js";
 import { JiraClient } from "./jira/client.js";
@@ -833,7 +835,26 @@ export class ControlPlaneServer {
     return { ...sync, mode: this.config.jira?.syncMode ?? "disabled" };
   }
 
-  private async viewableRun(request: FastifyRequest, reply: FastifyReply): Promise<RunRecord | null> {
+  private async feedbackFor(runs: RunSummary[], roleFor: (run: RunSummary) => Role | null, db: Queryable) {
+    const config = this.config.githubFeedback;
+    if (!config) return;
+    const eligible = runs.flatMap((run) => {
+      const matches = (repo: RunSummary["repository"]) => repo.id === run.repository.id &&
+        repo.owner === run.repository.owner && repo.name === run.repository.name;
+      if (!config.repositories.some(matches)) return [];
+      const role = roleFor(run);
+      if (!role) return [];
+      return [{
+        id: run.id,
+        ciRepairEnabled: config.ciRepositories.some(matches),
+        canIterate: isAuthorizedForAction(role, "iterate") && run.model !== null &&
+          this.config.allowedModels.includes(run.model) && (run.executionMode === "inline" || run.executionMode === "subagent"),
+      }];
+    });
+    return new FeedbackRepository(this.pool).snapshotsForRuns(eligible, db);
+  }
+
+  private async viewableRun(request: FastifyRequest, reply: FastifyReply) {
     const { id } = request.params as { id?: string };
     const run = id && UUID_PATTERN.test(id) ? await this.runs.findById(id) : null;
     if (!run) {
@@ -847,16 +868,19 @@ export class ControlPlaneServer {
       "view",
       run.id,
     );
-    return role ? run : null;
+    return role ? { run, role } : null;
   }
 
-  private async runDetail(run: RunRecord, db: Queryable = this.pool) {
+  private async runDetail(run: RunRecord, role: Role, db: Queryable = this.pool) {
     const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id, db).catch(() => null);
     const orchestration = await this.orchestrationRepo.snapshot(run.id, db).catch(() => null);
     const publication = await this.publications.snapshotForRun(run.id, db);
     const enrichedSync = this.enrichJiraSync(run.jiraSync);
+    const detail = toRunDetail(run);
+    const prFeedback = (await this.feedbackFor([detail], () => role, db))?.get(run.id);
     return {
-      ...toRunDetail(run),
+      ...detail,
+      ...(prFeedback ? { prFeedback } : {}),
       ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
       orchestration,
       publication,
@@ -1310,18 +1334,20 @@ export class ControlPlaneServer {
         }
         jiraFilter.jiraSiteKey = query.jiraSiteKey;
       }
-      const enrich = (runs: Awaited<ReturnType<RunsRepository["listSummaries"]>>) =>
-        runs.map((run) => {
-          const enriched = this.enrichJiraSync(run.jiraSync);
-          if (enriched === undefined) return run;
-          return { ...run, jiraSync: enriched };
+      const enrich = async (runs: RunSummary[], roleFor: (run: RunSummary) => Role | null) => {
+        const feedback = await this.feedbackFor(runs, roleFor, this.pool);
+        return runs.map((run) => {
+          const jiraSync = this.enrichJiraSync(run.jiraSync);
+          const prFeedback = feedback?.get(run.id);
+          return { ...run, ...(jiraSync ? { jiraSync } : {}), ...(prFeedback ? { prFeedback } : {}) };
         });
+      };
       const actor = this.actorOf(request);
       if (actor.type === "dev-token" && !this.config.production) {
         const runs = await this.runs.listSummaries(limit, jiraFilter);
-        return { runs: enrich(runs) };
+        return { runs: await enrich(runs, () => "admin") };
       }
-      let accessible;
+      let accessible: Array<{ owner: string; name: string; id: number; role: Role }>;
       try {
         accessible = await this.viewRepositoriesFor(actor);
       } catch (error) {
@@ -1335,13 +1361,16 @@ export class ControlPlaneServer {
         repositories: accessible.map((repo) => ({ owner: repo.owner, name: repo.name })),
         ...jiraFilter,
       });
-      return { runs: enrich(runs) };
+      const roleFor = ({ repository }: RunSummary) => accessible.find((repo) =>
+        repo.id === repository.id && repo.owner === repository.owner && repo.name === repository.name,
+      )?.role ?? null;
+      return { runs: await enrich(runs, roleFor) };
     });
 
     this.app.get("/api/runs/:id", { preHandler: requireOperator }, async (request, reply) => {
-      const run = await this.viewableRun(request, reply);
-      if (!run) return;
-      return { run: await this.runDetail(run) };
+      const authorized = await this.viewableRun(request, reply);
+      if (!authorized) return;
+      return { run: await this.runDetail(authorized.run, authorized.role) };
     });
 
     this.app.get("/api/runs/:id/snapshot", { preHandler: requireOperator }, async (request, reply) => {
@@ -1352,16 +1381,16 @@ export class ControlPlaneServer {
         // Don't hold a DB transaction across the external permission check.
         const snapshot = await withTransaction(this.pool, async (client) => {
           await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-          const run = await this.runs.findById(authorized.id, client);
+          const run = await this.runs.findById(authorized.run.id, client);
           if (
             !run ||
-            run.repositoryId !== authorized.repositoryId ||
-            run.repositoryOwner !== authorized.repositoryOwner ||
-            run.repositoryName !== authorized.repositoryName
+            run.repositoryId !== authorized.run.repositoryId ||
+            run.repositoryOwner !== authorized.run.repositoryOwner ||
+            run.repositoryName !== authorized.run.repositoryName
           ) {
             return null;
           }
-          const detail = await this.runDetail(run, client);
+          const detail = await this.runDetail(run, authorized.role, client);
           const state = await reduceRunSnapshot(client, run.id, run.latestSequence);
           return { run: detail, state, atSequence: run.latestSequence };
         });
@@ -1377,8 +1406,9 @@ export class ControlPlaneServer {
       "/api/runs/:id/events",
       { preHandler: requireOperator },
       async (request, reply) => {
-        const run = await this.viewableRun(request, reply);
-        if (!run) return;
+        const authorized = await this.viewableRun(request, reply);
+        if (!authorized) return;
+        const { run } = authorized;
         const id = run.id;
         const query = request.query as { after?: unknown; limit?: unknown };
         let after = 0;

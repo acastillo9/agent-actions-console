@@ -132,6 +132,7 @@ function ToneIcon({ tone }: { tone: GateTone }): ReactElement | null {
 export function OrchestrationCard({ orchestration }: OrchestrationCardProps): ReactElement | null {
   if (!orchestration) return null;
   const { gates, verificationException } = orchestration;
+  const followup = orchestration.supervisionPolicy === "factory_pr_followup_v1";
   const pubTone = publicationTone(gates.publication);
 
   return (
@@ -224,9 +225,16 @@ export function OrchestrationCard({ orchestration }: OrchestrationCardProps): Re
 
       <div className="orchestration-gates-section">
         <span className="card-section-label">Gate readiness</span>
+        {followup ? (
+          <p className="muted">
+            PR iterations skip design and plan only. Execution, review, passing verification without exceptions
+            and a fresh finish decision are required. Only an independent approver or admin can authorize an update.
+          </p>
+        ) : null}
         <ul className="gate-list orchestration-gate-matrix" data-testid="orchestration-gates">
           {GATE_LABELS.map(([key, label]) => {
-            const state = gates[key];
+            const skipped = followup && (key === "designApproval" || key === "planApproval");
+            const state = skipped ? "skipped" : gates[key];
             const tone = gateTone(state);
             return (
               <li

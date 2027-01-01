@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import {
   MAX_CI_REPAIR_ROUNDS,
   PrFollowupTargetSchema,
+  PrFeedbackSnapshotSchema,
   type PrFeedbackTrigger,
   type PrFeedbackSnapshot,
   type PrFollowupTarget,
@@ -23,8 +24,86 @@ export class FeedbackReservationError extends Error {
   }
 }
 
+// Correlated with github_feedback_prs f. Admission and dashboard must agree
+// about unfinished publication, checkpoints and resumed descendants.
+const LIVE_FOR_PR = `WITH RECURSIVE revisions AS (
+  SELECT id, run_id FROM publication_receipts WHERE repository_id = f.repository_id AND pr_number = f.pr_number
+), lineage (id, trigger) AS (
+  SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.id = p.run_id
+  UNION
+  SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.publication_receipt_id = p.id
+  UNION
+  SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.feedback_resume_receipt_id = p.id
+  WHERE NOT EXISTS (SELECT 1 FROM runs source WHERE source.id = r.resume_from_run_id)
+  UNION
+  SELECT r.id, l.trigger FROM runs r JOIN lineage l ON r.resume_from_run_id = l.id
+)
+SELECT r.id, l.trigger FROM lineage l JOIN runs r ON r.id = l.id
+WHERE r.ended_at IS NULL OR r.status NOT IN ('completed','failed','cancelled','checkpointed')
+   OR EXISTS (SELECT 1 FROM checkpoints c WHERE c.source_run_id = r.id
+              AND c.status = 'available' AND c.expires_at > now())
+   OR EXISTS (SELECT 1 FROM publication_requests q WHERE q.run_id = r.id
+              AND q.status NOT IN ('verified','failed','cancelled'))
+ORDER BY r.created_at DESC LIMIT 1`;
+
 export class FeedbackRepository {
   constructor(private readonly pool: Pool) {}
+
+  /** Keep the run's receipt (or its pinned prerequisite) separate from current-head CI. */
+  async snapshotsForRuns(
+    runs: Array<{ id: string; canIterate: boolean; ciRepairEnabled: boolean }>,
+    db: Queryable = this.pool,
+  ): Promise<Map<string, PrFeedbackSnapshot>> {
+    const snapshots = new Map<string, PrFeedbackSnapshot>();
+    if (!runs.length) return snapshots;
+    const access = new Map(runs.map((run) => [run.id, run]));
+    const { rows } = await db.query<{
+      id: string; parent_run_id: string | null; feedback_trigger: PrFeedbackTrigger | null;
+      receipt_id: string; pr_number: string; pr_url: string; revision: number; head_sha: string;
+      is_current: boolean; eligible: boolean; ci_status: PrFeedbackSnapshot["ciStatus"];
+      checked_at: Date | null; ci_repair_rounds: number; live_id: string | null; live_trigger: PrFeedbackTrigger | null;
+    }>(
+      `SELECT r.id, r.parent_run_id, r.feedback_trigger, p.id AS receipt_id, p.pr_number, p.pr_url,
+              p.revision, p.head_sha, p.id = f.latest_receipt_id AS is_current,
+              CASE WHEN latest.id IS NOT NULL THEN f.ci_status ELSE 'unknown' END AS ci_status,
+              CASE WHEN latest.id IS NOT NULL THEN f.checked_at END AS checked_at, f.ci_repair_rounds,
+              live.id AS live_id, live.trigger AS live_trigger,
+              (p.run_id = r.id AND live.id IS NULL AND (r.work_item_id IS NULL OR EXISTS (
+                SELECT 1 FROM work_items w JOIN runs owner ON owner.id=w.run_id AND owner.work_item_id=w.id
+                WHERE w.id=r.work_item_id AND owner.ended_at IS NOT NULL
+                  AND w.repository_id=r.repository_id AND w.repository_owner=r.repository_owner AND w.repository_name=r.repository_name
+                  AND (owner.id=r.id OR (owner.parent_run_id=r.id AND owner.publication_receipt_id=p.id))
+                  AND NOT EXISTS (SELECT 1 FROM work_items newer WHERE newer.site_key=w.site_key
+                    AND newer.issue_id=w.issue_id AND (newer.active OR (newer.created_at,newer.id)>(w.created_at,w.id))
+                    AND newer.id<>w.id)
+              ))) AS eligible
+       FROM runs r
+       LEFT JOIN LATERAL (SELECT id FROM publication_receipts WHERE run_id=r.id
+                          ORDER BY revision DESC, verified_at DESC, id DESC LIMIT 1) own ON true
+       JOIN publication_receipts p ON p.id=COALESCE(own.id, r.publication_receipt_id, r.feedback_resume_receipt_id)
+         AND p.repository_id=r.repository_id AND p.repository_owner=r.repository_owner AND p.repository_name=r.repository_name
+       JOIN github_feedback_prs f ON f.repository_id=p.repository_id AND f.pr_number=p.pr_number
+       LEFT JOIN publication_receipts latest ON latest.id=f.latest_receipt_id
+         AND latest.repository_id=f.repository_id AND latest.pr_number=f.pr_number
+       LEFT JOIN LATERAL (${LIVE_FOR_PR}) live ON true
+       WHERE r.id=ANY($1::uuid[])`, [[...access.keys()]],
+    );
+    for (const row of rows) {
+      const permission = access.get(row.id)!;
+      const snapshot = PrFeedbackSnapshotSchema.safeParse({
+        receiptId: row.receipt_id, prNumber: Number(row.pr_number), prUrl: row.pr_url,
+        revision: row.revision, headSha: row.head_sha, isCurrentRevision: row.is_current,
+        ciStatus: row.ci_status, checkedAt: row.checked_at?.toISOString() ?? null,
+        ciRepairEnabled: permission.ciRepairEnabled, ciRepairRounds: row.ci_repair_rounds,
+        canIterate: permission.canIterate && row.is_current && row.eligible,
+        parentRunId: row.parent_run_id, trigger: row.feedback_trigger,
+        activeChild: row.live_id && row.live_trigger ? { runId: row.live_id, trigger: row.live_trigger } : null,
+      });
+      // A historical receipt with a short SHA cannot identify an iteration head.
+      if (snapshot.success) snapshots.set(row.id, snapshot.data);
+    }
+    return snapshots;
+  }
 
   async latestForEvent(repositoryId: number, prNumber: number | null, headSha: string | null) {
     const { rows } = await this.pool.query<{ id: string; run_id: string }>(
@@ -123,25 +202,8 @@ export class FeedbackRepository {
     queryable: Queryable = this.pool,
   ): Promise<{ runId: string; trigger: PrFeedbackTrigger | null } | null> {
     const { rows } = await queryable.query<{ id: string; trigger: PrFeedbackTrigger | null }>(
-      `WITH RECURSIVE revisions AS (
-         SELECT id, run_id FROM publication_receipts WHERE repository_id = $1 AND pr_number = $2
-       ), lineage (id, trigger) AS (
-         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.id = p.run_id
-         UNION
-         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.publication_receipt_id = p.id
-         UNION
-         SELECT r.id, r.feedback_trigger FROM runs r JOIN revisions p ON r.feedback_resume_receipt_id = p.id
-         WHERE NOT EXISTS (SELECT 1 FROM runs source WHERE source.id = r.resume_from_run_id)
-         UNION
-         SELECT r.id, l.trigger FROM runs r JOIN lineage l ON r.resume_from_run_id = l.id
-       )
-       SELECT r.id, l.trigger FROM lineage l JOIN runs r ON r.id = l.id
-       WHERE r.ended_at IS NULL OR r.status NOT IN ('completed','failed','cancelled','checkpointed')
-          OR EXISTS (SELECT 1 FROM checkpoints c WHERE c.source_run_id = r.id
-                     AND c.status = 'available' AND c.expires_at > now())
-          OR EXISTS (SELECT 1 FROM publication_requests q WHERE q.run_id = r.id
-                     AND q.status NOT IN ('verified','failed','cancelled'))
-       ORDER BY r.created_at DESC LIMIT 1`,
+      `SELECT live.* FROM github_feedback_prs f CROSS JOIN LATERAL (${LIVE_FOR_PR}) live
+       WHERE f.repository_id = $1 AND f.pr_number = $2`,
       [repositoryId, prNumber],
     );
     const row = rows[0];

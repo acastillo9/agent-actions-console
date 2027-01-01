@@ -112,6 +112,9 @@ it("admits one concurrent child and blocks replay, live checkpoints and resumes"
   await finish(receipt.runId);
   const race = await Promise.allSettled([admit(receipt, "mention", "comment:1"), admit(receipt, "manual")]);
   expect(race.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  const snapshot = async () => (await feedback.snapshotsForRuns([
+    { id: receipt.runId, canIterate: true, ciRepairEnabled: false },
+  ])).get(receipt.runId);
   const child = await feedback.liveForPr(42, 7);
   expect(child?.runId).toBe(race.find((result) => result.status === "fulfilled")?.value);
   await finish(child!.runId, "checkpointed");
@@ -122,11 +125,13 @@ it("admits one concurrent child and blocks replay, live checkpoints and resumes"
     [checkpoint, child!.runId, base.baseSha, receipt.headSha, base.branch],
   );
   await expect(admit(receipt, "manual")).rejects.toMatchObject({ code: "PR_BUSY" });
+  expect(await snapshot()).toMatchObject({ canIterate: false, ciRepairEnabled: false, activeChild: child });
   const resume = await runs.create({
     id: randomUUID(), repository, ref: base.baseRef, sha: base.baseSha,
     resumeFromRunId: child!.runId, resumeFromCheckpointId: checkpoint,
   });
   await db.pool.query("UPDATE checkpoints SET status = 'restored' WHERE id = $1", [checkpoint]);
+  expect(await snapshot()).toMatchObject({ canIterate: false, activeChild: { runId: resume.id, trigger: child!.trigger } });
   expect(await feedback.targetForRun(resume.id)).toBeNull();
   expect(await feedback.isFollowupResume(resume.id)).toBe(true);
   const resumed = await prepare(resume.id, "d");
@@ -265,6 +270,59 @@ it("authenticates raw webhook bytes and dispatches a comment once across concurr
   expect(deliveries.rows[0]).toMatchObject({ state: "completed", run_id: rows[0].id });
   const requests = await pool.query("SELECT * FROM dispatch_requests");
   expect(JSON.stringify([inputs, deliveries.rows, requests.rows, await server.audit.listRecent()])).not.toContain("private-review-request");
+});
+
+it("projects only authorized durable feedback across list, detail and snapshot, never promoting an old receipt", async ({ onTestFinished }) => {
+  const { server, github, receipt, pool, finish, dispatches } = await feedbackServer(onTestFinished);
+  await server.feedbackService!.close();
+  github.setPermissionResolver((token) => ({ repositoryId: 42, permission: token === "writer" ? "write" : "read" }));
+  async function reader(id: number, login: string) {
+    github.addUserToken(login, { id, login });
+    const { token } = await server.operatorSessions.createSession({ githubUserId: id, githubLogin: login, oauthAccessToken: login });
+    return async (suffix = "") => {
+      const response = await fetch(`${server.url}/api/runs${suffix}`, { headers: { cookie: `aac_operator_session=${token}` } });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+  }
+  const writer = await reader(77, "writer");
+  const viewer = await reader(78, "viewer");
+  const { feedback, publications, admit, prepare, runs } = fixture(pool);
+  await feedback.recordStatus(receipt, "failing");
+  const path = `/${receipt.runId}`;
+  const expected = { ...pr, receiptId: receipt.receiptId, headSha: receipt.headSha, revision: 1,
+    isCurrentRevision: true, canIterate: true, ciStatus: "failing", checkedAt: expect.any(String),
+    ciRepairEnabled: true, ciRepairRounds: 0, trigger: null, parentRunId: null, activeChild: null };
+  expect(await writer()).toMatchObject({ runs: [{ prFeedback: expected }] });
+  for (const suffix of [path, `${path}/snapshot`]) {
+    expect(await writer(suffix)).toMatchObject({ run: { prFeedback: expected } });
+    expect(await viewer(suffix)).toMatchObject({ run: { prFeedback: { ...expected, canIterate: false } } });
+  }
+  expect(await viewer()).toMatchObject({ runs: [{ prFeedback: { canIterate: false } }] });
+  const child = await admit(receipt, "ci");
+  expect(await writer(path)).toMatchObject({ run: { prFeedback: {
+    activeChild: { runId: child, trigger: "ci" }, ciRepairRounds: 1, canIterate: false,
+  } } });
+  expect(await writer(`/${child}`)).toMatchObject({ run: { prFeedback: {
+    parentRunId: receipt.runId, trigger: "ci", receiptId: receipt.receiptId, canIterate: false,
+  } } });
+  const next = await publications.insertReceipt(await prepare(child, "c"));
+  await feedback.recordStatus(next, "passing");
+  await pool.query("UPDATE runs SET model='fake-model', execution_mode='inline' WHERE id=$1", [child]);
+  expect(await writer(`/${child}`)).toMatchObject({ run: { prFeedback: { canIterate: false } } });
+  await finish(child);
+  const unrelated = await runs.create({ id: randomUUID(), repository, ref: base.baseRef, sha: base.baseSha });
+  expect(await writer()).toMatchObject({ runs: expect.arrayContaining([
+    expect.objectContaining({ id: receipt.runId, prFeedback: { ...expected, canIterate: false,
+      isCurrentRevision: false, ciStatus: "passing", ciRepairRounds: 1 } }),
+    expect.objectContaining({ id: child, prFeedback: expect.objectContaining({
+      revision: 2, receiptId: next.receiptId, canIterate: true, isCurrentRevision: true,
+    }) }),
+  ]) });
+  expect(await writer(`/${unrelated.id}`)).not.toHaveProperty("run.prFeedback");
+  await pool.query("DELETE FROM runs WHERE id=$1", [child]);
+  expect(await writer(path)).toMatchObject({ run: { prFeedback: { canIterate: false, isCurrentRevision: false, ciStatus: "unknown" } } });
+  expect(dispatches).toHaveLength(0);
 });
 
 it("requires repository operator access and a key; rejects overrides and coalesces racing manual requests", async ({ onTestFinished }) => {

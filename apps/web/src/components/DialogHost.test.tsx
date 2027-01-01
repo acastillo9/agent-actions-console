@@ -23,6 +23,16 @@ function renderHost(dialogs: UiDialog[], onRespond = vi.fn(), connected = true) 
 }
 
 describe("DialogHost", () => {
+  it("does not send an unbound update while waiting for follow-up finish metadata", () => {
+    const onRespond = vi.fn();
+    render(<DialogHost connected followup dialogs={[dialog({ method: "select",
+      options: ["Update existing pull request", "Keep branch (no push)"] })]} onRespond={onRespond} />);
+    fireEvent.click(screen.getByTestId("dialog-option-0"));
+    expect(onRespond).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("dialog-cancel"));
+    expect(onRespond).toHaveBeenCalledWith("d1", { cancelled: true });
+  });
+
   it("renders select dialogs and returns the chosen option", () => {
     const onRespond = renderHost([
       dialog({ method: "select", title: "Pick", options: ["Alpha", "Beta"] }),

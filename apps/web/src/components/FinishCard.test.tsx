@@ -385,6 +385,51 @@ describe("FinishCard", () => {
     );
   });
 
+  it("binds a fresh same-PR update to its incremental candidate without sending a fallback prompt", () => {
+    const option = "Update existing pull request";
+    const approval = pendingFinishApproval("update");
+    approval.choices = [{ label: option, approved: true }];
+    const projection = finishProjection({ approvals: [approval], finish: {
+      options: [{ id: "push_pr", label: "Push branch and create pull request", available: true }],
+    } });
+    const props = {
+      projection, connected: true, followup: true, canApproveUpdate: true, onRespondDialog: vi.fn(), onSendPrompt: vi.fn(),
+      dialogs: [makeDialog({ requestId: "update", method: "select", options: [option] })],
+    };
+    const runId = "00000000-0000-4000-8000-000000000001";
+    const repository = { owner: "acme", name: "target", id: 42 };
+    const base = { branch: "feature/demo", baseRef: "refs/heads/main", baseSha: "a".repeat(40) };
+    const followup = { ...base, prNumber: 42, priorHeadSha: "b".repeat(40),
+      parentRunId: "00000000-0000-4000-8000-000000000002", publicationReceiptId: "00000000-0000-4000-8000-000000000003" };
+    const publication = {
+      requestId: "00000000-0000-4000-8000-000000000004", runId, repository, state: "awaiting_approval" as const,
+      publishable: true, issues: [], candidateHash: "d".repeat(64), idempotencyKey: "e".repeat(64),
+      approval: null, artifact: null, receipt: null, failure: null, externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+      candidate: { schemaVersion: 1 as const, runId, repository, ...base, headSha: "c".repeat(40),
+        cleanTree: true, protectedPaths: [], capturedAt: "2026-12-21T00:00:00.000Z",
+        diff: { files: [], fileCount: 0, additions: 0, deletions: 0, preview: "", previewTruncated: false } },
+    };
+    const { rerender } = render(<FinishCard {...props} publication={publication} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    const update = { ...publication, candidate: { ...publication.candidate, followup } };
+    rerender(<FinishCard {...props} publication={update} canApproveUpdate={false} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    const notApproved = finishProjection({ approvals: [{ ...approval, choices: [{ label: option, approved: false }] }] });
+    rerender(<FinishCard {...props} publication={update} projection={notApproved} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    rerender(<FinishCard {...props} publication={update} />);
+    expect(screen.getByText(followup.priorHeadSha)).toBeTruthy();
+    expect(screen.getByText(/independent.*approver/i)).toBeTruthy();
+    expect(screen.queryByText(/create pull request/i)).toBeNull();
+    expect(props.onRespondDialog).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Update existing pull request · PR #42" }));
+    expect(props.onRespondDialog).toHaveBeenCalledExactlyOnceWith("update", { value: option }, {
+      publicationRequestId: publication.requestId, candidateHash: publication.candidateHash,
+    });
+    expect(props.onSendPrompt).not.toHaveBeenCalled();
+  });
+
   it("disables push_pr when the host candidate is missing, not publishable, or already decided", () => {
     const projection = finishProjection({
       approvals: [pendingFinishApproval("finish-publication")],
