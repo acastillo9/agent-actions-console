@@ -301,6 +301,9 @@ export class RemoteRunner {
       await prepareFollowupBranch(this.bridgeConfig.cwd, followup);
       if (this.finishedResult) return;
       this.supervisionPolicy = "factory_pr_followup_v1";
+    } else if (info.publicationPolicy?.hosted && this.remoteConfig.registration.supervisionPolicy === undefined) {
+      // Pi captures this environment before the subsequent runner_policy frame.
+      this.supervisionPolicy = "factory_v1";
     }
 
     const resume = info.firstRegistration ? info.resume : undefined;

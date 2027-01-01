@@ -290,10 +290,8 @@ export class OrchestrationService {
       (payload.reason === "workflow_incomplete" || payload.reason === "publication_failed");
     if (payload.status !== "completed" && !isRecoverableFailure) return payload;
     const projection = await this.deps.events.latestWorkflowProjection(runId);
-    const approvals = await this.deps.orchestration.listApprovals(runId);
-    const exception = await this.deps.orchestration.findLatestVerificationException(runId);
+    const baseEvidence = await durableFactoryEvidence(this.deps.orchestration, record, projection);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
-    const baseEvidence = durableFactoryEvidence(record, projection, approvals, exception);
     let publicationGate: FactoryGateState["publication"] =
       baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
     if (baseEvidence.finishOption === "push_pr") {
@@ -740,11 +738,10 @@ export class OrchestrationService {
       const structuredAnswer =
         report.outcome === "answered" &&
         (dialogMethod === "select" || dialogMethod === "confirm");
-      const existing = await this.findApprovalRecordLocked(runId, {
-        structuredApprovalId: report.approvalId,
-        dialogRequestId,
-      });
       if (report.outcome === "approved") {
+        const existing = await this.deps.orchestration.findMatchingApproval({
+          runId, structuredApprovalId: report.approvalId, dialogRequestId,
+        });
         if (existing) return;
         // Agent-reported approval without an observed operator dialog decision is
         // never recorded as approval.
@@ -845,24 +842,6 @@ export class OrchestrationService {
         await this.deps.publications?.onDialogCancelledOrExpired(runId, resolution);
       }
     }
-  }
-
-  private async findApprovalRecordLocked(
-    runId: string,
-    input: { structuredApprovalId?: string | null; dialogRequestId?: string | null },
-  ): Promise<FactoryApprovalRecord | null> {
-    const existing = await this.deps.orchestration.listApprovals(runId);
-    return (
-      existing.find(
-        (record) =>
-          (input.structuredApprovalId !== undefined &&
-            input.structuredApprovalId !== null &&
-            record.structuredApprovalId === input.structuredApprovalId) ||
-          (input.dialogRequestId !== undefined &&
-            input.dialogRequestId !== null &&
-            record.dialogRequestId === input.dialogRequestId),
-      ) ?? null
-    );
   }
 
   private async recordDialogResponseDecisionLocked(
@@ -1001,10 +980,8 @@ export class OrchestrationService {
     }
     const latestState = await this.deps.events.latestRunState(runId);
     const projection = await this.deps.events.latestWorkflowProjection(runId);
-    const approvals = await this.deps.orchestration.listApprovals(runId);
-    const exception = await this.deps.orchestration.findLatestVerificationException(runId);
+    const baseEvidence = await durableFactoryEvidence(this.deps.orchestration, record, projection);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
-    const baseEvidence = durableFactoryEvidence(record, projection, approvals, exception);
     let publicationGate: FactoryGateState["publication"] =
       baseEvidence.finishOption === "push_pr" ? "pending" : "not_required";
     if (baseEvidence.finishOption === "push_pr") {
@@ -1165,15 +1142,17 @@ export class OrchestrationService {
   }
 }
 
-function durableFactoryEvidence(
+async function durableFactoryEvidence(
+  repository: OrchestrationRepository,
   record: OrchestrationRecord,
   projection: WorkflowProjectionSnapshot | null,
-  approvals: FactoryApprovalRecord[],
-  exception: FactoryVerificationException | null,
 ) {
   // A child needs its own observed operator decision. Neither a projection nor
   // an agent-reported answer can stand in for the structured finish dialog.
   const followup = record.supervisionPolicy === "factory_pr_followup_v1";
+  const finish = followup ? await repository.findLatestFinishApproval(record.runId) : null;
+  const approvals = followup ? (finish ? [finish] : []) : await repository.listApprovals(record.runId);
+  const exception = await repository.findLatestVerificationException(record.runId);
   const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
     startMode: record.startMode,
     bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
@@ -1181,7 +1160,6 @@ function durableFactoryEvidence(
     durableApprovals: approvals,
   });
   if (followup) {
-    const finish = approvals.filter((entry) => entry.kind === "finish").at(-1);
     if (
       !finish?.dialogRequestId || !finish.structuredApprovalId || !finish.actorId || finish.timedOut ||
       (finish.actorType !== "operator" && finish.actorType !== "dev-token") ||

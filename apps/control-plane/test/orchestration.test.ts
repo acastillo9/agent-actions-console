@@ -1498,6 +1498,61 @@ describe("accepted final outcome acknowledgments", () => {
     }
   });
 
+  it.each(["answered", "cancelled", "declined", "approved"] as const)(
+    "uses the latest follow-up finish (%s) beyond the 50-record display history",
+    async (outcome) => {
+      const ctx = await startServer();
+      const { orchestration, orchestrationRepo } = ctx.server;
+      const runId = await createPendingRun(ctx, {
+        startMode: "automatic", supervisionPolicy: "factory_pr_followup_v1",
+      });
+      await orchestrationRepo.update(runId, { bootstrapState: "prompt_accepted" });
+      await seedProjection(ctx, runId, factoryProjection({
+        execution: "completed", review: "completed", verification: "passed",
+      }), true);
+      const keep = outcome === "answered";
+      const publish = outcome === "approved";
+      const decision = {
+        runId, kind: "finish", approved: false, actorType: "operator", actorId: "operator-1", actorRole: "admin",
+      } as const;
+      if (!keep && !publish) {
+        await orchestrationRepo.upsertApproval({
+          ...decision, outcome: "answered", selectedChoice: "Keep branch (no push)",
+          structuredApprovalId: "first-finish", dialogRequestId: "first-dialog", recordedAt: "2026-12-18T00:00:00Z",
+        });
+      }
+      await ctx.db.pool.query(
+        `INSERT INTO run_approval_records (id, run_id, kind, outcome, approved, recorded_at)
+         SELECT gen_random_uuid(), $1, 'security_sensitive', 'declined', false, '2026-12-19T00:00:00Z'
+         FROM generate_series(1, 50)`,
+        [runId],
+      );
+      const selectedChoice = keep ? "Keep branch (no push)" : publish ? "Update existing pull request" : null;
+      await orchestrationRepo.upsertApproval({
+        ...decision, outcome, approved: publish, selectedChoice,
+        structuredApprovalId: "latest-finish", dialogRequestId: "latest-dialog", recordedAt: "2026-12-20T00:00:00Z",
+      });
+      if (publish) {
+        // The companion's matching report must not replace a durable decision with "unknown".
+        await orchestration.onRunnerEvent(runId, makeEvent(runId, 3, "workflow_report", {
+          reportType: "approval", source: "reported", toolCallId: "finish-call", approvalId: "latest-finish",
+          approvalKind: "finish", summary: "finish", choices: [], outcome, selectedChoice, approved: true,
+        }));
+      } else {
+        await orchestration.refreshRun(runId);
+      }
+      const snapshot = await orchestration.snapshot(runId);
+      expect(snapshot?.approvals).toHaveLength(50);
+      expect(snapshot?.approvals.some((entry) => entry.structuredApprovalId === "latest-finish")).toBe(false);
+      expect(snapshot?.gates.finishOption).toBe(keep ? "keep_branch" : publish ? "push_pr" : null);
+      const result = await orchestration.normalizeFinalizedPayload(runId,
+        localFailurePayload({ status: "completed", reason: "normal_completion", error: null }));
+      expect(result.status).toBe(keep ? "completed" : "failed");
+      if (publish) expect(result.error).toContain("not independently verified");
+      else if (!keep) expect(result.error).toContain("missing finish");
+    },
+  );
+
   it("returns the canonical accepted outcome for initial and duplicate final acknowledgments without duplicate terminal effects", async () => {
     const ctx = await startServer();
     const runId = await createPendingRun(ctx, {

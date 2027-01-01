@@ -384,10 +384,10 @@ export class OrchestrationRepository {
     return mapOrchestrationRow(row);
   }
 
-  async upsertApproval(
-    input: ApprovalUpsertInput,
+  async findMatchingApproval(
+    input: Pick<ApprovalUpsertInput, "runId" | "structuredApprovalId" | "dialogRequestId">,
     queryable: Queryable = this.pool,
-  ): Promise<FactoryApprovalRecord> {
+  ): Promise<FactoryApprovalRecord | null> {
     const match = await queryable.query<ApprovalRow>(
       `SELECT * FROM run_approval_records
        WHERE run_id = $1 AND (
@@ -397,23 +397,31 @@ export class OrchestrationRepository {
        ORDER BY created_at DESC LIMIT 1`,
       [input.runId, input.structuredApprovalId ?? null, input.dialogRequestId ?? null],
     );
-    const existing = match.rows[0];
+    const row = match.rows[0];
+    return row ? mapApprovalRow(row) : null;
+  }
+
+  async upsertApproval(
+    input: ApprovalUpsertInput,
+    queryable: Queryable = this.pool,
+  ): Promise<FactoryApprovalRecord> {
+    const existing = await this.findMatchingApproval(input, queryable);
     if (existing) {
       const incomingSystem = input.actorType === "system";
       const preserveExistingActor =
-        incomingSystem && existing.actor_login !== null && existing.actor_login.length > 0;
+        incomingSystem && existing.actorLogin !== null && existing.actorLogin.length > 0;
       const actorType = preserveExistingActor
-        ? existing.actor_type
-        : (input.actorType ?? existing.actor_type);
+        ? existing.actorType
+        : (input.actorType ?? existing.actorType);
       const actorId = preserveExistingActor
-        ? existing.actor_id
-        : (input.actorId ?? existing.actor_id);
+        ? existing.actorId
+        : (input.actorId ?? existing.actorId);
       const actorLogin = preserveExistingActor
-        ? existing.actor_login
-        : (input.actorLogin ?? existing.actor_login);
+        ? existing.actorLogin
+        : (input.actorLogin ?? existing.actorLogin);
       const actorRole = preserveExistingActor
-        ? existing.actor_role
-        : (input.actorRole ?? existing.actor_role);
+        ? existing.actorRole
+        : (input.actorRole ?? existing.actorRole);
       const result = await queryable.query<ApprovalRow>(
         `UPDATE run_approval_records SET
            kind = $2,
@@ -500,6 +508,20 @@ export class OrchestrationRepository {
     const row = result.rows[0];
     if (!row) throw new Error("Approval insert returned no row");
     return mapApprovalRow(row);
+  }
+
+  /** The latest finish, including negative outcomes, independent of the bounded UI history. */
+  async findLatestFinishApproval(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<FactoryApprovalRecord | null> {
+    const result = await queryable.query<ApprovalRow>(
+      `SELECT * FROM run_approval_records WHERE run_id = $1 AND kind = 'finish'
+       ORDER BY recorded_at DESC, created_at DESC, id DESC LIMIT 1`,
+      [runId],
+    );
+    const row = result.rows[0];
+    return row ? mapApprovalRow(row) : null;
   }
 
   async listApprovals(
