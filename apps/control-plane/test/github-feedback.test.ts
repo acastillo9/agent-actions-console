@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import type { VerifiedPublicationReceipt } from "@agent-actions-console/protocol";
 import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
@@ -24,7 +24,7 @@ const env = {
   PUBLISHING_ENABLED: "true", GITHUB_PUBLISHER_APP_ID: "101", GITHUB_PUBLISHER_APP_PRIVATE_KEY: keys().privateKey,
 };
 const enabled = {
-  ...env, GITHUB_PR_FOLLOWUP_REPOSITORIES: "org/repo=42", GITHUB_PR_WEBHOOK_SECRET: secret,
+  ...env, ARTIFACT_ENCRYPTION_KEY: randomBytes(32).toString("base64"), GITHUB_PR_FOLLOWUP_REPOSITORIES: "org/repo=42", GITHUB_PR_WEBHOOK_SECRET: secret,
   GITHUB_PR_CI_REPOSITORIES: "org/repo=42", GITHUB_PR_CI_APP_ID: "200",
 };
 const feedback = loadControlPlaneConfigFromEnv(enabled).githubFeedback!;
@@ -75,6 +75,31 @@ it("defaults off and requires exact repository subsets, separate webhook secret,
   ]) assert.throws(() => loadControlPlaneConfigFromEnv({ ...enabled, ...override }));
   const redactor = Redactor.fromConfig(loadControlPlaneConfigFromEnv(enabled), {});
   assert.equal(redactor.redactText(`${secret} X-Hub-Signature-256: sha256=abcd`), "[REDACTED] X-Hub-Signature-256: [REDACTED]");
+});
+
+it("requires a current encrypted store key, not just historical decryption keys", () => {
+  for (const key of [undefined, ""]) {
+    assert.throws(() => loadControlPlaneConfigFromEnv({ ...enabled, ARTIFACT_ENCRYPTION_KEY: key,
+      ARTIFACT_ENCRYPTION_PREVIOUS_KEYS: enabled.ARTIFACT_ENCRYPTION_KEY }), /ARTIFACT_ENCRYPTION_KEY/);
+  }
+});
+
+it("treats malformed successful feedback installation and token responses as upstream failures", async () => {
+  for (const invalid of [0, 1]) {
+    let calls = 0;
+    const github = new GitHubClient(loadControlPlaneConfigFromEnv(enabled), {
+      fetchImpl: async () => {
+        const value = calls++ === invalid ? {} : { id: 1 };
+        return {
+          ok: true, status: calls === 1 ? 200 : 201,
+          body: (async function* () { yield Buffer.from(JSON.stringify(value)); })(),
+          json: async () => value, text: async () => JSON.stringify(value),
+        };
+      },
+    });
+    await assert.rejects(github.getRepositoryInfo("org", "repo", { feedback: true }), { status: 502 });
+    assert.equal(calls, invalid + 1);
+  }
 });
 
 it("rejects reuse of current and previous artifact keys as the feedback webhook secret", () => {

@@ -597,10 +597,12 @@ export class PublicationService {
     };
   }
 
-  private async independentApprover(runId: string, actor?: PublicationActor, db?: Queryable): Promise<boolean> {
+  private async independentApprover(
+    runId: string, actor?: PublicationActor, db?: Queryable, publishing = false,
+  ): Promise<boolean> {
     if (!actor?.id || (actor.role !== "approver" && actor.role !== "admin") ||
         (actor.type !== "operator" && (actor.type !== "dev-token" || this.deps.config.production))) return false;
-    const initiator = await this.repo.feedbackInitiator(runId, db);
+    const initiator = await this.repo.feedbackInitiator(runId, db, publishing);
     return !!initiator && initiator !== actor.id;
   }
 
@@ -653,7 +655,7 @@ export class PublicationService {
         Date.parse(latest.recordedAt) < Date.parse(record.createdAt) ||
         !await this.independentApprover(record.runId, {
           type: latest.actorType, id: latest.actorId, role: latest.actorRole,
-        }, client)) return false;
+        }, client, binding === undefined)) return false;
     if (binding) {
       return record.approvalRecordId === null && record.approvalConsumedAt === null && record.approvedAt === null &&
         isDeepStrictEqual(latest, binding.approval) && binding.command.requestId === latest.dialogRequestId &&
@@ -952,6 +954,7 @@ export class PublicationService {
     runId: string,
     code: PublicationFailureCode,
     message: string,
+    prePushOnly = false,
   ): Promise<void> {
     const failure: PublicationFailure = {
       code,
@@ -963,6 +966,7 @@ export class PublicationService {
       const active = await this.repo.lockActiveByRunId(client, runId);
       if (active === null) return;
       if (active.state === "verified") return;
+      if (prePushOnly && ["publishing", "pushed", "pr_created"].includes(active.state)) return;
       updated = await this.repo.update(
         active.id,
         { state: "cancelled", failure, leaseOwner: null, leaseExpiresAt: null },
@@ -1051,14 +1055,16 @@ export class PublicationService {
         return;
       }
       const runCheck = await client.query<{ ended_at: Date | string | null; status: string }>(
-        "SELECT ended_at, status FROM runs WHERE id = $1",
+        `SELECT ended_at, status FROM runs WHERE id = $1 AND result IS NULL
+           AND (parent_run_id IS NULL OR cancel_requested_at IS NULL)`,
         [run.id],
       );
       const runRow = runCheck.rows[0];
       if (
         !runRow ||
         runRow.ended_at !== null ||
-        ["completed", "failed", "cancelled", "checkpointed"].includes(runRow.status)
+        ["failed", "cancelled", "checkpointed"].includes(runRow.status) ||
+        (runRow.status === "completed" && !record.candidate?.followup)
       ) {
         toThrow = publicationError("run_not_active", "Run is not active", false);
         return;
@@ -1308,7 +1314,22 @@ export class PublicationService {
     }
   }
 
+  async onRunnerOffline(runId: string): Promise<void> {
+    const { rows } = await this.deps.pool.query<{ status: string }>(
+      "SELECT status FROM runs WHERE id=$1 AND ended_at IS NOT NULL AND parent_run_id IS NOT NULL", [runId],
+    );
+    const run = rows[0];
+    if (!run) return;
+    await this.revokeActiveForNonApproval(
+      runId, run.status === "cancelled" ? "run_cancelled" : "run_not_active",
+      "Follow-up finalized before publication", true,
+    );
+  }
+
   async reconcile(): Promise<void> {
+    for (const runId of await this.repo.strandedFollowups().catch(() => [])) {
+      await this.onRunnerOffline(runId).catch(() => undefined);
+    }
     const awaiting = await this.repo.listAwaitingUpload(50).catch(() => []);
     for (const record of awaiting) {
       const connection = this.deps.registry.getRunner(record.runId);
@@ -1417,6 +1438,31 @@ export class PublicationService {
       throw publicationError("internal_error", "Publication transition returned no row");
     }
     return updated;
+  }
+
+  // Offline failure is final. Inspect the exact in-flight update without
+  // authorizing a write or converting the observation into a late receipt.
+  private async offlineFailure(record: PublicationRequestRecord): Promise<PublicationFailure | null> {
+    const publisher = this.publisher;
+    if (!publisher || !record.candidate?.followup || !record.approvalConsumedAt ||
+        !["publishing", "pushed", "pr_created"].includes(record.state)) return null;
+    const run = await this.deps.runs.findById(record.runId);
+    if (!run?.endedAt || run.result?.reason !== "runner_unreachable") return null;
+    const prior = await this.updatePrior(record);
+    if (!prior) return null;
+    const { token } = await publisher.resolveRepositoryAccess(record);
+    const head = await publisher.queryRemoteBranchForRequest(record, token);
+    if (head === prior.headSha) {
+      return { code: "push_failed", message: "Prior head observed after offline finalization", retryable: false };
+    }
+    if (head !== record.headSha) {
+      return { code: "remote_head_advanced", message: "PR branch is missing or has moved", retryable: false };
+    }
+    await publisher.verifyPullRequest(record, prior.prNumber, token, prior.prUrl);
+    return {
+      code: "run_not_active", retryable: false,
+      message: "Approved update observed after offline finalization; manual reconciliation required",
+    };
   }
 
   private async processClaimed(claimed: PublicationRequestRecord): Promise<void> {
@@ -1662,7 +1708,8 @@ export class PublicationService {
       ) {
         return;
       }
-      const failure = redactFailure(this.deps.redactor, toPublicationFailure(error));
+      const offline = await this.offlineFailure(current).catch(toPublicationFailure);
+      const failure = redactFailure(this.deps.redactor, offline ?? toPublicationFailure(error));
       const attempts = current.publisherAttempts;
       const canRetry = failure.retryable && attempts < this.deps.config.publisherMaxAttempts;
       if (canRetry) {
@@ -1692,6 +1739,7 @@ export class PublicationService {
               code: failure.code,
               retryable: failure.retryable,
               attempts,
+              ...(offline?.code === "run_not_active" ? { manualReconciliation: true } : {}),
             },
           });
           const failedOutcome = updated as PublicationRequestRecord | null;

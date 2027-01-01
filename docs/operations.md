@@ -571,6 +571,10 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   cancellation was requested, in which case it finalizes `cancelled/cancelled` after a short 5s
   post-cancel grace window (and stale disconnected runs are swept across restarts); browser dispatch
   timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
+  Offline-finalized PR iterations release unstarted publication requests. Once an update push has
+  started, recovery is read-only, even if the process died before recording an error. If the exact
+  approved head is observed after offline failure, inspect the publication diagnostic and reconcile
+  the GitHub PR manually: no late receipt, successful run or Jira In Review transition is issued.
 - The browser requests `/api/runs/:id/snapshot` first. A snapshot over 100,000 events, 32 MiB of
   expanded event JSON, 8 million estimated reducer scan units (list entries and message block
   sorting), or 16 MiB of response JSON returns 413, not truncated evidence. The browser can fall
@@ -817,7 +821,8 @@ and `/readyz` after each recreation. Never run an unqualified `up`.
 
 1. Start with one test repository. Set `GITHUB_PR_FOLLOWUP_REPOSITORIES` to a comma-separated
    exact subset of `ALLOWED_REPOSITORIES` (`owner/name=immutable_id`). Require `PUBLISHING_ENABLED=true`,
-   the separate Publisher App, encrypted artifacts and existing dispatch configuration. On target
+   the separate Publisher App, a current `ARTIFACT_ENCRYPTION_KEY` (also in development),
+   and existing dispatch configuration. On target
    installations the **dispatch App** also needs Pull requests, Checks, Actions and Metadata read
    for PRs/comments, checks, workflow runs and collaborator permissions. Feedback tokens request
    only these reads for one target. Keep central dispatch/cancel and checkout tokens separate.

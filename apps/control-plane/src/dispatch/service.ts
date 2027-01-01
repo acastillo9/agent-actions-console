@@ -82,7 +82,7 @@ export function manualFeedbackKey(actorId: string, key: string): string {
   return `manual:${actorId}:${sha256Hex(key)}`;
 }
 
-// Slash is outside the public key alphabet. Keep the real actor for the shared rate limit.
+// Slash is outside the public key alphabet.
 function followupKey(sourceKey: string): string {
   return `feedback/${sha256Hex(sourceKey)}`;
 }
@@ -430,7 +430,11 @@ export class DispatchService {
       stableJson({ ...requestSummary, pendingAnswerHash: pendingAnswer === null ? null : sha256Hex(pendingAnswer) }),
     );
 
-    const existingBefore = await this.deps.dispatch.findByKey(actor.id, idempotencyKey);
+    // Only a server-verified mention gets a separate quota. Approval checks,
+    // run ownership and audit still use the immutable human id.
+    const quotaActor = followup?.delivery && followup.delivery.action !== "completed"
+      ? `github:mention:${followup.delivery.senderId}` : actor.id;
+    const existingBefore = await this.deps.dispatch.findByKey(quotaActor, idempotencyKey);
     if (existingBefore) {
       if (existingBefore.requestHash !== requestHash) {
         await this.deps.audit.recordBestEffort({
@@ -509,10 +513,10 @@ export class DispatchService {
     const inserted = await withTransaction(this.deps.pool, async (client) => {
       // Serialize per-repository active count and actor rate-limit checks.
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-repo:${repositoryId}`]);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-actor:${actor.id}`]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-actor:${quotaActor}`]);
       const feedback = new FeedbackRepository(this.deps.pool);
       if (followup) {
-        const existing = await this.deps.dispatch.findByKey(actor.id, idempotencyKey, client);
+        const existing = await this.deps.dispatch.findByKey(quotaActor, idempotencyKey, client);
         if (existing) return { inserted: false as const, existing };
       }
       const coalesced = followup && !followup.delivery ? await feedback.activeChild(client, followup.receipt) : null;
@@ -533,7 +537,7 @@ export class DispatchService {
       const recent = await client.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM dispatch_requests
          WHERE actor_id = $1 AND created_at >= $2`,
-        [actor.id, hourAgo],
+        [quotaActor, hourAgo],
       );
       if (Number(recent.rows[0]?.count ?? 0) >= dispatchRateLimit) {
         throw new DispatchError(429, "DISPATCH_RATE_LIMITED", "Dispatch rate limit exceeded");
@@ -542,7 +546,7 @@ export class DispatchService {
         {
           id: dispatchId,
           idempotencyKey,
-          actorId: actor.id,
+          actorId: quotaActor,
           requestHash,
           repository: { owner, name, id: repositoryId },
           workflowRef,

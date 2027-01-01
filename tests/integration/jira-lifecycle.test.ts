@@ -4,7 +4,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
   type BridgeEvent,
@@ -758,6 +758,70 @@ describe("Jira lifecycle synchronization and rollout", () => {
     });
   }, 60_000);
 
+  it.each(["transition", "comment"])("fences parent Jira %s after child admission during a remote read", async (stage) => {
+    const harness = await createLifecycleHarness({
+      configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret: randomBytes(32).toString("hex") },
+        dispatchTimeoutMs: 60_000,
+      },
+      jiraOverrides: { syncLeaseMs: 30_000 },
+    });
+    const { server, db, jira, github, baseSha, headSha } = harness;
+    const issue = addIssue(harness);
+    expect((await sendReadyWebhook(harness, issue)).status).toBe(202);
+    const item = await waitForWorkItem(harness, issue.issueId, (row) => row.state === "dispatched");
+    await waitForSyncState(harness, String(item.id), (row) => row.applied_state === "in_progress");
+    await server.jiraService!.close();
+    const runId = String(item.run_id);
+    const base = {
+      repository: { owner: "acme", name: "target", id: 42 }, runId, branch: "feature/demo", baseRef: "refs/heads/main",
+      baseSha, headSha, candidateHash: "a".repeat(64), idempotencyKey: "b".repeat(64),
+    };
+    const request = await server.publications.repo.create({ ...base, state: "verified", publishable: true });
+    git(harness.bareRemote, ["fetch", "-q", harness.targetDir, `${base.branch}:refs/heads/${base.branch}`]);
+    const pr = github.addPullRequest({ owner: "acme", name: "target", headRef: base.branch, headSha, baseRef: "main", baseSha });
+    const client = server.jiraSyncService!["deps"].client;
+    let child: string | undefined;
+    const admit = async () => {
+      child = await server.feedbackService!.iterate(runId, { type: "operator", id: "77", login: "alice" }, randomUUID());
+    };
+    if (stage === "transition") {
+      const get = client.getTransitions.bind(client);
+      vi.spyOn(client, "getTransitions").mockImplementationOnce(async (id) => {
+        const transitions = await get(id);
+        await admit();
+        return transitions;
+      });
+    } else {
+      const list = client.listIssueComments.bind(client);
+      vi.spyOn(client, "listIssueComments").mockImplementationOnce(async (id, limit) => {
+        const comments = await list(id, limit);
+        await admit();
+        return comments;
+      });
+    }
+    const tx = await db.pool.connect();
+    try {
+      await tx.query("BEGIN");
+      await tx.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [runId]);
+      await server.publications.repo.insertReceipt({
+        ...base, requestId: request.id, prNumber: pr.number, prUrl: pr.html_url, verifiedAt: new Date().toISOString(),
+      }, tx);
+      await tx.query("COMMIT");
+    } finally {
+      await tx.query("ROLLBACK");
+      tx.release();
+    }
+    await waitForCondition(async () => !!child && (await db.pool.query(
+      `SELECT 1 FROM jira_outbox_operations WHERE run_id=$1 AND desired_state='in_review' AND state='superseded'`, [runId],
+    )).rowCount === 1, 10_000, "superseded parent sync");
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(stage === "comment" ? 1 : 0);
+    expect(JSON.stringify(jira.issueComments(issue.issueId))).not.toContain(pr.html_url);
+    expect(await server.jiraOutbox.findSyncState(String(item.id))).toMatchObject({
+      desiredState: "in_progress", desiredSnapshot: { runId: child, publication: null }, appliedState: "in_progress",
+    });
+  }, 60_000);
+
   it("takes a signed review through a pinned child, fresh finish and the same verified Jira PR", async () => {
     const webhookSecret = "dedicated-review-webhook-secret-for-jira";
     const harness = await createLifecycleHarness({
@@ -875,13 +939,19 @@ describe("Jira lifecycle synchronization and rollout", () => {
     const remoteHead = () => git(bareRemote, ["rev-parse", `refs/heads/${prior.branch}`]);
     expect(remoteHead()).toBe(prior.headSha);
     expect(await server.publications.receiptForRun(childId)).toBeNull();
+    const waiting = await waitForSyncState(harness, String(item.id), (row) =>
+      row.desired_state === "waiting_for_human" && row.applied_version === row.desired_version);
+    expect(waiting).toMatchObject({
+      applied_state: "waiting_for_human", desired_snapshot: { runId: childId, publication: null },
+    });
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(1);
     operator.send({
       type: "dialog_response", requestId: dialog.payload.requestId, response: { value: choice },
       publicationRequestId: pending.requestId, candidateHash: pending.candidateHash!,
     }, nextCommandId("update"));
     await operator.waitFor((event) => event.type === "workflow_report" && event.payload.reportType === "approval" &&
       event.payload.approvalKind === "finish" && event.payload.approved === true && event.payload.selectedChoice === choice);
-    await waitForPublicationState(harness, childId, "verified");
+    // Stop while waiting for publication, not after observing a receipt.
     operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
     expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
       payload: { status: "completed", finishOption: "push_pr", publicationReceipt: { runId: childId, prNumber: prior.prNumber } },

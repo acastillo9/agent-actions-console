@@ -812,7 +812,7 @@ export class FixedPublisher {
       throw publicationError("push_failed", "Push acknowledgement lost; recheck the approved head", true);
     }
     if (push.ok || after !== priorHeadSha) throw remoteHeadAdvanced();
-    throw publicationError("push_failed", "Guarded fast-forward failed", true);
+    throw publicationError("push_failed", "Guarded fast-forward failed; prior head unchanged", false);
   }
 
   /**
@@ -832,11 +832,13 @@ export class FixedPublisher {
       const target = record.candidate?.followup;
       if (target) {
         const existing = await this.queryRemoteBranch(ctx, remoteUrl, target.branch, token);
-        const recovering = record.state === "publishing" && existing === record.headSha;
-        // After an uncertain push a bounded retry is read-only. Even a rewind
-        // to the prior head cannot authorize another write.
-        const reconcileOnly = record.state === "publishing" && record.failure !== null;
-        if (!existing || (!recovering && (reconcileOnly || existing !== target.priorHeadSha))) {
+        // The durable transition precedes Git. A crash can leave no failure
+        // recorded even after receive-pack committed and a human rewound it.
+        const recovering = record.state === "publishing";
+        if (recovering && existing === target.priorHeadSha && !record.failure) {
+          throw publicationError("push_failed", "Prior head observed after interrupted push; fresh approval required");
+        }
+        if (!existing || existing !== (recovering ? record.headSha : target.priorHeadSha)) {
           throw remoteHeadAdvanced();
         }
         let candidate: PublicationCandidate;

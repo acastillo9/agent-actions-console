@@ -402,11 +402,12 @@ export class GitHubClient {
         installationResponse.status,
       );
     }
+    const invalidInstallationStatus = options.feedback ? 502 : installationResponse.status;
     let installationJson: unknown;
     try {
       installationJson = await installationResponse.json();
     } catch {
-      throw new GitHubApiError("GitHub App installation lookup returned invalid JSON", installationResponse.status);
+      throw new GitHubApiError("GitHub App installation lookup returned invalid JSON", invalidInstallationStatus);
     }
     const installationId =
       typeof installationJson === "object" &&
@@ -415,7 +416,7 @@ export class GitHubClient {
         ? ((installationJson as Record<string, unknown>).id as number)
         : null;
     if (installationId === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
-      throw new GitHubApiError("GitHub App installation lookup returned no installation id", installationResponse.status);
+      throw new GitHubApiError("GitHub App installation lookup returned no installation id", invalidInstallationStatus);
     }
     const repositoryNames = options.repositoryNames === undefined
       ? []
@@ -448,18 +449,19 @@ export class GitHubClient {
         tokenResponse.status,
       );
     }
+    const invalidTokenStatus = options.feedback ? 502 : tokenResponse.status;
     let tokenJson: unknown;
     try {
       tokenJson = await tokenResponse.json();
     } catch {
-      throw new GitHubApiError("GitHub App installation token response was invalid JSON", tokenResponse.status);
+      throw new GitHubApiError("GitHub App installation token response was invalid JSON", invalidTokenStatus);
     }
     if (typeof tokenJson !== "object" || tokenJson === null) {
-      throw new GitHubApiError("GitHub App installation token response was invalid", tokenResponse.status);
+      throw new GitHubApiError("GitHub App installation token response was invalid", invalidTokenStatus);
     }
     const record = tokenJson as Record<string, unknown>;
     if (typeof record.token !== "string" || record.token.length === 0) {
-      throw new GitHubApiError("GitHub App installation token response had no token", tokenResponse.status);
+      throw new GitHubApiError("GitHub App installation token response had no token", invalidTokenStatus);
     }
     const expiresAt =
       typeof record.expires_at === "string" && !Number.isNaN(Date.parse(record.expires_at))

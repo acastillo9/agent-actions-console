@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
@@ -583,6 +583,15 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
       ),
     ]);
     expect(result.exitCode).toBe(0);
+
+    const persisted = (await harness.server.runs.findById(runId))!.result!;
+    expect(persisted.publicationReceipt).not.toHaveProperty("revision");
+    expect(persisted.artifacts.map(({ path }) => path).sort()).toEqual(["events.jsonl", "run-summary.json"]);
+    for (const artifact of persisted.artifacts) {
+      const data = readFileSync(join(harness.artifactDir, artifact.path));
+      expect(artifact.bytes).toBe(data.byteLength);
+      expect(artifact.sha256).toBe(createHash("sha256").update(data).digest("hex"));
+    }
 
     const detail = await fetchJson<{
       run: {

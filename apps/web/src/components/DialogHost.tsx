@@ -44,7 +44,7 @@ export function DialogHost({ dialogs, connected, followup = false, onRespond }: 
           <DialogCard
             key={dialog.requestId}
             dialog={dialog}
-            followup={followup}
+            followup={followup && /^Finish approval(?:$|:)/i.test(dialog.title ?? "")}
             connected={connected}
             onRespond={onRespond}
           />

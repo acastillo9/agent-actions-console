@@ -1,5 +1,5 @@
-import { createHmac, randomUUID } from "node:crypto";
-import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { FakeGitHubServer, sendGitHubFeedback } from "../../../tests/fixtures/fake-github.js";
 import { createControlPlaneConfig } from "../src/config.js";
 import { ControlPlaneServer } from "../src/server.js";
 import { generateTestRsaKeyPair } from "./security/fixtures.js";
@@ -9,6 +9,10 @@ import type { PrFeedbackTrigger } from "@agent-actions-console/protocol";
 import { withTransaction } from "../src/db/migrations.js";
 import { createPool } from "../src/db/pool.js";
 import { FeedbackRepository } from "../src/github/repository.js";
+import { AuditRepository } from "../src/audit.js";
+import { Redactor } from "../src/redaction.js";
+import { runRetentionCleanup } from "../src/retention.js";
+import { JiraOutboxRepository } from "../src/jira/outbox.js";
 import { JiraRepository } from "../src/jira/repository.js";
 import { PublicationRepository, type PublicationReceiptRecord } from "../src/publication/repository.js";
 import { RunsRepository } from "../src/runs/repository.js";
@@ -61,6 +65,13 @@ function fixture(pool: Pool) {
   return { initial, finish, prepare, admit, publications, feedback, runs };
 }
 
+function cleanupHistory(db: { url: string; pool: Pool }) {
+  const config = createControlPlaneConfig({
+    databaseUrl: db.url, operatorToken: "operator-for-fixture", runnerToken: "runner-for-fixture",
+  });
+  return runRetentionCleanup({ pool: db.pool, config, store: null, audit: new AuditRepository(db.pool, new Redactor([])) });
+}
+
 it("serializes repair admission across revisions, failed attempts, retention and restart", async ({ onTestFinished }) => {
   const db = await createTestDatabase();
   onTestFinished(db.cleanup);
@@ -90,7 +101,19 @@ it("serializes repair admission across revisions, failed attempts, retention and
   await finish(repair);
   expect(await publications.findReceiptByRunId(original.runId)).toEqual(original);
   expect(await publications.findReceiptByRepositoryPrNumber(42, 7)).toEqual(third);
-  await db.pool.query("DELETE FROM runs WHERE id = $1", [original.runId]);
+  await db.pool.query("UPDATE runs SET ended_at=now()-interval '40 days' WHERE id = $1", [original.runId]);
+  await db.pool.query(`INSERT INTO github_feedback_deliveries
+    (delivery_id,payload_hash,event_name,action,repository_id,sender_id,subject_id,state,updated_at,lease_expires_at)
+    SELECT n::text, repeat('a',64), 'issue_comment','created',42,77,n,'processing',now()-interval '40 days',
+      CASE WHEN n=1 THEN now()+interval '1 hour' ELSE now()-interval '2 hours' END FROM generate_series(1,1002) n`);
+  await db.pool.query(`INSERT INTO github_feedback_prs (repository_id,pr_number,latest_receipt_id)
+    SELECT 43,n,gen_random_uuid() FROM generate_series(1,1001) n`);
+  expect((await cleanupHistory(db)).deletedRuns).toBe(1);
+  expect((await db.pool.query("SELECT * FROM github_feedback_deliveries")).rowCount).toBe(2);
+  expect((await db.pool.query("SELECT * FROM github_feedback_prs WHERE repository_id=43")).rowCount).toBe(1);
+  await cleanupHistory(db);
+  expect((await db.pool.query("SELECT delivery_id FROM github_feedback_deliveries")).rows).toEqual([{ delivery_id: "1" }]);
+  expect((await db.pool.query("SELECT * FROM github_feedback_prs WHERE repository_id=43")).rowCount).toBe(0);
   expect(await publications.findReceiptByRunId(manual)).toEqual(second);
 
   const restarted = createPool({ connectionString: db.url, ssl: false });
@@ -202,7 +225,7 @@ it("never treats an expired predecessor as permission for first publication", as
 
 const webhookSecret = "dedicated-github-review-webhook-fixture";
 
-async function feedbackServer(cleanup: (fn: () => Promise<void>) => void) {
+async function feedbackServer(cleanup: (fn: () => Promise<void>) => void, maxDispatchesPerUserPerHour = 10) {
   const db = await createTestDatabase();
   cleanup(db.cleanup);
   const keys = generateTestRsaKeyPair();
@@ -214,6 +237,7 @@ async function feedbackServer(cleanup: (fn: () => Promise<void>) => void) {
     githubOAuth: { clientId: "client", clientSecret: "client-secret", apiBaseUrl: github.url },
     githubApp: { appId: "100", privateKeyPem: keys.privateKeyPem, apiBaseUrl: github.url },
     githubPublisher: { appId: "101", privateKeyPem: generateTestRsaKeyPair().privateKeyPem, apiBaseUrl: github.url },
+    artifactEncryptionKey: randomBytes(32).toString("base64"), maxDispatchesPerUserPerHour,
     publishingEnabled: true, allowedRepositories: [repository], allowedModels: ["fake-model"],
     githubFeedback: {
       repositories: ["acme/target=42"], webhookSecret, ciRepositories: ["acme/target=42"], ciAppId: 200,
@@ -234,7 +258,7 @@ async function feedbackServer(cleanup: (fn: () => Promise<void>) => void) {
 }
 
 it("authenticates raw webhook bytes and dispatches a comment once across concurrent and changed-ID replays", async ({ onTestFinished }) => {
-  const { server, receipt, github, pool, finish, dispatches } = await feedbackServer(onTestFinished);
+  const { server, receipt, github, pool, finish, dispatches } = await feedbackServer(onTestFinished, 1);
   const user = { id: 77, login: "alice", type: "User" };
   const comment = { id: 22, user, created_at: receipt.verifiedAt,
     body: "@agent-actions-console private-review-request", issue_url: "https://api.github.com/repos/acme/target/issues/7" };
@@ -270,6 +294,37 @@ it("authenticates raw webhook bytes and dispatches a comment once across concurr
   expect(deliveries.rows[0]).toMatchObject({ state: "completed", run_id: rows[0].id });
   const requests = await pool.query("SELECT * FROM dispatch_requests");
   expect(JSON.stringify([inputs, deliveries.rows, requests.rows, await server.audit.listRecent()])).not.toContain("private-review-request");
+  expect(requests.rows[0].actor_id).toBe("github:mention:77");
+  const service = server.feedbackService!;
+  await service.close();
+  for (const state of ["dispatched", "pending"]) {
+    await pool.query("UPDATE dispatch_requests SET state=$1", [state]);
+    await pool.query(`UPDATE github_feedback_deliveries SET state='processing', result_code='admitted',
+      lease_expires_at=now()-interval '1 minute', lease_owner=gen_random_uuid()`);
+    await service.tick();
+    expect((await pool.query("SELECT state,result_code FROM github_feedback_deliveries")).rows[0]).toEqual(
+      state === "dispatched" ? { state: "completed", result_code: "dispatched" }
+        : { state: "failed", result_code: "dispatch_uncertain" },
+    );
+  }
+  expect(dispatches).toHaveLength(1);
+  const actor = { type: "operator" as const, id: "77", login: "alice" };
+  const manual = await service.iterate(receipt.runId, actor, "manual");
+  await finish(manual, "failed");
+  await expect(service.iterate(receipt.runId, actor, "again")).rejects.toMatchObject({ code: "DISPATCH_RATE_LIMITED" });
+  expect(dispatches).toHaveLength(2);
+  const another = { ...comment, id: 23 };
+  github.setFeedbackResponse("acme", "target", "issues/comments/23", another);
+  expect((await sendGitHubFeedback(server.url, webhookSecret, "issue_comment", {
+    repository: { id: 42, full_name: "acme/target" }, sender: user,
+    issue: { number: 7, pull_request: {} }, action: "created", comment: another,
+  })).status).toBe(202);
+  await service.tick();
+  expect((await pool.query("SELECT result_code FROM github_feedback_deliveries WHERE subject_id=23")).rows)
+    .toEqual([{ result_code: "DISPATCH_RATE_LIMITED" }]);
+  expect(dispatches).toHaveLength(2);
+  const session = await fetch(`${server.url}/api/session`, { headers: { authorization: "Bearer operator-for-fixture" } });
+  expect(await session.json()).toMatchObject({ repositories: [{ owner: "acme", name: "target", role: "admin" }] });
 });
 
 it("projects only authorized durable feedback across list, detail and snapshot, never promoting an old receipt", async ({ onTestFinished }) => {
@@ -428,6 +483,15 @@ it("serializes stale parent orchestration sync behind the new Jira owner before 
   const prior = await state();
   expect(prior).toMatchObject({ desired_state: "in_review", run_id: parent });
 
+  const outbox = new JiraOutboxRepository(db.pool);
+  const claim = () => outbox.claimDue("parent", new Date(Date.now() + 500).toISOString(), 30_000, 1, 3);
+  const [expired] = await claim();
+  await db.pool.query("UPDATE jira_outbox_operations SET lease_expires_at=now()-interval '1 second' WHERE id=$1", [expired!.id]);
+  expect(await outbox.completeOperation(expired!, "parent", {})).toBe(false);
+  const [op] = await claim();
+  expect(await outbox.completeOperation(expired!, "parent", {})).toBe(false);
+  expect(op?.runId).toBe(parent);
+  await db.pool.query("UPDATE work_items SET closed_at=now()-interval '400 days' WHERE id=$1", [item]);
   const writer = await db.pool.connect();
   try {
     const { rows: [backend] } = await writer.query("SELECT pg_backend_pid() AS pid");
@@ -435,6 +499,8 @@ it("serializes stale parent orchestration sync behind the new Jira owner before 
     await withTransaction(db.pool, async (client) => {
       const jira = new JiraRepository(db.pool);
       expect(await jira.linkFollowup(client, item, receipt, child, randomUUID())).toBe(true);
+      // Retention sees the previous inactive row, but admission is reactivating it.
+      expect((await cleanupHistory(db)).deletedWorkItems).toBe(0);
       parentUpdate = writer.query("UPDATE run_orchestration SET factory_state=factory_state WHERE run_id=$1", [parent]);
       await expect.poll(async () => (await client.query(
         "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1)) AS blocked", [backend.pid],
@@ -444,6 +510,9 @@ it("serializes stale parent orchestration sync behind the new Jira owner before 
   } finally {
     writer.release();
   }
+  expect(await outbox.completeOperation(op!, "parent", {})).toBe(false);
+  expect((await outbox.findOperationById(op!.id))?.state).toBe("superseded");
+  expect((await outbox.findSyncState(item))?.appliedVersion).toBeNull();
   expect(await state()).toEqual({ desired_state: "in_progress", run_id: child,
     desired_version: String(Number(prior.desired_version) + 1) });
   const pending = await db.pool.query(

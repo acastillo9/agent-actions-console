@@ -142,7 +142,7 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     const oldWorkItems = await client.query<{ id: string }>(
       `SELECT id FROM work_items
        WHERE active = false
-         AND COALESCE(closed_at, updated_at) < $1`,
+         AND COALESCE(closed_at, updated_at) < $1 FOR UPDATE SKIP LOCKED`,
       [workItemCutoff],
     );
     const oldWorkItemIds = oldWorkItems.rows.map((row) => row.id);
@@ -169,10 +169,8 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     );
     deletedJiraSyncStates += orphanedSyncStates.rowCount ?? 0;
     const workItems = await client.query(
-      `DELETE FROM work_items
-       WHERE active = false
-         AND COALESCE(closed_at, updated_at) < $1`,
-      [workItemCutoff],
+      "DELETE FROM work_items WHERE id = ANY($1::uuid[])",
+      [oldWorkItemIds],
     );
     deletedWorkItems = workItems.rowCount ?? 0;
     const dispatches = await client.query(

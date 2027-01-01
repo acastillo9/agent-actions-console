@@ -105,7 +105,17 @@ export class FeedbackService {
       const updated = await this.queue.finish(delivery, outcome, code);
       if (updated) await this.deps.audit.recordFeedbackOutcome(actor, delivery, updated.run_id, outcome, code);
     };
-    if (delivery.runId) return end("failed", "dispatch_uncertain");
+    if (delivery.runId) {
+      // A crash after admission must never cause another Actions POST. Only
+      // the original dispatch (not a coalesced manual alias) proves success.
+      const { rows } = await this.deps.pool.query<{ state: string }>(
+        `SELECT d.state FROM dispatch_requests d JOIN runs r ON r.dispatch_request_id=d.id
+         WHERE r.id=$1 AND d.run_id=r.id AND r.feedback_source_key=$2`, [delivery.runId, delivery.sourceKey],
+      );
+      if (rows[0]?.state === "dispatched") return end("completed", "dispatched");
+      if (rows[0]?.state === "failed") return end("failed", "DISPATCH_FAILED");
+      return end("failed", "dispatch_uncertain");
+    }
     if (delivery.expired || delivery.attempts > MAX_ATTEMPTS) return end("failed", "expired");
     try {
       const receipt = await this.resolve(delivery);

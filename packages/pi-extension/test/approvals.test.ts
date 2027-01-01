@@ -25,6 +25,18 @@ const baseArgs = {
 };
 
 describe("request_superpowers_approval tool", () => {
+  it("requires actual passing verification instead of suggesting exceptions for PR updates", async () => {
+    vi.stubEnv("RUN_SUPERVISION_POLICY", "factory_pr_followup_v1");
+    const fake = setup();
+    const ctx = mockContext();
+    ctx.ui.input.mockResolvedValueOnce("missing:verification");
+    const blocked = await fake.callTool("request_superpowers_approval", {
+      ...baseArgs, kind: "finish", choices: [{ label: "Keep branch (no push)", approved: false }],
+    }, ctx);
+    expect(blocked.content[0]?.text).toContain("report_verification");
+    expect(blocked.content[0]?.text).not.toContain("exception");
+  });
+
   it("returns the missing factory reports to the agent before opening a human finish dialog", async () => {
     vi.stubEnv("RUN_SUPERVISION_POLICY", "factory_v1");
     const fake = setup();

@@ -1732,6 +1732,9 @@ export function createControlPlaneConfig(
   if (input.artifactEncryptionKey !== undefined && input.artifactEncryptionKey.length > 0) {
     artifactEncryptionKeys.push(parseEncryptionKey("ARTIFACT_ENCRYPTION_KEY", input.artifactEncryptionKey));
   }
+  if (input.githubFeedback !== undefined && artifactEncryptionKeys.length === 0) {
+    throw new ControlPlaneConfigError("ARTIFACT_ENCRYPTION_KEY is required for PR follow-ups");
+  }
   for (const previous of input.artifactEncryptionPreviousKeys ?? []) {
     if (previous.trim().length > 0) {
       artifactEncryptionKeys.push(parseEncryptionKey("ARTIFACT_ENCRYPTION_PREVIOUS_KEYS", previous));

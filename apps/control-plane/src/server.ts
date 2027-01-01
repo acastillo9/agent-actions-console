@@ -794,9 +794,7 @@ export class ControlPlaneServer {
   private async viewRepositoriesFor(
     actor: OperatorActor,
   ): Promise<Array<{ owner: string; name: string; id: number; role: Role }>> {
-    if (actor.type === "dev-token" && !this.config.production) {
-      return [];
-    }
+    if (actor.type === "dev-token" && !this.config.production && !this.config.githubFeedback) return [];
     const result: Array<{ owner: string; name: string; id: number; role: Role }> = [];
     for (const repo of this.config.allowedRepositories) {
       const role = await this.roleFor(actor, repo);

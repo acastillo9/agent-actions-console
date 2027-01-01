@@ -642,7 +642,9 @@ just because the newest run expires.
    dispatch limits and PR lock. Link the initiating actor, trigger, `parent_run_id` and
    `publication_receipt_id` in the pending transaction. Wait for the publisher's run to end;
    only one attempt may be live, including checkpoints and resumes. A concurrent manual request
-   can return the active child. Admitted CI work spends a round even if dispatch or execution fails.
+   can return the active child. Mentions use a server-derived quota namespace separate from the
+   operator's manual dispatch quota, without changing the initiating identity used for approval.
+   Admitted CI work spends a round even if dispatch or execution fails.
 2. Reuse protocol v1 and the trusted workflow. Inherit model, thinking level and execution mode;
    send `automatic`, `factory_v1`, the verified head SHA as target ref, and only the placeholder
    `Address verified pull request feedback`. Production requires matching OIDC, checkout grant
@@ -661,6 +663,8 @@ just because the newest run expires.
    moves **In Review → In Progress** and can return to **In Review** only on this child's own
    verified receipt. Waiting, failed, cancelled, checkpointed and non-publishing outcomes still
    follow the ordinary mappings. Stale closure checks the owner and cannot close the new run.
+   After remote reads, the outbox locks just the work item, desired state and processing lease
+   to fence each Jira mutation and applied-state commit against a concurrent handoff.
 
 ## Jira Cloud intake and dispatch scheduling (Plan 3)
 

@@ -210,6 +210,10 @@ flowchart LR
   check on the pinned SHA before spending one of two automatic rounds. Polls cannot dispatch.
   Manual iteration requires repository operator access, Origin/CSRF checks and idempotency;
   no browser or external runner selects the internal policy or supplies an objective.
+- **Checkout is not session renewal.** Require a live one-time grant on first connection. After
+  expiry only a previously connected follow-up on the same bound workflow, run, attempt, target
+  and pinned ref/SHA can renew via fresh OIDC and the retained grant record. Renewal issues no
+  checkout credentials. A reclaimed `publishing` update never pushes again, even after a rewind.
 - **Untrusted text stays data.** GitHub reads have a 10-second deadline and 2 MiB response cap.
   Require a complete latest-check page (up to 100); use at most three failing check excerpts,
   three annotations each and ten entries per thread source. The bounded, best-effort redacted

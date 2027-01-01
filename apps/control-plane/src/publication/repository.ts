@@ -291,6 +291,29 @@ export function publicationApprovalBinding(
   return parsed.success ? (parsed.data as PublicationApprovalBinding) : null;
 }
 
+export function verifiedReceiptFromRecord(receipt: PublicationReceiptRecord): VerifiedPublicationReceipt {
+  return {
+    receiptId: receipt.receiptId,
+    ...(receipt.previousReceiptId !== null
+      ? { revision: receipt.revision, previousReceiptId: receipt.previousReceiptId }
+      : {}),
+    requestId: receipt.requestId,
+    runId: receipt.runId,
+    repository: receipt.repository,
+    baseRef: receipt.baseRef,
+    baseSha: receipt.baseSha,
+    branch: receipt.branch,
+    headSha: receipt.headSha,
+    candidateHash: receipt.candidateHash,
+    idempotencyKey: receipt.idempotencyKey,
+    prNumber: receipt.prNumber,
+    prUrl: receipt.prUrl,
+    prState: receipt.prState,
+    verificationSource: receipt.verificationSource,
+    verifiedAt: receipt.verifiedAt,
+  };
+}
+
 export function toPublicationSnapshot(
   record: PublicationRequestRecord,
   artifact: PublicationArtifactRecord | null,
@@ -315,28 +338,7 @@ export function toPublicationSnapshot(
             bytes: artifact.bytes,
             sha256: artifact.sha256,
           },
-    receipt:
-      receipt === null
-        ? null
-        : {
-            receiptId: receipt.receiptId,
-            revision: receipt.revision,
-            previousReceiptId: receipt.previousReceiptId,
-            requestId: receipt.requestId,
-            runId: receipt.runId,
-            repository: receipt.repository,
-            baseRef: receipt.baseRef,
-            baseSha: receipt.baseSha,
-            branch: receipt.branch,
-            headSha: receipt.headSha,
-            candidateHash: receipt.candidateHash,
-            idempotencyKey: receipt.idempotencyKey,
-            prNumber: receipt.prNumber,
-            prUrl: receipt.prUrl,
-            prState: receipt.prState,
-            verificationSource: receipt.verificationSource,
-            verifiedAt: receipt.verifiedAt,
-          },
+    receipt: receipt === null ? null : verifiedReceiptFromRecord(receipt),
     failure: record.failure,
     externalRef: record.externalRef,
     createdAt: record.createdAt,
@@ -665,7 +667,12 @@ export class PublicationRepository {
     const result = await queryable.query<PublicationRow>(
       `SELECT * FROM publication_requests
        WHERE status = ANY($1::text[])
-         AND publisher_attempts < $2
+         -- A crash on the final attempt still needs one read-only reconciliation.
+         AND (publisher_attempts < $2 OR (
+           publisher_attempts = $2 AND lease_owner IS NOT NULL
+           AND status IN ('publishing','pushed','pr_created') AND candidate ? 'followup'
+           AND EXISTS (SELECT 1 FROM runs r WHERE r.id=publication_requests.run_id AND r.parent_run_id IS NOT NULL)
+         ))
          AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
        ORDER BY updated_at ASC, created_at ASC
        LIMIT 1
@@ -834,12 +841,23 @@ export class PublicationRepository {
     return row ? mapReceiptRow(row) : null;
   }
 
-  async feedbackInitiator(runId: string, db: Queryable = this.pool): Promise<string | null> {
+  async strandedFollowups(): Promise<string[]> {
+    const { rows } = await this.pool.query<{ run_id: string }>(
+      `SELECT q.run_id FROM publication_requests q JOIN runs r ON r.id=q.run_id
+       WHERE r.parent_run_id IS NOT NULL AND r.ended_at IS NOT NULL
+         AND q.status IN ('requested','candidate_pending','awaiting_approval','approved','uploading')
+       ORDER BY q.updated_at LIMIT 50`,
+    );
+    return rows.map(({ run_id }) => run_id);
+  }
+
+  async feedbackInitiator(runId: string, db: Queryable = this.pool, publishing = false): Promise<string | null> {
     const { rows } = await db.query<{ feedback_actor_id: string | null }>(
       `SELECT feedback_actor_id FROM runs WHERE id = $1 AND parent_run_id IS NOT NULL
-         AND cancel_requested_at IS NULL AND ended_at IS NULL
-         AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
-      [runId],
+         AND cancel_requested_at IS NULL AND ended_at IS NULL AND result IS NULL
+         AND status NOT IN ('failed','cancelled','checkpointed')
+         AND (status <> 'completed' OR $2) FOR SHARE`,
+      [runId, publishing],
     );
     return rows[0]?.feedback_actor_id ?? null;
   }

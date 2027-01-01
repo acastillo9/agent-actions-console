@@ -21,6 +21,8 @@ import {
   ControlPlaneServer,
   createControlPlaneConfig,
 } from "../src/index.js";
+import { FeedbackRepository } from "../src/github/repository.js";
+import { finalizeOfflineRun } from "../src/runs/finalize.js";
 import { createTestDatabase, type TestDatabase } from "./db-helper.js";
 import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
 import { generateTestRsaKeyPair } from "./security/fixtures.js";
@@ -1477,6 +1479,98 @@ describe("verified PR updates", () => {
     expect(await service.repo.feedbackInitiator(h.runId)).toBeNull();
     await expect(service.policyForRun(h.runId)).rejects.toMatchObject({ code: "publication_disabled" });
     expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it.each(["crash", "transport"])("never repeats the approved write after %s", async (scenario) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    const ref = `refs/heads/${h.prior.branch}`;
+    if (scenario === "crash") {
+      git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
+      git(h.bareRemote, ["update-ref", ref, h.prior.headSha]);
+      const request = await service.repo.update(h.snapshot.requestId, {
+        state: "publishing", publisherAttempts: h.server.config.publisherMaxAttempts,
+        leaseOwner: "dead", leaseExpiresAt: new Date(0).toISOString(), failure: null,
+      });
+      expect(request?.approvalConsumedAt).toBeTruthy();
+    }
+    const publisher = service["publisher"]!;
+    const gitCommand = publisher["runGit"].bind(publisher);
+    let pushes = 0;
+    publisher["runGit"] = async (ctx, args, options) => {
+      if (args[0] !== "push") return gitCommand(ctx, args, options);
+      pushes++;
+      return { ok: false, stdout: "", stderr: "transport unavailable", code: 1, truncated: false };
+    };
+    paused.mockRestore();
+    await service.reconcile();
+    expect(pushes).toBe(scenario === "crash" ? 0 : 1);
+    expect(await service.snapshotForRun(h.runId)).toMatchObject({
+      state: "failed", failure: { code: "push_failed" }, receipt: null,
+    });
+    expect(git(h.bareRemote, ["rev-parse", ref])).toBe(h.prior.headSha);
+  });
+
+  it.each(["upload", "preflight", "pushed"])("finishes approved updates during normal stop at %s", async (stage) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    const stop = () => h.db.pool.query("UPDATE runs SET status='completed' WHERE id=$1", [h.runId]);
+    await h.approve();
+    if (stage === "upload") await stop();
+    await uploadBundle(h, h.snapshot);
+    if (stage === "preflight") await stop();
+    const update = service.repo.update.bind(service.repo);
+    vi.spyOn(service.repo, "update").mockImplementation(async (id, patch, db) => {
+      const result = await update(id, patch, db);
+      if (stage === "pushed" && patch.state === "pushed") await stop();
+      return result;
+    });
+    paused.mockRestore();
+    await service.drain();
+    expect(await service.snapshotForRun(h.runId)).toMatchObject({ state: "verified", receipt: { revision: 2 } });
+  });
+
+  it.each(["awaiting_approval", "approved", "publishing"])("reconciles offline child at %s", async (stage) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    if (stage !== "awaiting_approval") await h.approve();
+    if (stage === "publishing") {
+      await uploadBundle(h, h.snapshot);
+      await service.repo.update(h.snapshot.requestId, { state: "publishing" });
+      git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:refs/heads/${h.prior.branch}`]);
+    }
+    expect((await service.snapshotForRun(h.runId))?.state).toBe(stage);
+    const connection = randomUUID();
+    await h.server.runs.markRunnerConnected(h.runId, connection);
+    await h.server.runs.markRunnerDisconnected(h.runId, connection);
+    if (stage === "approved") {
+      await h.db.pool.query("UPDATE runs SET runner_disconnected_at=now()-interval '5 minutes' WHERE id=$1", [h.runId]);
+      await h.server.runnerManager.sweepStaleDisconnectedRuns();
+      expect((await service.snapshotForRun(h.runId))?.state).toBe("cancelled");
+    } else {
+      // Simulate a restart after durable finalization but before the cleanup callback.
+      await finalizeOfflineRun(h.db.pool, h.server.events, h.runId, 100_000, "offline");
+    }
+    expect((await h.server.runs.findById(h.runId))?.result?.reason).toBe("runner_unreachable");
+    paused.mockRestore();
+    await service.reconcile();
+    expect(await service.snapshotForRun(h.runId)).toMatchObject({
+      state: stage === "publishing" ? "failed" : "cancelled", receipt: null,
+      failure: { code: "run_not_active" },
+    });
+    if (stage === "publishing") {
+      expect((await service.snapshotForRun(h.runId))?.failure?.message).toContain("manual reconciliation");
+    } else {
+      const snapshots = await new FeedbackRepository(h.db.pool).snapshotsForRuns([
+        { id: h.prior.runId, canIterate: true, ciRepairEnabled: false },
+      ]);
+      expect(snapshots.get(h.prior.runId)).toMatchObject({ canIterate: true, activeChild: null });
+    }
   });
 
   it.each(["approved", "rewound"])("reconciles a lost push acknowledgement without a second write: %s head", async (head) => {

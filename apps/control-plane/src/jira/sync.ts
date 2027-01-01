@@ -489,7 +489,12 @@ export class JiraSyncService {
         throw new JiraSyncPermanentError("transition", "transition_not_available");
       }
       try {
-        await this.deps.client.transitionIssue(workItem.issueId, selected.id);
+        const transitionId = selected.id;
+        const written = await this.outbox.withCurrentOperation(operation, this.ownerId, async () => {
+          await this.deps.client.transitionIssue(workItem.issueId, transitionId);
+          return true;
+        });
+        if (!written) return;
       } catch (error) {
         if (error instanceof JiraApiError && error.status === 409) {
           const refreshed = await this.deps.client.getIssue(workItem.issueId);
@@ -572,7 +577,10 @@ export class JiraSyncService {
         }
         let reused = commentId !== null;
         if (commentId === null) {
-          const created = await this.deps.client.addIssueComment(workItem.issueId, toAdf(text));
+          const created = await this.outbox.withCurrentOperation(operation, this.ownerId, () =>
+            this.deps.client.addIssueComment(workItem.issueId, toAdf(text)),
+          );
+          if (!created) return;
           commentId = created.id;
           reused = false;
         }

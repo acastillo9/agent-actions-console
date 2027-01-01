@@ -614,6 +614,14 @@ export class RunnerSocketManager {
         (followup || claimRepository(record.auth) !== registrationRepository(registration) ||
           record.auth.claims.repositoryId !== registration.repository.id)
       ) {
+        // OIDC was freshly verified against registration above. The original
+        // checkout credential may expire before the runner session is renewed;
+        // never waive its TTL for the first connection or grant another checkout.
+        const renewal = followup && run.runnerConnectedAt !== null && run.checkoutBindingHash !== null &&
+          run.resumeFromCheckpointId === null && run.resumeFromRunId === null &&
+          run.githubRunId === record.auth.claims.runId && run.githubRunAttempt === record.auth.claims.runAttempt &&
+          run.workflowRef === record.auth.claims.ref && run.workflowSha === record.auth.claims.sha &&
+          run.ref === registration.ref && run.sha === registration.sha;
         const grant = await this.deps.pool.query<{ ok: number }>(
           `SELECT 1 AS ok
              FROM runner_checkout_grants
@@ -623,7 +631,7 @@ export class RunnerSocketManager {
               AND github_run_attempt = $4
               AND repository_id = $5
               AND ref = $6
-              AND expires_at > $7
+              AND (expires_at > $7 OR ($8 AND repository_owner=$9 AND repository_name=$10))
             LIMIT 1`,
           [
             run.id,
@@ -633,6 +641,9 @@ export class RunnerSocketManager {
             registration.repository.id,
             registration.ref,
             new Date(this.now()).toISOString(),
+            renewal,
+            registration.repository.owner,
+            registration.repository.name,
           ],
         );
         if ((grant.rowCount ?? 0) !== 1) {
@@ -1014,7 +1025,7 @@ export class RunnerSocketManager {
       ttlMs: config.runnerSessionTtlMs,
       oidcJtiHash:
         record.auth.kind === "oidc" ? sha256Hex(`jti:${record.auth.claims.jti}`) : null,
-    });
+    }, undefined, this.now());
     // Rotate away the previous session before acknowledging the reconnect so
     // the old token cannot race a fresh handshake.
     if (record.auth.kind === "session" && record.auth.session.id !== session.id) {
@@ -1375,6 +1386,7 @@ export class RunnerSocketManager {
             details: { status: finalized.event.payload.status, reason: finalized.event.payload.reason },
           });
         }
+        await this.deps.publications?.onRunnerOffline(runId).catch(() => undefined);
         this.deps.registry.broadcast(runId, finalized.event);
         await this.deps.orchestration.refreshRun(runId).catch(() => undefined);
         return true;

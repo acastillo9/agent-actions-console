@@ -28,7 +28,7 @@ import type { Redactor } from "../redaction.js";
 import type { RunRecord, RunsRepository } from "../runs/repository.js";
 import type { RunnerConnection, RunRegistry } from "../relay/run-registry.js";
 import type { PublicationService } from "../publication/service.js";
-import type { PublicationReceiptRecord } from "../publication/repository.js";
+import { verifiedReceiptFromRecord } from "../publication/repository.js";
 import type {
   EnsureOrchestrationInput,
   OrchestrationPatch,
@@ -1170,31 +1170,6 @@ async function durableFactoryEvidence(
     }
   }
   return evidence;
-}
-
-function verifiedReceiptFromRecord(receipt: PublicationReceiptRecord): NonNullable<
-  RunFinalizedPayload["publicationReceipt"]
-> {
-  return {
-    receiptId: receipt.receiptId,
-    ...(receipt.previousReceiptId !== null
-      ? { revision: receipt.revision, previousReceiptId: receipt.previousReceiptId }
-      : {}),
-    requestId: receipt.requestId,
-    runId: receipt.runId,
-    repository: receipt.repository,
-    baseRef: receipt.baseRef,
-    baseSha: receipt.baseSha,
-    branch: receipt.branch,
-    headSha: receipt.headSha,
-    candidateHash: receipt.candidateHash,
-    idempotencyKey: receipt.idempotencyKey,
-    prNumber: receipt.prNumber,
-    prUrl: receipt.prUrl,
-    prState: receipt.prState,
-    verificationSource: receipt.verificationSource,
-    verifiedAt: receipt.verifiedAt,
-  };
 }
 
 function nextReadyForFinish(
