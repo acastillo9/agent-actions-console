@@ -609,11 +609,16 @@ export function FinishCard({
           <div className="finish-actions">
             {pendingDialog.method === "select" ? (
               (pendingDialog.options ?? []).map((option, index) => {
-                const optionId = inferFinishOptionId(option);
-                const approvedChoice = pendingApproval.choices.some((choice) => choice.label === option && choice.approved);
-                const unavailable = optionId !== null
-                  ? !optionAvailable(optionId) || (update && optionId === "push_pr" && !approvedChoice)
-                  : !!finishBlockedReason && approvedChoice;
+                const matches = pendingApproval.choices.filter((choice) => choice.label === option);
+                const approved = matches.length === 1 ? matches[0]?.approved : undefined;
+                const inferred = inferFinishOptionId(option);
+                // A decline may mention the PR. Only a unique affirmative choice
+                // can use the update label and carry the candidate binding.
+                const optionId = update && inferred === "push_pr" && approved !== true ? null : inferred;
+                const invalidChoice = update && (approved === undefined || (approved && optionId === null));
+                const unavailable = invalidChoice || (optionId !== null
+                  ? !optionAvailable(optionId)
+                  : !!finishBlockedReason && matches.some((choice) => choice.approved));
                 const buttonClass =
                   optionId === "push_pr" && !unavailable ? "primary-button" : "btn-secondary";
                 return (

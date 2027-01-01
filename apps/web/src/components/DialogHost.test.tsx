@@ -23,14 +23,23 @@ function renderHost(dialogs: UiDialog[], onRespond = vi.fn(), connected = true) 
 }
 
 describe("DialogHost", () => {
-  it("does not send an unbound update while waiting for follow-up finish metadata", () => {
-    const onRespond = vi.fn();
-    render(<DialogHost connected followup dialogs={[dialog({ method: "select",
-      options: ["Update existing pull request", "Keep branch (no push)"] })]} onRespond={onRespond} />);
+  it.each(["Update existing pull request", "Publish changes", "Push branch", "Approve PR update"])(
+    "blocks unbound %s while waiting for follow-up finish metadata", (label) => {
+      const onRespond = vi.fn();
+      const select = dialog({ method: "select", options: [label, "Keep branch (no push)"] });
+      render(<DialogHost connected followup dialogs={[select]} onRespond={onRespond} />);
+      fireEvent.click(screen.getByTestId("dialog-option-0"));
+      expect(onRespond).not.toHaveBeenCalled();
+      expect(screen.getByTestId("dialog-option-1").hasAttribute("disabled")).toBe(false);
+      fireEvent.click(screen.getByTestId("dialog-cancel"));
+      expect(onRespond).toHaveBeenCalledExactlyOnceWith("d1", { cancelled: true });
+    },
+  );
+
+  it("leaves ordinary select options unchanged", () => {
+    const onRespond = renderHost([dialog({ method: "select", options: ["Publish changes"] })]);
     fireEvent.click(screen.getByTestId("dialog-option-0"));
-    expect(onRespond).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByTestId("dialog-cancel"));
-    expect(onRespond).toHaveBeenCalledWith("d1", { cancelled: true });
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith("d1", { value: "Publish changes" });
   });
 
   it("renders select dialogs and returns the chosen option", () => {

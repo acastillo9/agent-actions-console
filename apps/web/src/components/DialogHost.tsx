@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { DialogResponse } from "@agent-actions-console/protocol";
+import { inferFinishOptionIdFromChoice, type DialogResponse } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
 
 export interface DialogHostProps {
@@ -123,7 +123,7 @@ function DialogCard({
               type="button"
               className="btn-secondary"
               data-testid={`dialog-option-${index}`}
-              disabled={disabled || (followup && /^(update|create|push)\b.*(pull request|\bpr\b)/i.test(option))}
+              disabled={disabled || (followup && inferFinishOptionIdFromChoice(option) === "push_pr")}
               onClick={() => respond({ value: option })}
             >
               {option}
