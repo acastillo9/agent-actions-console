@@ -1284,6 +1284,17 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX github_feedback_due_idx ON github_feedback_deliveries (next_attempt_at, lease_expires_at)
         WHERE state IN ('pending','processing');
       CREATE INDEX github_feedback_retention_idx ON github_feedback_deliveries (updated_at);
+
+      -- A parent trigger can enter while a child is taking ownership. Wait for the
+      -- previous writer before reading work_items, not just before updating the version.
+      ALTER FUNCTION jira_sync_recompute(uuid) RENAME TO jira_sync_recompute_locked;
+      CREATE FUNCTION jira_sync_recompute(p_work_item_id uuid) RETURNS void
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM 1 FROM jira_work_item_sync_states WHERE work_item_id = p_work_item_id FOR UPDATE;
+        PERFORM jira_sync_recompute_locked(p_work_item_id);
+      END;
+      $$;
     `,
   },
 ];

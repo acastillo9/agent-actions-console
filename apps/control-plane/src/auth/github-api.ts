@@ -147,6 +147,7 @@ export class GitHubClient {
   private async feedbackRequest(url: string, init: RequestInit): Promise<FetchResponseLike> {
     try {
       const response = await this.fetchImpl(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+      if (response.status === 204 && !response.body) return response;
       if (!response.body) throw new GitHubApiError("Missing GitHub response", response.status);
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -372,6 +373,10 @@ export class GitHubClient {
     return `${header}.${payload}.${base64Url(signature)}`;
   }
 
+  private appRequest(feedback = false) {
+    return feedback ? this.feedbackRequest.bind(this) : this.request.bind(this);
+  }
+
   private async getInstallationToken(
     owner: string,
     name: string,
@@ -383,7 +388,7 @@ export class GitHubClient {
   ): Promise<{ token: string; expiresAtMs: number; installationId: number }> {
     const apiBase = this.ensureApp().apiBaseUrl;
     const appJwt = this.createAppJwt();
-    const request = options.feedback ? this.feedbackRequest.bind(this) : this.request.bind(this);
+    const request = this.appRequest(options.feedback);
     const installationResponse = await request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`,
       {
@@ -415,7 +420,9 @@ export class GitHubClient {
     const repositoryNames = options.repositoryNames === undefined
       ? []
       : [...new Set(options.repositoryNames.map((repo) => repo.toLowerCase()))].sort();
-    const cacheKey = `${installationId}:${stableTokenRequestKey(options.permissions, repositoryNames)}`;
+    // Feedback must not reuse a token obtained under the ordinary redirect policy.
+    const scope = stableTokenRequestKey(options.permissions, repositoryNames);
+    const cacheKey = `${options.feedback ? "feedback:" : ""}${installationId}:${scope}`;
     const cached = this.installationTokens.get(cacheKey);
     if (cached !== undefined && cached.expiresAtMs - 60_000 > this.now()) {
       return { token: cached.token, expiresAtMs: cached.expiresAtMs, installationId };
@@ -505,13 +512,19 @@ export class GitHubClient {
     };
   }
 
-  async getRepositoryInfo(owner: string, name: string): Promise<GitHubRepositoryInfo> {
+  async getRepositoryInfo(
+    owner: string,
+    name: string,
+    { feedback = false }: { feedback?: boolean } = {},
+  ): Promise<GitHubRepositoryInfo> {
     const { token } = await this.getInstallationToken(owner, name, {
       permissions: { contents: "read" },
       repositoryNames: [name],
+      feedback,
     });
     const apiBase = this.ensureApp().apiBaseUrl;
-    const response = await this.request(
+    const request = this.appRequest(feedback);
+    const response = await request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
       { method: "GET", headers: this.apiHeaders(token) },
     );
@@ -558,18 +571,21 @@ export class GitHubClient {
     name: string,
     workflowRef: string,
     inputs: Record<string, string>,
+    { feedback = false }: { feedback?: boolean } = {},
   ): Promise<void> {
     const workflowFile = this.config.githubOidc?.workflowFile ?? this.config.workflowFile;
     const workflowName = workflowFile.split("/").at(-1) ?? workflowFile;
     const { token } = await this.getInstallationToken(owner, name, {
       permissions: { actions: "write" },
       repositoryNames: [name],
+      feedback,
     });
     const apiBase = this.ensureApp().apiBaseUrl;
     const branch = workflowRef.startsWith("refs/heads/")
       ? workflowRef.slice("refs/heads/".length)
       : workflowRef;
-    const response = await this.request(
+    const request = this.appRequest(feedback);
+    const response = await request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/workflows/${encodeURIComponent(workflowName)}/dispatches`,
       {
         method: "POST",

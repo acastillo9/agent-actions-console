@@ -9,6 +9,7 @@ import type { PrFeedbackTrigger } from "@agent-actions-console/protocol";
 import { withTransaction } from "../src/db/migrations.js";
 import { createPool } from "../src/db/pool.js";
 import { FeedbackRepository } from "../src/github/repository.js";
+import { JiraRepository } from "../src/jira/repository.js";
 import { PublicationRepository, type PublicationReceiptRecord } from "../src/publication/repository.js";
 import { RunsRepository } from "../src/runs/repository.js";
 import { createTestDatabase } from "./db-helper.js";
@@ -343,4 +344,52 @@ it("polls without dispatch, retries a transient read, and never retries an uncer
   expect((await pool.query("SELECT feedback_actor_id FROM runs WHERE feedback_trigger='ci'")).rows)
     .toEqual([{ feedback_actor_id: "github:ci:42" }]);
   expect((await pool.query("SELECT ci_repair_rounds FROM github_feedback_prs")).rows[0].ci_repair_rounds).toBe(1);
+});
+
+it("serializes stale parent orchestration sync behind the new Jira owner before computing desired state", async ({ onTestFinished }) => {
+  const db = await createTestDatabase();
+  onTestFinished(db.cleanup);
+  const { initial, finish, admit } = fixture(db.pool);
+  const receipt = await initial();
+  const parent = receipt.runId;
+  await finish(parent);
+  const child = await admit(receipt, "manual");
+  const item = randomUUID();
+  await db.pool.query("INSERT INTO run_orchestration (run_id) VALUES ($1)", [parent]);
+  await db.pool.query("UPDATE runs SET work_item_id=$1 WHERE id=$2", [item, parent]);
+  await db.pool.query(
+    `INSERT INTO work_items (id,site_key,site_url,issue_id,issue_key,project_key,repository_owner,repository_name,
+       repository_id,issue_revision,objective_hash,snapshot_hash,mapping_snapshot,state,active,run_id)
+     VALUES ($1,'site','https://jira.invalid','12','P-12','P','acme','target',42,'1','','','{}','completed',false,$2)`,
+    [item, parent],
+  );
+  const state = async () => (await db.pool.query(
+    `SELECT desired_state, desired_version, desired_snapshot->>'runId' AS run_id
+     FROM jira_work_item_sync_states WHERE work_item_id=$1`, [item],
+  )).rows[0];
+  const prior = await state();
+  expect(prior).toMatchObject({ desired_state: "in_review", run_id: parent });
+
+  const writer = await db.pool.connect();
+  try {
+    const { rows: [backend] } = await writer.query("SELECT pg_backend_pid() AS pid");
+    let parentUpdate: Promise<unknown> | undefined;
+    await withTransaction(db.pool, async (client) => {
+      const jira = new JiraRepository(db.pool);
+      expect(await jira.linkFollowup(client, item, receipt, child, randomUUID())).toBe(true);
+      parentUpdate = writer.query("UPDATE run_orchestration SET factory_state=factory_state WHERE run_id=$1", [parent]);
+      await expect.poll(async () => (await client.query(
+        "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1)) AS blocked", [backend.pid],
+      )).rows[0].blocked).toBe(true);
+    });
+    await parentUpdate;
+  } finally {
+    writer.release();
+  }
+  expect(await state()).toEqual({ desired_state: "in_progress", run_id: child,
+    desired_version: String(Number(prior.desired_version) + 1) });
+  const pending = await db.pool.query(
+    "SELECT run_id, desired_state FROM jira_outbox_operations WHERE work_item_id=$1 AND state='pending'", [item],
+  );
+  expect(pending.rows).toEqual([{ run_id: child, desired_state: "in_progress" }]);
 });

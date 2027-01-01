@@ -469,8 +469,9 @@ export class DispatchService {
     // Validate immutable repository identity and reject forks before creating a
     // pending record or dispatching anything.
     let repositoryId = allowed.id;
+    const requestOptions = { feedback: followup !== undefined };
     try {
-      const info = await this.deps.github.getRepositoryInfo(owner, name);
+      const info = await this.deps.github.getRepositoryInfo(owner, name, requestOptions);
       if (
         info.owner.toLowerCase() !== owner.toLowerCase() ||
         info.name.toLowerCase() !== name.toLowerCase() ||
@@ -667,6 +668,7 @@ export class DispatchService {
         workflowRepository.name,
         workflowRef,
         inputs,
+        requestOptions,
       );
     } catch {
       const errorMessage = "GitHub workflow dispatch failed";

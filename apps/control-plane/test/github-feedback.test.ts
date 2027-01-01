@@ -3,6 +3,7 @@ import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import type { VerifiedPublicationReceipt } from "@agent-actions-console/protocol";
 import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
+import { GitHubClient } from "../src/auth/github-api.js";
 import { loadControlPlaneConfigFromEnv } from "../src/config.js";
 import { FeedbackClient } from "../src/github/client.js";
 import { parseGitHubWebhook, type FeedbackEvent } from "../src/github/webhook.js";
@@ -262,3 +263,44 @@ it("does not associate another PR, branch or fork's workflow with the same SHA",
     await assert.rejects(client.inspect(receipt, trigger), { status: 422 });
   }
 }));
+
+it("bounds both follow-up token exchanges, repository validation and Actions POST without following redirects", async () => {
+  const config = loadControlPlaneConfigFromEnv(enabled);
+  const installation = { id: 1 };
+  const token = { token: "fixture-token" };
+  const repo = { id: 42, owner: { login: "org" }, name: "repo", fork: false };
+  const replies = [installation, token, repo, installation, token, null];
+  // A successful 204 has no stream. At every hop, an oversized stream must fail
+  // rather than falling back to response.json() or retrying an uncertain POST.
+  for (let oversized = -1; oversized < replies.length; oversized++) {
+    const calls: RequestInit[] = [];
+    const github = new GitHubClient(config, {
+      fetchImpl: async (_url, init = {}) => {
+        const index = calls.push(init) - 1;
+        const value = replies[index];
+        const large = index === oversized;
+        const text = JSON.stringify(value);
+        const empty = value === null && !large;
+        return {
+          ok: true, status: empty ? 204 : 200,
+          body: empty ? null : (async function* () {
+            yield Buffer.from(text);
+            if (large) yield Buffer.alloc(2 * 1024 * 1024);
+          })(),
+          json: async () => value, text: async () => text,
+        };
+      },
+    });
+    const dispatch = async () => {
+      await github.getRepositoryInfo("org", "repo", { feedback: true });
+      await github.dispatchWorkflow("org", "repo", "refs/heads/main", {}, { feedback: true });
+    };
+    if (oversized === -1) await dispatch();
+    else await assert.rejects(dispatch(), { status: 413 });
+    assert.equal(calls.length, oversized === -1 ? replies.length : oversized + 1);
+    for (const call of calls) {
+      assert.equal(call.redirect, "error");
+      assert.ok(call.signal instanceof AbortSignal);
+    }
+  }
+});
