@@ -963,20 +963,28 @@ The extra trust certificate expires after one day and is confined to that run. A
 these settings cannot connect directly. Limits include 32 concurrent connections, 16 MiB model
 requests, 128 MiB streamed responses, a five-minute idle timeout and a 15-minute request deadline.
 
-For Copilot, the runner checks DNS after registration and before starting Pi. OAuth runs check
-`api.github.com` for token exchange. The runner also checks the inference endpoint from a valid
-cached token, or the default individual endpoint. Each check uses an absolute DNS A query with a
-five-second limit. An unsafe answer stops startup before the objective is sent and appears in the
-console as `provider_error` (`resume_failed` on restore). Every real connection repeats validation,
-including when token refresh selects a different endpoint.
+For Copilot, the runner checks DNS after registration and before starting Pi. OAuth runs require
+outbound HTTPS from the runner host to `1.1.1.1:443` with TLS name `cloudflare-dns.com`. The host
+uses [Cloudflare DNS over HTTPS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)
+for the single `api.github.com` A-record query because some hosted runners return loopback for
+that name. The resolver receives no credentials. The host accepts at most 16 direct A records
+in a 16 KiB response and verifies the GitHub TLS certificate separately. A resolver failure
+stops the request. Do not add the resolver to `SANDBOX_REGISTRY_HOSTS`.
+
+The runner's configured DNS servers still resolve the inference endpoint from a valid cached
+token or the default individual endpoint. Each DNS check has a five-second limit. An unsafe
+answer stops startup before the objective is sent and appears in the console as `provider_error`
+(`resume_failed` on restore). Each real connection repeats validation, including when token
+refresh selects a different endpoint.
 
 In **Diagnostics**, `Sandbox egress denied` appears once per category per run: `destination`
 (unknown host/port or plaintext), `address` (unsafe DNS result), `request` (wrong route, model or
 placeholder), `limit` (size), or `upstream` (DNS, connection, TLS, token exchange or unsupported
 response). A message such as `Sandbox egress denied (address): copilot-token: private` identifies a
-local refusal before the HTTPS request. `copilot-individual`, `copilot-business` and
-`copilot-enterprise` identify inference. Check DNS **on the Actions runner** for `private`,
-`loopback`, `link-local`, `shared`, `reserved`, `invalid`, `empty`, `mixed` or `dns-error`.
+local refusal before contacting GitHub. For `copilot-token: dns-error`, check runner access to
+the fixed HTTPS resolver and its response format. `copilot-individual`, `copilot-business` and
+`copilot-enterprise` identify inference. Address categories include `private`, `loopback`,
+`link-local`, `shared`, `reserved`, `invalid`, `empty` and `mixed`.
 All answers must be public IPv4. Keep the sandbox enabled and never print the environment,
 `auth.json`, resolver output or provider responses.
 When adding a model, review the exact host, request path and credential scheme in
