@@ -172,7 +172,7 @@ Run summaries include IDs, repository identity, GitHub run/attempt when correlat
 status, model, execution mode, runner connection flag, timestamps, optional dispatch state/error,
 optional resume source, optional creator, optional result branch/PR, additive host orchestration
 metadata (`startMode`, `supervisionPolicy`, `bootstrapState`, `bootstrapError`, `factoryState`,
-`factoryStateReason`, `finishOption`), server-derived optional `source` (Jira type/work-item id/
+`factoryStateReason`, `verificationState`, `finishOption`), server-derived optional `source` (Jira type/work-item id/
 state/site key+URL/issue id/key/project/link), and optional `jiraSync` (issue/site, work-item
 state/revision, desired/applied category+version, latest outbox operation/attempts/next retry/error
 category-code, dead-letter count, last transition/comment, verified publication evidence, rollout
@@ -270,7 +270,10 @@ Resume body:
 Optional fields include `thinkingLevel` (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`),
 `inactivityTimeoutMs` (60,000–21,600,000), `targetRef` (defaults to the
 checkpoint base SHA on resume and must equal it), `startMode` (`manual` default or `automatic`),
-and `supervisionPolicy` (`legacy` default or `factory_v1`). Both policy fields are strict enums,
+and `supervisionPolicy` (`legacy` default for new work or `factory_v1`). A resume inherits the
+finalized source's supervision policy. Supplying a different policy returns `400 INVALID_REQUEST`.
+The server derives the PR base branch; `publicationBaseRef` is rejected in browser requests.
+Both policy fields are strict enums,
 included in the idempotency request hash and fixed workflow inputs; future Jira/source identity is
 not accepted from browser input. `pendingAnswer` requires `resumeFromRunId`, and resumed runs never
 bootstrap or replay the original objective. Unknown fields such as `jiraKey`/`source` are rejected.

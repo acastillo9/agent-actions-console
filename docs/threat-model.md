@@ -362,6 +362,9 @@ flowchart LR
   effects; UI capability and companion guard share host policy. `factory_v1` `push_pr` completion
   requires a persisted host/GitHub-verified receipt; agent-reported PR metadata is presented as
   reported/unverified and never satisfies completion or Jira sync.
+  At the publication attempt limit or after a `runner_unreachable` timeout, lease recovery permits
+  GitHub reads only. A matching open PR still requires independent verification. Recovery cannot
+  push a missing branch, open a new PR or change the final run outcome.
 - Checkpoint capture is allowed only at a settled safe boundary: Pi ready/idle, `agent_active`
   false, `agent_settled` observed, no pending dialogs, no active tool/subagent calls, no queued
   work, and no pending Pi RPC requests. Active work is aborted/waited on request/deadline; blocking
@@ -373,11 +376,17 @@ flowchart LR
   not conflict; no reset/clean/stash/delete/overwrite), verifies repository identity, protocol/
   package versions, model/execution mode, artifact hashes/sizes, and session JSONL containment;
   starts Pi with the restored session (`--session`/session dir), verifies session/leaf/messages via
-  supported RPC state/entries APIs before prompts, records a `checkpoint_restored` event, and then
-  delivers at most one pending settled plain-text answer. In-flight tools/subagents/commands/
+  supported RPC state/entries APIs before prompts, delivers at most one pending settled plain-text
+  answer and records a `checkpoint_restored` event. In-flight tools/subagents/commands/
   dialogs are never restored. Prior run history remains immutable and linked by lineage; old runs
   are marked `checkpointed`, not `completed`. Finish/push/PR side effects are never replayed; a
   resumed run requires fresh explicit operator actions. A live runner process cannot be resumed.
+- The control plane validates the source policy, repository and checkpoint base SHA before resume.
+  Browser input cannot downgrade factory supervision or select a different base. The runner must
+  register the pinned SHA as both checkout ref and commit. The control plane binds PR candidates
+  to the original target branch and the registered commit, rejecting missing or mismatched targets.
+  Each resumed factory run requires new design, plan and finish approvals and fresh execution,
+  review and verification evidence. No verification exception carries over.
 
 ### Boundary 5 — Persistence, redaction, limits, and operations
 

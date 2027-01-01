@@ -1,8 +1,11 @@
 import type { Pool, PoolClient } from "pg";
 import {
+  normalizePublicationBaseRef,
+  PUBLICATION_LIMITS,
   type BootstrapState,
   type ControlRunStatus,
   type FactoryState,
+  type FactoryVerificationState,
   type FinishOptionId,
   type RunFinalizedPayload,
   type RunOrchestrationSnapshot,
@@ -27,6 +30,7 @@ export interface RunOrchestrationBase {
   bootstrapError: string | null;
   factoryState: FactoryState;
   factoryStateReason: string | null;
+  verificationState: FactoryVerificationState;
   finishOption: FinishOptionId | null;
 }
 
@@ -111,6 +115,7 @@ export interface RunSummary {
   bootstrapError?: string | null;
   factoryState?: FactoryState;
   factoryStateReason?: string | null;
+  verificationState?: FactoryVerificationState;
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
   jiraSync?: JiraSyncRunSnapshot;
@@ -250,6 +255,7 @@ interface RunRow {
   orch_bootstrap_error?: string | null;
   orch_factory_state?: FactoryState | null;
   orch_factory_state_reason?: string | null;
+  orch_verification_state?: FactoryVerificationState | null;
   orch_finish_option?: FinishOptionId | null;
 }
 
@@ -463,6 +469,7 @@ function mapRunRow(row: RunRow): RunRecord {
             bootstrapError: row.orch_bootstrap_error ?? null,
             factoryState: row.orch_factory_state ?? "not_applicable",
             factoryStateReason: row.orch_factory_state_reason ?? null,
+            verificationState: row.orch_verification_state ?? "none",
             finishOption: row.orch_finish_option ?? null,
           }
         : null,
@@ -513,6 +520,7 @@ export function toRunSummary(run: RunRecord): RunSummary {
           bootstrapError: run.orchestration.bootstrapError,
           factoryState: run.orchestration.factoryState,
           factoryStateReason: run.orchestration.factoryStateReason,
+          verificationState: run.orchestration.verificationState,
           finishOption: run.orchestration.finishOption,
         }
       : {}),
@@ -588,6 +596,7 @@ export class RunsRepository {
               o.bootstrap_error AS orch_bootstrap_error,
               o.factory_state AS orch_factory_state,
               o.factory_state_reason AS orch_factory_state_reason,
+              o.verification_state AS orch_verification_state,
               o.finish_option AS orch_finish_option
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
@@ -610,6 +619,26 @@ export class RunsRepository {
     );
     const row = result.rows[0];
     return row ? mapRunRow(row) : null;
+  }
+
+  /** The original branch is pinned in each resume dispatch so a second checkpoint
+   * remains publishable even after retention removes its earliest ancestor. */
+  async publicationBaseRef(run: RunRecord): Promise<string | null> {
+    if (run.resumeFromCheckpointId === null && run.resumeFromRunId === null) {
+      const ref = normalizePublicationBaseRef(run.ref);
+      return ref && ref.length <= PUBLICATION_LIMITS.maxBaseRefChars ? ref : null;
+    }
+    if (run.ref !== run.sha || run.dispatchRequestId === null) return null;
+    const result = await this.pool.query<{ base_ref: string | null }>(
+      `SELECT request->>'publicationBaseRef' AS base_ref FROM dispatch_requests
+       WHERE id = $1 AND run_id = $2 AND repository_id = $3
+         AND request->>'targetRef' = $4 AND request->>'checkpointId' = $5
+         AND request->>'resumeFromRunId' = $6`,
+      [run.dispatchRequestId, run.id, run.repositoryId, run.sha, run.resumeFromCheckpointId, run.resumeFromRunId],
+    );
+    const ref = result.rows[0]?.base_ref;
+    return ref && ref.length <= PUBLICATION_LIMITS.maxBaseRefChars && normalizePublicationBaseRef(ref) === ref
+      ? ref : null;
   }
 
   async findByRunKey(
@@ -652,6 +681,7 @@ export class RunsRepository {
               o.bootstrap_error AS orch_bootstrap_error,
               o.factory_state AS orch_factory_state,
               o.factory_state_reason AS orch_factory_state_reason,
+              o.verification_state AS orch_verification_state,
               o.finish_option AS orch_finish_option
        FROM runs r
        LEFT JOIN run_orchestration o ON o.run_id = r.id
@@ -999,6 +1029,7 @@ export class RunsRepository {
               o.bootstrap_error AS orch_bootstrap_error,
               o.factory_state AS orch_factory_state,
               o.factory_state_reason AS orch_factory_state_reason,
+              o.verification_state AS orch_verification_state,
               o.finish_option AS orch_finish_option`;
     if (repos !== undefined && repos.length === 0) return [];
     const params: unknown[] = [limit];

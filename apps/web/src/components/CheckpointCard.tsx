@@ -1,11 +1,12 @@
 import { useState, type ReactElement } from "react";
-import type { CheckpointSummary } from "@agent-actions-console/protocol";
+import type { CheckpointSummary, SupervisionPolicy } from "@agent-actions-console/protocol";
 import { CopyButton } from "./CopyButton";
 import { Lock, Pause, Play, ShieldCheck } from "./Icons";
 
 export interface CheckpointCardProps {
   checkpoint: CheckpointSummary;
   status?: string | null;
+  supervisionPolicy?: SupervisionPolicy;
   canResume?: boolean;
   onResume?: (pendingAnswer?: string) => Promise<void>;
 }
@@ -17,15 +18,17 @@ function shortSha(sha: string): string {
 export function CheckpointCard({
   checkpoint,
   status,
+  supervisionPolicy,
   canResume = false,
   onResume,
 }: CheckpointCardProps): ReactElement {
   const [answer, setAnswer] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const available = status === "available";
 
   const handleResume = async (): Promise<void> => {
-    if (busy || !canResume || onResume === undefined) return;
+    if (busy || !available || !canResume || onResume === undefined) return;
     setBusy(true);
     setError(null);
     try {
@@ -55,7 +58,7 @@ export function CheckpointCard({
           </div>
         </div>
         <span className="badge badge-paused checkpoint-status-pill" data-testid="checkpoint-status">
-          {status ?? "available"}
+          {status ?? "unknown"}
         </span>
       </header>
 
@@ -179,10 +182,11 @@ export function CheckpointCard({
       <div className="checkpoint-safety-note">
         <ShieldCheck size={15} className="checkpoint-safety-icon" />
         <p className="muted">
-          Resuming creates a new run from an encrypted checkpoint at an idle agent_settled boundary.
-          In-flight tools, subagents, commands, and blocking dialogs are never restored; nothing is
-          auto-approved, auto-merged, or auto-pushed, and prior push/PR side effects are not
-          repeated. An optional plain-text answer is delivered once after restore verification.
+          Resume creates a new run. Select <strong>Start run</strong> when the runner connects to restore
+          the saved work and conversation. The optional answer is sent once after verification.
+          {supervisionPolicy === "factory_v1" ? (
+            <> Factory supervision requires fresh approvals and verification in the new run.</>
+          ) : null} Previous commands, pushes and PR creation are never replayed.
         </p>
       </div>
 
@@ -196,7 +200,7 @@ export function CheckpointCard({
           data-testid="checkpoint-answer"
           value={answer}
           onChange={(event) => setAnswer(event.target.value)}
-          disabled={busy || !canResume}
+          disabled={busy || !available || !canResume}
           placeholder="Optional plain-text answer to deliver once after restore verification…"
           rows={3}
           maxLength={32000}
@@ -214,10 +218,10 @@ export function CheckpointCard({
           type="button"
           className="primary-button checkpoint-resume-btn"
           data-testid="checkpoint-resume-button"
-          disabled={busy || !canResume || onResume === undefined}
+          disabled={busy || !available || !canResume || onResume === undefined}
           onClick={() => void handleResume()}
           title={
-            canResume
+            !available ? "This checkpoint is no longer available" : canResume
               ? "Dispatch a fixed resume workflow from this checkpoint"
               : "Resume requires an admin role on this repository"
           }

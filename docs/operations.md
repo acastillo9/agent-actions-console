@@ -221,7 +221,7 @@ tokens, keys, and database URLs.
 | `JIRA_DRY_RUN` | `false` | Validation-only intake dry-run (no work item, GitHub dispatch, publication, or Jira write); forces sync mode `dry_run` |
 | `JIRA_SYNC_MODE` | `disabled` | Staged outbox delivery: `disabled` (no writes; metadata retained), `dry_run` (simulate, no Jira calls), `enabled` (write transitions/comments) |
 | `JIRA_SYNC_TARGETS` | required when sync enabled | `category=StatusName[#statusId][@transitionId]` for all eight categories (`queued,in_progress,waiting_for_human,checkpointed,cancelled,failed,completed,in_review`); exact transition ids recommended, unique transition resolution allowed; production fails closed when incomplete |
-| `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Bounded outbox worker concurrency, DB lease, poll interval |
+| `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Outbox concurrency, DB lease, poll interval. Each batch leaves two shared pool connections for runner and operator traffic (at most 8 operations with the default 10 connections). |
 | `JIRA_SYNC_MAX_ATTEMPTS` / `JIRA_SYNC_RETRY_BASE_DELAY_MS` / `JIRA_SYNC_RETRY_MAX_DELAY_MS` | `8` / `1000` / `300000` | Backoff+jitter and retry ceiling; honors Jira `Retry-After` (hard one-hour bound); permanent/error-exhausted operations become visible dead letters |
 | `WORK_ITEM_RETENTION_DAYS` | `365` | Inactive Jira work-item/closed dispatch-request retention after raw run history may be purged; active work preserved |
 | `GITHUB_WORKFLOW_REPOSITORY` | required production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source; non-production falls back to the first allowlisted repository with an id |
@@ -709,7 +709,12 @@ endpoints; restore/download follow the same boundary.
   verified publication receipt described in the next section. Clean shutdown with unmet gates finalizes
   `failed/workflow_incomplete`; cancellation, checkpointing, provider/process errors, and timeouts
   keep their own outcomes.
-- **Blocked finish:** the runner returns the missing requirements to the agent before it opens a
+- **Blocked finish:** **Blocked — verification failed** means the agent has stopped with unresolved
+  checks and no approval dialog. Use **View verification** to identify the checks and ask the
+  agent to rerun them after addressing the cause. If the sandbox needs a new registry setting,
+  checkpoint the run before its inactivity timeout and resume in a fresh workflow after configuring
+  `SANDBOX_REGISTRY_HOSTS` on the central repository.
+  The runner returns the missing requirements to the agent before it opens a
   finish dialog. For a missing execution or review report, check the work and have the agent call
   `report_superpowers_phase` with the specific phase and `status: "completed"` once it is done.
   Then request a fresh finish decision. A verification exception clears only the verification
@@ -770,6 +775,12 @@ endpoints; restore/download follow the same boundary.
   crash/restart/disconnect in `uploading`/`publishing`/`pushed`/`pr_created` states without duplicate
   branch/PR; conflicting existing PR/branch and corrupt/oversized artifacts fail visibly. Temp
   workdirs are cleaned per attempt; lease/attempt/concurrency/timeout limits are configurable.
+  After a crash on the final allowed attempt or a `runner_unreachable` timeout, the worker checks
+  for a matching existing PR without pushing or creating a PR. A further interruption leaves this
+  check recoverable after lease expiry. A verified receipt can accompany a failed run; its final
+  status and history remain unchanged.
+  If the worker cannot confirm publication, inspect the recorded failure and remote state before
+  considering another approval.
 - **Completion/results:** `factory_v1` `push_pr` completes only with a matching persisted verified
   receipt; unverified/PR-less/pushed-without-receipt results finalize
   `failed/publication_failed`/`workflow_incomplete`. `runs.pull_request`/`RunResult` distinguish
@@ -1051,13 +1062,15 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   `resumeFromRunId` and optional `pendingAnswer`) validates the source repository/allowlist/
   checkpoint availability/active-resume guard, creates a new pending run with lineage/resume
   reference, and dispatches the fixed workflow with `control_plane_run_id`/`resume_from_run_id`
-  and `target_ref` equal to checkpoint base SHA. The fresh runner registers the pending run,
-  downloads/verifies/decrypts artifacts with its bound runner session, then on `start`:
-  restores Git first (fails closed on base mismatch, dirty/existing workspace, branch conflict,
-  wrong remote identity, corrupt bundle/patch/untracked path), verifies versions/model/mode/session
-  JSONL; starts Pi with `--session <restored file>` and verifies session id, leaf, file path, and
-  message count via supported state/entries/messages RPC APIs; emits `checkpoint_restored`; then
-  delivers an optional settled plain-text answer once (duplicate start/reconnect does not resend).
+  and `target_ref` equal to the checkpoint base SHA. The new run inherits the source supervision
+  policy and skips automatic bootstrap. Select **Start run** once the runner connects. The runner
+  downloads the artifacts with its bound session, verifies versions/model/mode/session JSONL and
+  restores Git first (fails closed on base mismatch, dirty workspace, branch conflict, wrong remote
+  identity, corrupt bundle/patch or unsafe untracked path). It starts Pi with `--session <restored file>`
+  and verifies session id, leaf, file path and message count via supported state/entries/messages
+  RPC APIs. An optional plain-text answer is delivered once and `checkpoint_restored` records
+  whether it was sent. For `factory_v1`, review the design and plan again, rerun checks and request
+  a fresh finish decision. The PR preview pairs the original target branch with the saved base SHA.
   The old run remains immutable/read-only and its checkpoint metadata becomes `restored`;
   `resume_failed` finalizes a failed new run without auto-approval.
 - **Never automatic:** restore never resumes in-flight tools/subagents/commands/dialogs, never

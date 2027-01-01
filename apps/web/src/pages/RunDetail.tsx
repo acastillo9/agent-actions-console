@@ -330,6 +330,7 @@ export function RunDetail({
         {
           repository: `${runRecord.repository.owner}/${runRecord.repository.name}`,
           resumeFromRunId: runRecord.id,
+          supervisionPolicy: runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy,
           ...(pendingAnswer !== undefined ? { pendingAnswer } : {}),
         },
         newIdempotencyKey("ui-resume"),
@@ -513,6 +514,7 @@ export function RunDetail({
             <CheckpointCard
               checkpoint={runRecord.checkpoint}
               status={runRecord.checkpointStatus ?? null}
+              supervisionPolicy={runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy}
               canResume={canAdmin}
               onResume={handleResume}
             />

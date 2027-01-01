@@ -13,6 +13,7 @@ import {
   type RunSummary,
 } from "../api/runs";
 import { AppHeader } from "../components/AppHeader";
+import { factoryStatusLabel } from "../components/factoryStatus";
 import {
   AlertTriangle,
   CheckCircle,
@@ -487,7 +488,7 @@ export function RunList({
             <span className="kpi-value tabular-nums">{metrics.needs_attention}</span>
             <span className="kpi-sub">
               {metrics.needs_attention > 0
-                ? "Awaiting approval or human input"
+                ? "Blocked runs, approvals and input requests"
                 : "No runs awaiting human action"}
             </span>
           </button>
@@ -729,7 +730,7 @@ export function RunList({
                               data-testid="run-item-factory"
                               data-factory-state={run.factoryState}
                             >
-                              factory: {run.factoryState}
+                              factory: {factoryStatusLabel(run.factoryState, run.factoryStateReason, run.verificationState)}
                             </span>
                           ) : null}
                           {run.jiraSync ? (

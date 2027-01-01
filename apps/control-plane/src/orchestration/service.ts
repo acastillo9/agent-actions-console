@@ -5,6 +5,7 @@ import {
   RELAY_LIMITS,
   deriveFactoryPolicyEvidenceFromProjection,
   evaluateFactoryPolicy,
+  factoryBootstrapEvidence,
   factoryGatesFromEvidence,
   missingFactoryPrerequisites,
   type BridgeEvent,
@@ -291,8 +292,7 @@ export class OrchestrationService {
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
     const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      ...factoryBootstrapEvidence(record),
       verificationException: exception !== null,
       durableApprovals: approvals,
       publication: record.gates.publication,
@@ -310,8 +310,7 @@ export class OrchestrationService {
       }
     }
     const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      ...factoryBootstrapEvidence(record),
       verificationException: exception !== null,
       durableApprovals: approvals,
       publication: publicationGate,
@@ -1013,8 +1012,7 @@ export class OrchestrationService {
     const exception = await this.deps.orchestration.findLatestVerificationException(runId);
     const publicationSnapshot = await this.deps.publications?.snapshotForRun(runId) ?? null;
     const baseEvidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      ...factoryBootstrapEvidence(record),
       verificationException: exception !== null,
       durableApprovals: approvals,
       publication: "not_required",
@@ -1032,8 +1030,7 @@ export class OrchestrationService {
       }
     }
     const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-      startMode: record.startMode,
-      bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+      ...factoryBootstrapEvidence(record),
       verificationException: exception !== null,
       durableApprovals: approvals,
       publication: publicationGate,
@@ -1041,19 +1038,10 @@ export class OrchestrationService {
     const evaluation = evaluateFactoryPolicy(evidence, {
       requirePublicationForPushPr: record.supervisionPolicy === "factory_v1",
     });
-    const bootstrapGate: FactoryGateState["bootstrap"] =
-      record.startMode !== "automatic"
-        ? "not_required"
-        : record.bootstrapState === "prompt_accepted"
-          ? "satisfied"
-          : record.bootstrapState === "failed"
-            ? "failed"
-            : record.bootstrapState === "skipped_resume"
-              ? "skipped_resume"
-              : "pending";
     const gates: FactoryGateState = {
       ...factoryGatesFromEvidence(evidence),
-      bootstrap: bootstrapGate,
+      ...(record.bootstrapState === "skipped_resume" ? { bootstrap: "skipped_resume" } : {}),
+      ...(record.bootstrapState === "failed" ? { bootstrap: "failed" } : {}),
     };
 
     let factoryState: FactoryState = "active";

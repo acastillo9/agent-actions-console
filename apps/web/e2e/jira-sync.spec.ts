@@ -87,6 +87,7 @@ test("Jira-linked run list/detail shows waiting, sync, dead-letter, verified PR 
   await expect(rollout).toContainText("sync: enabled");
 
   const waitingRow = page.getByTestId("run-item").filter({ hasText: "PROJ-1001" });
+  await expect(waitingRow.getByTestId("run-item-factory")).toContainText("Waiting for approval");
   await expect(waitingRow.getByTestId("run-item-factory")).toHaveAttribute(
     "data-factory-state",
     "waiting_for_approval",
@@ -124,6 +125,7 @@ test("Jira-linked run list/detail shows waiting, sync, dead-letter, verified PR 
   await expect(waitingCard).toHaveAttribute("data-desired-state", "waiting_for_human");
   await expect(waitingCard).toHaveAttribute("data-applied-state", "waiting_for_human");
   await expect(waitingCard).toContainText("Waiting for Human");
+  await expect(page.getByTestId("orchestration-factory-state")).toHaveText("Waiting for approval");
   await expect(page.getByTestId("orchestration-factory-state")).toHaveAttribute(
     "data-state",
     "waiting_for_approval",

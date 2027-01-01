@@ -449,6 +449,8 @@ export const PublicationPolicySchema = z
     publishAvailable: z.boolean(),
     completionRequiresPublication: z.boolean(),
     reason: z.string().max(500).nullable(),
+    resumeBaseRef: z.string().max(PUBLICATION_LIMITS.maxBaseRefChars)
+      .refine((ref) => normalizePublicationBaseRef(ref) === ref).optional(),
   })
   .strict();
 export interface PublicationPolicy {
@@ -456,6 +458,8 @@ export interface PublicationPolicy {
   publishAvailable: boolean;
   completionRequiresPublication: boolean;
   reason: string | null;
+  /** Original PR target supplied by the host. Resume checkout stays pinned to the checkpoint SHA. */
+  resumeBaseRef?: string;
 }
 
 export const RUNNER_PUBLICATION_ACTIONS = ["none", "upload_bundle"] as const;

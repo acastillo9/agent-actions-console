@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode } from "react";
 import { RunStore, type BridgeEventFor, type RunUiState } from "@agent-actions-console/protocol";
@@ -143,6 +143,43 @@ describe("RunDetail polling lifecycle", () => {
     }
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("resumes a factory checkpoint with its policy and no browser-specified branch or objective", async () => {
+    const detail = terminalFactoryDetail("completed");
+    const result = { ...finalEvent.payload, status: "checkpointed" as const, reason: "checkpoint_requested" };
+    const store = new RunStore();
+    store.applyEvent({ ...finalEvent, payload: result });
+    initialState = store.getSnapshot();
+    const run = makeRunDetail({
+      ...detail, result, status: "checkpointed", checkpointStatus: "available",
+      orchestration: { ...detail.orchestration!, factoryState: "checkpointed" },
+      checkpoint: {
+        checkpointId: "22222222-2222-4222-8222-222222222222", sourceRunId: detail.id, repository: detail.repository,
+        baseSha: detail.sha, headSha: "b".repeat(40), branch: "feature/review", sessionId: "sess-1",
+        sessionLeafId: null, sessionFileName: "session.jsonl", model: detail.model, executionMode: "inline",
+        protocolVersion: 1, versions: { bridge: "0.1.0", pi: null, superpowers: null, companion: null },
+        artifacts: [], lineage: [], committedChanges: true, trackedChanges: false, untrackedFiles: 0,
+        messageCount: 4, pendingQuestion: null, reason: result.reason, createdAt: finalEvent.timestamp,
+      },
+    });
+    const request = vi.fn(async (url: string, _init?: RequestInit) => url === "/api/runs"
+      ? Response.json({ run: { id: "resumed" } })
+      : Response.json({ run, state: initialState, atSequence: 1 }));
+    vi.stubGlobal("fetch", request);
+    const onOpenRun = vi.fn();
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} onOpenRun={onOpenRun}
+      session={{ authenticated: true, canDispatch: true }} />);
+    await advancePolling(0);
+    expect(screen.getByTestId("checkpoint-card").textContent).toContain("fresh approvals");
+    fireEvent.change(screen.getByTestId("checkpoint-answer"), { target: { value: "Rerun the checks" } });
+    fireEvent.click(screen.getByTestId("checkpoint-resume-button"));
+    await advancePolling(0);
+    const post = request.mock.calls.find(([url]) => url === "/api/runs");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      repository: "acme/target", resumeFromRunId: run.id, supervisionPolicy: "factory_v1", pendingAnswer: "Rerun the checks",
+    });
+    expect(onOpenRun).toHaveBeenCalledExactlyOnceWith("resumed");
   });
 
   it("hydrates a terminal run once, without a detail refresh, and resumes at its exact cursor", async () => {

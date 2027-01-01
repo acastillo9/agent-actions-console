@@ -65,6 +65,8 @@ describe("companion context injection", () => {
     expect(COMPANION_INSTRUCTIONS).toContain('report_superpowers_phase({"phase":"execution","status":"completed"})');
     expect(COMPANION_INSTRUCTIONS).toContain('report_superpowers_phase({"phase":"review","status":"completed"})');
     expect(COMPANION_INSTRUCTIONS).toContain("successful automatic bootstrap");
+    expect(COMPANION_INSTRUCTIONS).toContain("Obtain fresh structured design and plan approvals");
+    expect(COMPANION_INSTRUCTIONS).toContain("Prior approvals and exceptions do not carry over");
     expect(COMPANION_INSTRUCTIONS).toContain("workflow_incomplete");
     expect(COMPANION_INSTRUCTIONS).toContain("Never auto-generate approval responses");
     expect(COMPANION_INSTRUCTIONS).toContain(

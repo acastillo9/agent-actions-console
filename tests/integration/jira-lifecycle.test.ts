@@ -4,7 +4,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
   type BridgeEvent,
@@ -704,6 +704,17 @@ async function attachApprovalResponder(
 }
 
 describe("Jira lifecycle synchronization and rollout", () => {
+  it("reserves database capacity for runner and operator requests at maximum sync concurrency", async () => {
+    const harness = await createLifecycleHarness({ jiraOverrides: { syncConcurrency: 10, syncIntervalMs: 60_000 } });
+    const { jiraSyncService, jiraOutbox } = harness.server;
+    await jiraSyncService?.tick();
+    const claim = vi.spyOn(jiraOutbox, "claimDue");
+    await jiraSyncService?.tick();
+    const limit = claim.mock.calls[0]?.[3];
+    expect(limit).toBeGreaterThan(0);
+    expect(limit).toBeLessThanOrEqual(harness.db.pool.options.max - 2);
+  });
+
   it("syncs queued to in-progress transitions with one bounded comment", async () => {
     const harness = await createLifecycleHarness({ maxRunsPerRepository: 1 });
     // Occupy the only repository slot so intake remains durably queued.

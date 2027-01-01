@@ -511,6 +511,10 @@ export class RunnerSocketManager {
         throw new RegistrationRejection("INVALID_REGISTRATION", "Unknown controlPlaneRunId");
       }
       wasExisting = true;
+      if (run.resumeFromCheckpointId !== null &&
+          (registration.ref !== run.ref || registration.sha !== run.sha || run.ref !== run.sha)) {
+        throw new RegistrationRejection("INVALID_REGISTRATION", "Resume registration must match the pinned checkout");
+      }
       if (
         run.repositoryOwner !== registration.repository.owner ||
         run.repositoryName !== registration.repository.name ||
@@ -872,10 +876,12 @@ export class RunnerSocketManager {
           "Checkpoint repository does not match run repository",
         );
       }
-      if (checkpoint.summary.baseSha !== registration.sha) {
+      if (checkpoint.summary.sourceRunId !== run.resumeFromRunId ||
+          checkpoint.summary.checkpointId !== run.resumeFromCheckpointId ||
+          checkpoint.summary.baseSha !== registration.sha || registration.ref !== registration.sha) {
         throw new RegistrationRejection(
           "INVALID_REGISTRATION",
-          "Resume workspace SHA does not match checkpoint base SHA",
+          "Resume workspace or source does not match the checkpoint",
         );
       }
       if (Date.parse(checkpoint.expiresAt) <= this.now()) {

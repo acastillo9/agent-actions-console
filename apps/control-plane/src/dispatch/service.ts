@@ -266,7 +266,8 @@ export class DispatchService {
     let thinkingLevel: ThinkingLevel | null = null;
     let executionMode: "inline" | "subagent";
     const startMode: StartMode = input.startMode ?? "manual";
-    const supervisionPolicy: SupervisionPolicy = input.supervisionPolicy ?? "legacy";
+    let supervisionPolicy: SupervisionPolicy = input.supervisionPolicy ?? "legacy";
+    let publicationBaseRef: string | null = null;
     let resumeFromRunId: string | null = null;
     let checkpointId: string | null = null;
     let pendingAnswer: string | null = null;
@@ -283,29 +284,30 @@ export class DispatchService {
       ) {
         throw new DispatchError(403, "REPOSITORY_NOT_ALLOWED", "Resume source repository is not authorized");
       }
+      if (sourceRun.status !== "checkpointed" || sourceRun.endedAt === null || !sourceRun.orchestration) {
+        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Resume requires a finalized checkpoint and its source policy");
+      }
+      supervisionPolicy = sourceRun.orchestration.supervisionPolicy;
+      if (input.supervisionPolicy !== undefined && input.supervisionPolicy !== supervisionPolicy) {
+        throw new DispatchError(400, "INVALID_REQUEST", "Resume supervisionPolicy must match the checkpoint source");
+      }
       const checkpoint = await this.deps.checkpoints.findLatestBySourceRun(resumeFromRunId);
       if (!checkpoint) {
         throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Resume source has no checkpoint");
       }
-      if (checkpoint.status !== "available" || Date.parse(checkpoint.expiresAt) <= this.now()) {
-        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint is not available");
-      }
       if (
+        checkpoint.summary.sourceRunId !== sourceRun.id ||
+        checkpoint.summary.checkpointId !== checkpoint.id ||
+        checkpoint.summary.baseSha !== sourceRun.sha ||
         checkpoint.summary.repository === null ||
         checkpoint.summary.repository.owner.toLowerCase() !== owner.toLowerCase() ||
         checkpoint.summary.repository.name.toLowerCase() !== name.toLowerCase() ||
-        (allowed.id !== undefined && checkpoint.summary.repository.id !== allowed.id)
+        checkpoint.summary.repository.id !== sourceRun.repositoryId
       ) {
-        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint repository mismatch");
+        throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint identity does not match its source run");
       }
-      const activeResume = await this.deps.pool.query<{ count: string }>(
-        `SELECT COUNT(*)::text AS count FROM runs
-         WHERE resume_from_checkpoint_id = $1 AND ended_at IS NULL
-           AND status NOT IN ('completed','failed','cancelled','checkpointed')`,
-        [checkpoint.id],
-      );
-      if (Number(activeResume.rows[0]?.count ?? 0) > 0) {
-        throw new DispatchError(409, "CHECKPOINT_ALREADY_RESUMING", "Checkpoint already has an active resume run");
+      if (supervisionPolicy === "factory_v1") {
+        publicationBaseRef = await this.deps.runs.publicationBaseRef(sourceRun);
       }
       targetRef = input.targetRef ?? checkpoint.summary.baseSha;
       if (targetRef !== checkpoint.summary.baseSha) {
@@ -364,6 +366,7 @@ export class DispatchService {
       supervisionPolicy,
       resumeFromRunId,
       checkpointId,
+      ...(publicationBaseRef !== null ? { publicationBaseRef } : {}),
       hasPendingAnswer: pendingAnswer !== null,
     };
     const requestHash = sha256Hex(
@@ -447,6 +450,27 @@ export class DispatchService {
     const inserted = await withTransaction(this.deps.pool, async (client) => {
       // Serialize per-repository active count and actor rate-limit checks.
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dispatch-repo:${repositoryId}`]);
+      if (checkpointId !== null) {
+        // Check after serialization so two clicks cannot dispatch two runners.
+        const replay = await this.deps.dispatch.findByKey(actor.id, idempotencyKey, client);
+        if (replay) return { inserted: false as const, existing: replay };
+        const checkpoint = await client.query(
+          `SELECT id FROM checkpoints WHERE id = $1 AND source_run_id = $2 AND repository_id = $3
+             AND base_sha = $4 AND status = 'available' AND expires_at > $5 FOR UPDATE`,
+          [checkpointId, resumeFromRunId, repositoryId, targetRef, new Date(this.now()).toISOString()],
+        );
+        if (!checkpoint.rowCount) {
+          throw new DispatchError(409, "CHECKPOINT_UNAVAILABLE", "Checkpoint is not available");
+        }
+        const active = await client.query(
+          `SELECT 1 FROM runs WHERE resume_from_checkpoint_id = $1 AND ended_at IS NULL
+             AND status NOT IN ('completed','failed','cancelled','checkpointed') LIMIT 1`,
+          [checkpointId],
+        );
+        if (active.rowCount) {
+          throw new DispatchError(409, "CHECKPOINT_ALREADY_RESUMING", "Checkpoint already has an active resume run");
+        }
+      }
       const activeRuns = await client.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM runs
          WHERE repository_id = $1 AND ended_at IS NULL

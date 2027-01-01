@@ -270,12 +270,15 @@ export class JiraSyncService {
           this.deps.metrics.inc("jira_sync_dead_letters_total");
         }
       }
+      // One operation uses at most one connection at a time. Leave room for
+      // runner events and operator commands even at maximum sync concurrency.
+      const syncCapacity = Math.max(1, this.deps.pool.options.max - 2);
       const claimed = await this.outbox
         .claimDue(
           this.ownerId,
           nowIso,
           this.deps.jira.syncLeaseMs,
-          this.deps.jira.syncConcurrency,
+          Math.min(this.deps.jira.syncConcurrency, syncCapacity),
           this.deps.jira.syncMaxAttempts,
         )
         .catch(() => [] as JiraOutboxOperationRecord[]);

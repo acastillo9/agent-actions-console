@@ -49,6 +49,12 @@ records (kind/choice/actor role/revision), and an explicit authorized verificati
 that is visibly distinct from observed/reported green tests. The run list also shows additive
 start/policy/bootstrap/factory metadata; phase projection semantics are unchanged.
 
+**Blocked — verification failed** means the agent has settled with one or more unresolved checks.
+Select **View verification** to inspect the evidence. Ask the agent to resolve the failures and
+request a new finish decision. **Waiting for approval** indicates a pending approval request;
+**Waiting for input** indicates an ordinary dialog. Jira can show **Waiting for Human** for all
+three cases.
+
 ### Approvals
 
 The **ApprovalCard** renders pending approvals backed by their live dialog. See

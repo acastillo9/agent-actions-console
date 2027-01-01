@@ -7,6 +7,7 @@ import {
   evaluateFactoryCompletion,
   evaluateFactoryGates,
   evaluateFactoryPolicy,
+  factoryBootstrapEvidence,
   factoryGatesFromEvidence,
   missingFactoryPrerequisites,
   type BridgeEvent,
@@ -264,6 +265,19 @@ function minimalProjection(
 }
 
 describe("factory_v1 policy evaluation", () => {
+  it("skips only bootstrap on automatic checkpoint restores, keeping all other gates closed", () => {
+    const restored = deriveFactoryPolicyEvidence([], factoryBootstrapEvidence({
+      startMode: "automatic", bootstrapState: "skipped_resume",
+    }));
+    expect(evaluateFactoryPolicy(restored).unmetGates).toEqual([
+      "design_approval", "plan_approval", "execution", "review", "verification", "finish",
+    ]);
+    const pending = deriveFactoryPolicyEvidence([], factoryBootstrapEvidence({
+      startMode: "automatic", bootstrapState: "prompt_sent",
+    }));
+    expect(evaluateFactoryPolicy(pending).unmetGates).toContain("bootstrap");
+  });
+
   it("checks the same prerequisites before a finish request and at shutdown", () => {
     const events = successEvents().filter(
       (event) => event.type !== "workflow_report" || event.payload.reportType !== "approval" ||

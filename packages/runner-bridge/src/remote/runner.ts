@@ -267,6 +267,8 @@ export class RemoteRunner {
     if (this.localRun) return;
 
     const resume = info.firstRegistration ? info.resume : undefined;
+    // The checkpoint supplies the session. No automatic start/prompt pair is expected on restore.
+    const startMode = resume ? "manual" : this.remoteConfig.registration.startMode ?? "manual";
     const publishSettings = this.effectivePublishSettings();
     const piEnv = {
       ...this.env,
@@ -284,7 +286,7 @@ export class RemoteRunner {
       env: piEnv,
       ...(publishSettings.hosted || this.supervisionPolicy === "factory_v1" ? {
         factoryPolicy: () => ({
-          startMode: this.remoteConfig.registration.startMode ?? "manual",
+          startMode,
           verificationException: this.verificationException !== null,
         }),
       } : {}),
@@ -324,7 +326,7 @@ export class RemoteRunner {
       deadlineMs: this.remoteConfig.deadlineMs,
       settleTimeoutMs: this.remoteConfig.settleTimeoutMs,
       publicationWaitTimeoutMs: this.remoteConfig.publicationWaitTimeoutMs,
-      startMode: this.remoteConfig.registration.startMode ?? "manual",
+      startMode,
       supervisionPolicy: this.supervisionPolicy,
       verificationException: this.verificationException,
       env: piEnv,
@@ -404,7 +406,7 @@ export class RemoteRunner {
       cwd: this.bridgeConfig.cwd,
       runId: this.runId ?? "",
       repository: registration.repository,
-      baseRef: registration.ref,
+      baseRef: this.publicationPolicy?.resumeBaseRef ?? registration.ref,
       baseSha: registration.sha,
     };
   }

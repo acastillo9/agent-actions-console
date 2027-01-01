@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
@@ -19,7 +19,10 @@ import {
 } from "@agent-actions-console/runner-bridge";
 import {
   ControlPlaneServer,
+  FixedPublisher,
   createControlPlaneConfig,
+  finalizeOfflineRun,
+  withTransaction,
 } from "../src/index.js";
 import { createTestDatabase, type TestDatabase } from "./db-helper.js";
 import { FakeGitHubServer } from "../../../tests/fixtures/fake-github.js";
@@ -307,6 +310,28 @@ async function uploadBundle(
 }
 
 describe("secure hosted publication service and publisher", () => {
+  it("keeps hosted publication disabled when the original target is a tag or a raw SHA", async () => {
+    const harness = await createHarness();
+    for (const ref of ["refs/tags/release", harness.baseSha]) {
+      await harness.db.pool.query("UPDATE runs SET ref = $2 WHERE id = $1", [harness.runId, ref]);
+      expect(await harness.server.publications.policyForRun(harness.runId))
+        .toMatchObject({ hosted: true, publishAvailable: false });
+      await expect(submitCandidate(harness)).rejects.toMatchObject({ code: "publication_disabled" });
+    }
+  });
+
+  it("rejects a candidate that changes the registered base branch or commit", async () => {
+    const harness = await createHarness();
+    for (const [field, value, code] of [
+      ["baseRef", "refs/heads/other", "candidate_base_ref_invalid"],
+      ["baseSha", "b".repeat(40), "candidate_base_invalid"],
+    ] as const) {
+      const result = await submitCandidate(harness, { ...harness.candidate, [field]: value }, field);
+      expect(result.snapshot).toMatchObject({ state: "failed", publishable: false, failure: { code } });
+    }
+    expect(harness.github.pullCreateRequests).toHaveLength(0);
+  });
+
   it("binds approval to exact candidate, consumes it once, pushes/verifies one PR, and never leaks tokens", async () => {
     const harness = await createHarness();
     const created = await submitCandidate(harness);
@@ -713,6 +738,115 @@ describe("secure hosted publication service and publisher", () => {
 
 
 describe("publication non-approval, one-shot, fail-closed, and recovery", () => {
+  it("locks the run before the request during bundle upload and receipt persistence", async () => {
+    const harness = await createHarness();
+    const { snapshot } = await submitCandidate(harness);
+    await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+    const { repo } = harness.server.publications;
+    const lock = repo.lockById.bind(repo);
+    const lockedAt: string[] = [];
+    vi.spyOn(repo, "lockById").mockImplementation(async (client, id) => {
+      const record = await lock(client, id);
+      if (record?.state === "approved" || record?.state === "pr_created") {
+        // Probe the row from a second connection, without waiting on the worker.
+        try {
+          await harness.db.pool.query("SELECT id FROM runs WHERE id = $1 FOR UPDATE NOWAIT", [record.runId]);
+        } catch (error) {
+          if ((error as { code?: string }).code !== "55P03") throw error;
+          lockedAt.push(record.state);
+        }
+      }
+      return record;
+    });
+    await uploadBundle(harness, snapshot);
+    await harness.server.publications.drain();
+    expect((await repo.findById(snapshot.requestId))?.state).toBe("verified");
+    expect(lockedAt).toEqual(["approved", "pr_created"]);
+  }, 60_000);
+
+  it("stops before PR creation if the runner times out during GitHub lookup", async () => {
+    const harness = await createHarness();
+    const { server, runId } = harness;
+    const { snapshot } = await submitCandidate(harness);
+    await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+    const lookup = vi.spyOn(FixedPublisher.prototype, "findExistingPullRequest").mockImplementationOnce(async () => {
+      await finalizeOfflineRun(harness.db.pool, server.events, runId, server.config.maxEventBytes, "Runner unreachable");
+      return null;
+    });
+    try {
+      await uploadBundle(harness, snapshot);
+      await server.publications.drain();
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(harness.github.pullCreateRequests).toHaveLength(0);
+      expect(await server.publications.snapshotForRun(runId)).toMatchObject({
+        state: "failed", failure: { code: "run_not_active" }, receipt: null,
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  }, 60_000);
+
+  it.each([
+    { scenario: "matching PR", offline: false }, { scenario: "no PR", offline: false },
+    { scenario: "no branch", offline: false }, { scenario: "matching PR", offline: true },
+    { scenario: "no PR", offline: true }, { scenario: "no branch", offline: true },
+  ])(
+    "finishes interrupted read-only recovery without further writes: $scenario, offline=$offline",
+    async ({ scenario, offline }) => {
+      const harness = await createHarness();
+      const service = harness.server.publications;
+      await service.close(); // Hold background processing while staging the interrupted job.
+      const { snapshot } = await submitCandidate(harness);
+      await approveCandidate(harness, snapshot.requestId, snapshot.candidateHash!);
+      await uploadBundle(harness, snapshot);
+      if (scenario !== "no branch") {
+        git(harness.targetDir, ["push", "--quiet", harness.bareRemote, "HEAD:refs/heads/feature/demo"]);
+      }
+      if (scenario === "matching PR") {
+        harness.github.addPullRequest({
+          owner: "acme", name: "target", number: 73, baseRef: "main", baseSha: harness.baseSha,
+          headRef: "feature/demo", headSha: harness.headSha,
+        });
+      }
+      const maxAttempts = harness.server.config.publisherMaxAttempts;
+      const attempts = offline ? 1 : maxAttempts;
+      await service.repo.update(snapshot.requestId, {
+        state: scenario === "no branch" ? "publishing" : "pushed", publisherAttempts: attempts,
+        leaseOwner: "interrupted-writer", leaseExpiresAt: "2000-01-01T00:00:00Z",
+      });
+      if (offline) {
+        await finalizeOfflineRun(harness.db.pool, harness.server.events, harness.runId,
+          harness.server.config.maxEventBytes, "Lost connection during publication");
+      }
+      // A second worker obtained the last, read-only lease and also crashed.
+      const interrupted = await withTransaction(harness.db.pool, (client) => service.repo.claimNext(
+        "interrupted-recovery", { now: "2000-01-02T00:00:00Z", leaseExpiresAt: "2000-01-03T00:00:00Z", maxAttempts }, client,
+      ));
+      expect(interrupted).toMatchObject({ record: { publisherAttempts: attempts }, mode: "read_only" });
+      const restarted = new ControlPlaneServer({
+        config: harness.server.config, pool: harness.db.pool, publisherRemoteUrlFor: () => harness.bareRemote,
+      });
+      cleanups.push(() => restarted.close());
+      await restarted.publications.drain();
+      const record = await service.repo.findById(snapshot.requestId);
+      expect(record).toMatchObject({ publisherAttempts: attempts, leaseOwner: null, leaseExpiresAt: null });
+      if (offline) {
+        expect(await runRecord(harness)).toMatchObject({
+          status: "failed", pullRequest: null, result: { status: "failed", reason: "runner_unreachable", pullRequest: null },
+        });
+      }
+      if (scenario === "matching PR") {
+        expect(record?.state).toBe("verified");
+        expect(await service.receiptForRun(harness.runId)).toMatchObject({ prNumber: 73, headSha: harness.headSha });
+      } else {
+        expect(record).toMatchObject({ state: "failed", failure: { code: "lease_expired", retryable: false } });
+        expect(await service.receiptForRun(harness.runId)).toBeNull();
+      }
+      if (scenario === "no branch") expect(git(harness.bareRemote, ["branch", "--list", "feature/demo"])).toBe("");
+      expect(harness.github.pullCreateRequests).toHaveLength(0);
+    }, 60_000,
+  );
+
   it("blocks stale finish approvals until the durable phase and verification requirements are satisfied", async () => {
     const harness = await createHarness();
     const { server, runId, db, github } = harness;

@@ -18,6 +18,7 @@ import { Conversation } from "./Conversation";
 import { DialogHost } from "./DialogHost";
 import { DiffPanel } from "./DiffPanel";
 import { ExecutionModeCard } from "./ExecutionModeCard";
+import { isWorkflowBlocked } from "./factoryStatus";
 import { FinishCard, pendingFinishApproval } from "./FinishCard";
 import {
   AlertTriangle,
@@ -108,6 +109,7 @@ export function RunWorkspace({
   const [confirmShutdown, setConfirmShutdown] = useState(false);
   const appRef = useRef<HTMLDivElement | null>(null);
   const commandBarRef = useRef<HTMLElement | null>(null);
+  const verificationTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const appEl = appRef.current;
@@ -252,7 +254,9 @@ export function RunWorkspace({
   const shutdownWarning = gates
     ? missingRequirements(evaluateFactoryGates(gates, { requirePublicationForPushPr: true }).unmetGates)
     : unavailable;
-  const showWarning = Boolean(shutdownWarning) && (confirmShutdown ||
+  const verificationBlocked = !needsAction && state.run.status === "ready" && gates?.verification === "failed" &&
+    orchestration != null && isWorkflowBlocked(orchestration.factoryState, orchestration.factoryStateReason);
+  const showWarning = Boolean(shutdownWarning) && (confirmShutdown || verificationBlocked ||
     (state.run.status === "ready" && state.lastSettled !== null));
   useEffect(() => {
     setConfirmShutdown(false);
@@ -328,8 +332,24 @@ export function RunWorkspace({
             <div className="warning-banner shutdown-warning" data-testid="shutdown-warning">
               <AlertTriangle size={16} aria-hidden="true" />
               <span id="shutdown-warning" role="alert">
-                <strong>Finishing now could mark this run as failed.</strong> {shutdownWarning}
+                {verificationBlocked && !confirmShutdown ? (
+                  <><strong>Blocked — verification failed.</strong> No PR approval is pending. Ask the agent to fix and rerun the failed checks, then request a finish decision.</>
+                ) : (
+                  <><strong>Finishing now could mark this run as failed.</strong> {shutdownWarning}</>
+                )}
               </span>
+              {verificationBlocked && !confirmShutdown ? (
+                <button
+                  type="button"
+                  className="btn-secondary workspace-control-btn"
+                  onClick={() => {
+                    setActiveTab("verification");
+                    verificationTabRef.current?.focus();
+                  }}
+                >
+                  View verification
+                </button>
+              ) : null}
               {confirmShutdown ? (
                 <div className="control-buttons">
                   <button
@@ -469,6 +489,7 @@ export function RunWorkspace({
                   return (
                     <button
                       key={tab.id}
+                      ref={tab.id === "verification" ? verificationTabRef : undefined}
                       type="button"
                       role="tab"
                       id={`workflow-tab-${tab.id}`}

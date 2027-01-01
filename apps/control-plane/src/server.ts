@@ -1820,6 +1820,7 @@ export class ControlPlaneServer {
           return;
         }
         if (
+          summary.baseSha !== run.sha ||
           summary.repository === null ||
           summary.repository.owner !== run.repositoryOwner ||
           summary.repository.name !== run.repositoryName ||
