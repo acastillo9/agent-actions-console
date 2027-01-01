@@ -42,6 +42,7 @@ interface FetchResponseLike {
   ok: boolean;
   status: number;
   headers?: { get(name: string): string | null };
+  body?: AsyncIterable<Uint8Array> | null;
   json(): Promise<unknown>;
   text(): Promise<string>;
 }
@@ -139,6 +140,26 @@ export class GitHubClient {
       throw new GitHubApiError("GitHub API request failed");
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  // The abort deadline covers the body as well as headers, including token acquisition.
+  private async feedbackRequest(url: string, init: RequestInit): Promise<FetchResponseLike> {
+    try {
+      const response = await this.fetchImpl(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+      if (!response.body) throw new GitHubApiError("Missing GitHub response", response.status);
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const chunk of response.body) {
+        bytes += chunk.length;
+        if (bytes > 2 * 1024 * 1024) throw new GitHubApiError("GitHub response too large", 413);
+        chunks.push(Buffer.from(chunk));
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      return { ok: response.ok, status: response.status, json: async () => JSON.parse(text), text: async () => text };
+    } catch (error) {
+      if (error instanceof GitHubApiError) throw error;
+      throw new GitHubApiError("GitHub feedback request failed");
     }
   }
 
@@ -357,11 +378,13 @@ export class GitHubClient {
     options: {
       permissions: Record<string, "read" | "write">;
       repositoryNames?: string[];
+      feedback?: boolean;
     } = { permissions: { actions: "write" } },
   ): Promise<{ token: string; expiresAtMs: number; installationId: number }> {
     const apiBase = this.ensureApp().apiBaseUrl;
     const appJwt = this.createAppJwt();
-    const installationResponse = await this.request(
+    const request = options.feedback ? this.feedbackRequest.bind(this) : this.request.bind(this);
+    const installationResponse = await request(
       `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`,
       {
         method: "GET",
@@ -397,7 +420,7 @@ export class GitHubClient {
     if (cached !== undefined && cached.expiresAtMs - 60_000 > this.now()) {
       return { token: cached.token, expiresAtMs: cached.expiresAtMs, installationId };
     }
-    const tokenResponse = await this.request(
+    const tokenResponse = await request(
       `${apiBase}/app/installations/${installationId}/access_tokens`,
       {
         method: "POST",
@@ -437,6 +460,25 @@ export class GitHubClient {
         : this.now() + 50 * 60 * 1000;
     this.installationTokens.set(cacheKey, { token: record.token, expiresAtMs: expiresAt });
     return { token: record.token, expiresAtMs: expiresAt, installationId };
+  }
+
+  async createFeedbackReader(owner: string, name: string): Promise<(path: string) => Promise<unknown>> {
+    const { token } = await this.getInstallationToken(owner, name, {
+      permissions: { pull_requests: "read", checks: "read", actions: "read", metadata: "read" },
+      repositoryNames: [name],
+      feedback: true,
+    });
+    const base = `${this.ensureApp().apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+    return async (path) => {
+      if (!/^[a-zA-Z0-9_/?=&-]+$/.test(path)) throw new GitHubApiError("Invalid feedback path", 400);
+      const response = await this.feedbackRequest(`${base}/${path}`, { method: "GET", headers: this.apiHeaders(token) });
+      if (!response.ok) throw new GitHubApiError("GitHub feedback lookup failed", response.status);
+      try {
+        return await response.json();
+      } catch {
+        throw new GitHubApiError("Invalid GitHub feedback response", 502);
+      }
+    };
   }
 
   async createRepositoryCheckoutToken(repository: {
