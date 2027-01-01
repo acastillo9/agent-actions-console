@@ -321,7 +321,12 @@ export interface FactoryPolicyOptions {
   requirePublicationForPushPr?: boolean;
 }
 
-export function factoryGatesFromEvidence(evidence: FactoryPolicyEvidence): FactoryGateState {
+export function factoryGatesFromEvidence(
+  evidence: FactoryPolicyEvidence,
+  policy?: SupervisionPolicy,
+): FactoryGateState {
+  const { state, unresolvedFailures } = evidence.verification;
+  const unresolvedPass = policy === "factory_pr_followup_v1" && state === "passed" && unresolvedFailures.length > 0;
   return {
     bootstrap: !evidence.bootstrapRequired
       ? "not_required"
@@ -330,7 +335,7 @@ export function factoryGatesFromEvidence(evidence: FactoryPolicyEvidence): Facto
     planApproval: evidence.planApproval,
     execution: evidence.execution,
     review: evidence.review,
-    verification: evidence.verification.state,
+    verification: unresolvedPass ? "failed" : state,
     finish: evidence.finish,
     finishOption: evidence.finishOption,
     publication: evidence.publication,
@@ -400,12 +405,7 @@ export function evaluateFactoryPolicy(
   evidence: FactoryPolicyEvidence,
   options: FactoryPolicyOptions = {},
 ): FactoryPolicyResult {
-  const gates = factoryGatesFromEvidence(evidence);
-  if (options.supervisionPolicy === "factory_pr_followup_v1" &&
-      gates.verification === "passed" && evidence.verification.unresolvedFailures.length > 0) {
-    gates.verification = "failed";
-  }
-  return evaluateFactoryGates(gates, options);
+  return evaluateFactoryGates(factoryGatesFromEvidence(evidence, options.supervisionPolicy), options);
 }
 
 export function inferFinishOptionIdFromChoice(choice: string | null): FinishOptionId | null {

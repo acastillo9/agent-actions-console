@@ -285,10 +285,19 @@ describe("follow-up gates and binding", () => {
       .toEqual(["execution", "review"]);
   });
 
-  it("does not let a passed summary hide unresolved follow-up failures", () => {
+  it("blocks unresolved follow-up failures at both finish readiness and completion", () => {
     const evidence = deriveFactoryPolicyEvidence(successEvents({ keepBranch: true }), { startMode: "automatic" });
     evidence.verification.unresolvedFailures.push("pnpm test");
-    expect(evaluateFactoryPolicy(evidence, { supervisionPolicy: policy }).unmetGates).toEqual(["verification"]);
+    const options = { supervisionPolicy: policy } as const;
+    const followupGates = factoryGatesFromEvidence(evidence, policy);
+    expect(missingFactoryPrerequisites(followupGates, policy)).toEqual(["verification"]);
+    const result = evaluateFactoryPolicy(evidence, options);
+    expect(result).toMatchObject({ allowed: false, verificationState: "failed", unmetGates: ["verification"] });
+    expect(evaluateFactoryGates(followupGates, options)).toEqual(result);
+
+    expect(factoryGatesFromEvidence(evidence).verification).toBe("passed");
+    expect(factoryGatesFromEvidence(evidence, "factory_v1").verification).toBe("passed");
+    expect(evaluateFactoryPolicy(evidence, { supervisionPolicy: "factory_v1" }).allowed).toBe(true);
   });
 
   it("requires a fresh decision and a verified publication for an update", () => {
