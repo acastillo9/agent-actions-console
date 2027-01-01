@@ -312,7 +312,9 @@ flowchart LR
   upstream TLS using the original DNS name. IP literals, IPv6, wildcards and redirects are denied.
   Some hosted runners resolve `api.github.com` to loopback. For Copilot OAuth only, the host
   sends a fixed A-record question for that name to `1.1.1.1:443` with TLS identity and HTTP Host
-  `cloudflare-dns.com`. Cloudflare sees the runner's source IP, query and timing. No guest input,
+  `cloudflare-dns.com`. Only a transient connection failure before response headers can trigger
+  a second attempt at `1.0.0.1:443` with the same TLS identity and deadline.
+  Cloudflare sees the runner's source IP, query and timing. No guest input,
   provider credentials or repository data enter the query. The resolver adds no guest route.
   The host rejects redirects, encoded or oversized responses, truncated answers, aliases, unrelated
   names and non-A records. It independently validates the complete IP set and verifies GitHub's

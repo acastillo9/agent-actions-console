@@ -24,6 +24,20 @@ const inference: Outbound = {
   ...read, endpoint: "copilot-individual", hostname: "api.individual.githubcopilot.com", method: "POST", path: "/responses",
 };
 
+function failConnect(code: string) {
+  const req = new EventEmitter();
+  queueMicrotask(() => req.emit("error", Object.assign(new Error("private network details"), { code })));
+  return req;
+}
+
+function stallUntilAbort({ signal }: { signal: AbortSignal }) {
+  const req = new EventEmitter();
+  signal.addEventListener("abort", () => {
+    req.emit("error", Object.assign(new Error("cancelled"), { code: "ABORT_ERR" }));
+  }, { once: true });
+  return req;
+}
+
 describe("sandbox upstream HTTPS", () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -66,7 +80,8 @@ describe("sandbox upstream HTTPS", () => {
     lookup.mockResolvedValue([{ address: "127.0.0.1" }]);
     resolve4.mockResolvedValue(["127.0.0.1"]);
     const first = githubAnswer("140.82.113.6");
-    first.Question[0]!.name = first.Answer[0]!.name = "api.github.com";
+    first.Question[0]!.name = "api.github.com";
+    first.Answer[0]!.name = "api.github.com";
     get.mockImplementationOnce(dnsReply(first, { headers: { "content-type": "application/dns-json; charset=utf-8" } }))
       .mockImplementationOnce(dnsReply(githubAnswer("140.82.114.6", "140.82.113.5")));
     await expect(resolvePublic(token, token.signal)).resolves.toBe("140.82.113.6");
@@ -155,12 +170,50 @@ describe("sandbox upstream HTTPS", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it("fails closed on resolver TLS errors without logging transport details or trying another route", async () => {
-    get.mockImplementationOnce(() => {
-      const req = new EventEmitter();
-      queueMicrotask(() => req.emit("error", new Error("private TLS diagnostic")));
-      return req;
+  it("uses the same verified DNS service at its second address if the first connection stalls", async () => {
+    const first = new AbortController();
+    const total = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      if (ms === 5_000) return total.signal;
+      if (ms === 2_500) return first.signal;
+      throw new Error("unexpected deadline");
     });
+    try {
+      get.mockImplementationOnce(stallUntilAbort).mockImplementationOnce(dnsReply(githubAnswer("140.82.113.6")));
+      const pending = requestPublic(token);
+      first.abort();
+      await expect(pending).rejects.toThrow("fixture dial");
+      expect(get.mock.calls.map(([options]) => options.hostname)).toEqual(["1.1.1.1", "1.0.0.1"]);
+      expect(get.mock.calls[1]![0]).toMatchObject({
+        servername: "cloudflare-dns.com", agent: false, rejectUnauthorized: true,
+        headers: get.mock.calls[0]![0].headers, path: get.mock.calls[0]![0].path,
+      });
+      expect(timeout).toHaveBeenCalledTimes(2);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("validates the full secondary answer and never retries the credentialed request", async () => {
+    get.mockImplementationOnce(() => failConnect("ECONNRESET"))
+      .mockImplementationOnce(dnsReply(githubAnswer("140.82.113.6", "127.0.0.1")));
+    await expect(requestPublic(token)).rejects.toMatchObject({ reason: "address", detail: "copilot-token: mixed" });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("stops after both resolver addresses fail within the total deadline", async () => {
+    get.mockImplementation(() => failConnect("ETIMEDOUT"));
+    await expect(requestPublic(token)).rejects.toThrow(/^Sandbox DNS check failed \(copilot-token: dns-error\)$/);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(request).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(resolve4).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on resolver TLS errors without logging transport details or trying another route", async () => {
+    get.mockImplementationOnce(() => failConnect("ERR_TLS_CERT_ALTNAME_INVALID"));
     await expect(requestPublic(token)).rejects.toThrow(/^Sandbox DNS check failed \(copilot-token: dns-error\)$/);
     expect(get).toHaveBeenCalledTimes(1);
     expect(request).not.toHaveBeenCalled();
@@ -170,14 +223,11 @@ describe("sandbox upstream HTTPS", () => {
 
   it("bounds the token lookup and cancels it before any credentials can be sent", async () => {
     const controller = new AbortController();
-    get.mockImplementationOnce(({ signal }: { signal: AbortSignal }) => {
-      const req = new EventEmitter();
-      signal.addEventListener("abort", () => req.emit("error", new Error("private network details")), { once: true });
-      return req;
-    });
+    get.mockImplementationOnce(stallUntilAbort);
     const pending = requestPublic({ ...token, signal: controller.signal });
     controller.abort();
     await expect(pending).rejects.toMatchObject({ reason: "upstream", detail: "copilot-token: dns-error" });
+    expect(get).toHaveBeenCalledOnce();
     expect(get.mock.calls[0]![0].signal.aborted).toBe(true);
     expect(request).not.toHaveBeenCalled();
   });

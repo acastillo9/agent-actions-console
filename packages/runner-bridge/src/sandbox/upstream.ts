@@ -80,17 +80,38 @@ const githubDnsResponse = z.object({
 });
 
 // Some hosted runners map api.github.com to loopback even for absolute A queries.
-// The host makes one fixed DNS-over-HTTPS query. No caller-supplied names, headers,
+// The host makes a fixed DNS-over-HTTPS query. No caller-supplied names, headers,
 // credentials or redirect targets enter this request or become guest routes.
-async function tokenAddresses(signal: AbortSignal): Promise<string[]> {
-  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+function queryTokenDns(address: "1.1.1.1" | "1.0.0.1", signal: AbortSignal): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
     get({
-      hostname: "1.1.1.1", port: 443, servername: resolverHost, rejectUnauthorized: true,
+      hostname: address, port: 443, servername: resolverHost, rejectUnauthorized: true,
       agent: false, signal, maxHeaderSize: 8 * 1024,
       path: `/dns-query?name=${COPILOT_TOKEN_HOST}&type=A`,
       headers: { host: resolverHost, accept: "application/dns-json", "accept-encoding": "identity" },
     }, resolve).once("error", reject);
   });
+}
+
+const transientConnectionErrors = new Set([
+  "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
+]);
+
+async function tokenAddresses(signal: AbortSignal): Promise<string[]> {
+  // Reserve half the five-second deadline for Cloudflare's second address. Only
+  // retry transport failures before headers. Never retry a response or a token request.
+  const primary = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+  let response: IncomingMessage;
+  try {
+    response = await queryTokenDns("1.1.1.1", primary);
+  } catch (error) {
+    signal.throwIfAborted();
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    const timedOut = primary.aborted && code === "ABORT_ERR";
+    const transient = typeof code === "string" && transientConnectionErrors.has(code);
+    if (!timedOut && !transient) throw error;
+    response = await queryTokenDns("1.0.0.1", signal);
+  }
   const limit = 16 * 1024;
   const encoding = response.headers["content-encoding"];
   const type = response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();

@@ -964,12 +964,16 @@ these settings cannot connect directly. Limits include 32 concurrent connections
 requests, 128 MiB streamed responses, a five-minute idle timeout and a 15-minute request deadline.
 
 For Copilot, the runner checks DNS after registration and before starting Pi. OAuth runs require
-outbound HTTPS from the runner host to `1.1.1.1:443` with TLS name `cloudflare-dns.com`. The host
-uses [Cloudflare DNS over HTTPS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)
+outbound HTTPS from the runner host to `1.1.1.1:443` and `1.0.0.1:443` with TLS name
+`cloudflare-dns.com`. The host uses
+[Cloudflare DNS over HTTPS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)
 for the single `api.github.com` A-record query because some hosted runners return loopback for
 that name. The resolver receives no credentials. The host accepts at most 16 direct A records
-in a 16 KiB response and verifies the GitHub TLS certificate separately. A resolver failure
-stops the request. Do not add the resolver to `SANDBOX_REGISTRY_HOSTS`.
+in a 16 KiB response and verifies the GitHub TLS certificate separately. If the first connection
+times out after 2.5 seconds or encounters a transient network error before response headers,
+the host tries Cloudflare's second address once within the original five-second deadline.
+Certificate errors, HTTP errors and unsafe answers stop the request. Do not add the resolver
+to `SANDBOX_REGISTRY_HOSTS`.
 
 The runner's configured DNS servers still resolve the inference endpoint from a valid cached
 token or the default individual endpoint. Each DNS check has a five-second limit. An unsafe
