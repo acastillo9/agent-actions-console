@@ -803,6 +803,18 @@ deploy the matching control plane and runner code, check that the image includes
 `apps/control-plane/scripts/publisher-hooks/pre-push` guard, and confirm that ordinary
 secure publication works. No workflow changes, agent write permissions or extra runner secrets.
 
+**Apply each settings change, including rollback, by recreating only the `control-plane` container.**
+A restart does not reload Compose's `env_file` (`.env.production`). On the
+[selected production topology](#selected-production-topology), use the deployed image and both Compose files:
+
+```bash
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml \
+  up -d --no-deps --no-build --force-recreate control-plane
+```
+
+For the dedicated direct-TLS variant only, omit `-f docker-compose.proxy.yml`. Check `/healthz`
+and `/readyz` after each recreation. Never run an unqualified `up`.
+
 1. Start with one test repository. Set `GITHUB_PR_FOLLOWUP_REPOSITORIES` to a comma-separated
    exact subset of `ALLOWED_REPOSITORIES` (`owner/name=immutable_id`). Require `PUBLISHING_ENABLED=true`,
    the separate Publisher App, encrypted artifacts and existing dispatch configuration. On target
@@ -811,7 +823,8 @@ secure publication works. No workflow changes, agent write permissions or extra 
    only these reads for one target. Keep central dispatch/cancel and checkout tokens separate.
 2. Set a dedicated random `GITHUB_PR_WEBHOOK_SECRET` (32–512 characters); never reuse Jira,
    session, OAuth or artifact secrets. Optionally set `GITHUB_PR_MENTION` (default
-   `@agent-actions-console`). Restart and try **Iterate on PR** on a completed, verified run.
+   `@agent-actions-console`). Recreate `control-plane` as above, then try **Iterate on PR**
+   on a completed, verified run.
    Repository operator or higher may POST `/api/runs/:id/iterate` with normal session/Origin,
    `Idempotency-Key` and no overrides. Reuse the key for transport retries; 202 returns `runId`,
    possibly an already active child. General dispatch remains admin-only.
@@ -827,9 +840,10 @@ secure publication works. No workflow changes, agent write permissions or extra 
    worker tick); unknown or stale data is not evidence. Only then opt into repairs by setting
    **both** `GITHUB_PR_CI_REPOSITORIES` (exact subset of follow-up repositories) and
    `GITHUB_PR_CI_APP_ID` (positive numeric ID of the trusted CI App, not its installation ID).
-   Require a live completed failure and a still-failing latest check from that App. One admitted
-   attempt per head; **`MAX_CI_REPAIR_ROUNDS = 2` per PR across revisions**, including failed
-   attempts. Manual work does not reset this. Normal dispatch quotas and concurrency still apply.
+   Recreate `control-plane` as above. Repair requires a live completed failure and a still-failing
+   latest check from that App. One attempt is admitted per head, with a limit of
+   **`MAX_CI_REPAIR_ROUNDS = 2` per PR across revisions**, including failed attempts.
+   Manual work does not reset this. Normal dispatch quotas and concurrency still apply.
 
 **Triage and recovery.** Webhooks are limited to 256 KiB. HTTP 202 may mean ignored or duplicate;
 inspect delivery state/result codes, audit correlation and run status, not raw bodies. The worker
@@ -844,10 +858,11 @@ of an approved in-flight push may reconcile its exact new head; no duplicate PR 
 
 **Retention and rollback.** Receipts follow run retention (default 30 days); old deliveries expire
 on that window outside live leases. The per-PR repair ledger survives individual run purges while
-any PR receipt remains. Audit follows its separate 365-day policy. To stop automatic repairs remove
-both CI settings and restart. To roll back fully, stop webhook delivery and new requests, drain or
-explicitly cancel active work and reconcile in-flight publication first. Unset all five settings,
-restart and verify the action and ingress are disabled. This does not undo a push or cancel a run.
+any PR receipt remains. Audit follows its separate 365-day policy. To stop automatic repairs, remove
+both CI settings, recreate `control-plane` as above and verify the dashboard shows automatic repairs
+are off. To roll back fully, stop webhook delivery and new requests, drain or explicitly cancel active
+work and reconcile in-flight publication first. Unset all five settings, recreate `control-plane`
+as above and verify the action and ingress are disabled. This does not undo a push or cancel a run.
 Keep the migrated database and a revision-aware image; do not downgrade onto pending updates,
 truncate the ledger or replay old events. Check queued deliveries before re-enabling.
 
