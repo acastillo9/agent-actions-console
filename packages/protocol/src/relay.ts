@@ -8,9 +8,11 @@ import {
   type AcceptedFinalOutcome,
 } from "./finalized.js";
 import {
+  DispatchSupervisionPolicySchema,
   FactoryVerificationExceptionSchema,
   START_MODES,
-  SUPERVISION_POLICIES,
+  SupervisionPolicySchema,
+  type DispatchSupervisionPolicy,
   type StartMode,
   type SupervisionPolicy,
 } from "./factory.js";
@@ -86,7 +88,7 @@ export interface RunnerRegistration {
   thinkingLevel?: ThinkingLevel;
   executionMode?: ExecutionMode;
   startMode?: StartMode;
-  supervisionPolicy?: SupervisionPolicy;
+  supervisionPolicy?: DispatchSupervisionPolicy;
   lastAckedSequence?: number;
 }
 
@@ -210,7 +212,7 @@ const runnerRegistrationSchema = z
     thinkingLevel: ThinkingLevelSchema.optional(),
     executionMode: z.enum(EXECUTION_MODES).optional(),
     startMode: z.enum(START_MODES).optional(),
-    supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),
+    supervisionPolicy: DispatchSupervisionPolicySchema.optional(),
     lastAckedSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })
   .strict();
@@ -294,7 +296,7 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       type: z.literal("runner_policy"),
       policy: z
         .object({
-          supervisionPolicy: z.enum(SUPERVISION_POLICIES),
+          supervisionPolicy: SupervisionPolicySchema,
           policyVersion: z.number().int().min(1).max(1_000),
           verificationException: FactoryVerificationExceptionSchema.nullable(),
           publicationPolicy: PublicationPolicySchema.optional(),

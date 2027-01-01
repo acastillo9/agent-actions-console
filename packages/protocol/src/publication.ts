@@ -89,6 +89,7 @@ export const PUBLICATION_FAILURE_CODES = [
   "base_unavailable",
   "base_ancestry_failed",
   "remote_conflict",
+  "remote_head_advanced",
   "remote_unavailable",
   "push_failed",
   "pr_conflict",
@@ -158,6 +159,30 @@ export interface PublicationDiffSummary {
   previewTruncated: boolean;
 }
 
+const fullShaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const prNumberSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const prUrlSchema = z.string().max(1_024).url()
+  .refine((value) => value.startsWith("https://"), "pull request URL must use https://");
+
+export const PrFollowupTargetSchema = z
+  .object({
+    parentRunId: z.string().uuid(),
+    publicationReceiptId: z.string().uuid(),
+    prNumber: prNumberSchema,
+    priorHeadSha: fullShaSchema,
+    branch: z.string().max(PUBLICATION_LIMITS.maxBranchChars)
+      .refine((branch) => !branch.startsWith("-") && isValidPublicationBranchName(branch)),
+    baseRef: z.string().max(PUBLICATION_LIMITS.maxBaseRefChars)
+      .refine((ref) => ref === ref.trim() && publicationBaseBranchName(ref) !== null),
+    baseSha: fullShaSchema,
+  })
+  .strict()
+  .refine(
+    (target) => !isProtectedPublicationBranch(target.branch, publicationBaseBranchName(target.baseRef)),
+    "Follow-up must target a feature branch",
+  );
+export type PrFollowupTarget = z.infer<typeof PrFollowupTargetSchema>;
+
 export const PublicationCandidateSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -177,8 +202,15 @@ export const PublicationCandidateSchema = z
       .max(PUBLICATION_LIMITS.maxProtectedPaths),
     diff: PublicationDiffSummarySchema,
     capturedAt: timestampSchema,
+    followup: PrFollowupTargetSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ followup, branch, baseRef, baseSha }) => followup === undefined || (
+      followup.branch === branch && followup.baseRef === baseRef && followup.baseSha === baseSha
+    ),
+    "Candidate must preserve the follow-up branch and base",
+  );
 export interface PublicationCandidate {
   schemaVersion: 1;
   runId: string;
@@ -191,6 +223,7 @@ export interface PublicationCandidate {
   protectedPaths: string[];
   diff: PublicationDiffSummary;
   capturedAt: string;
+  followup?: PrFollowupTarget;
 }
 
 export const PublicationExternalRefSchema = z
@@ -258,17 +291,21 @@ export const VerifiedPublicationReceiptSchema = z
     headSha: hexShaSchema,
     candidateHash: candidateHashSchema,
     idempotencyKey: candidateHashSchema,
-    prNumber: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    prUrl: z
-      .string()
-      .max(1_024)
-      .url()
-      .refine((value) => value.startsWith("https://"), "pull request URL must use https://"),
+    prNumber: prNumberSchema,
+    prUrl: prUrlSchema,
+    revision: z.number().int().positive().optional(),
+    previousReceiptId: z.string().uuid().nullable().optional(),
     prState: z.literal("open"),
     verificationSource: z.literal("github_api"),
     verifiedAt: timestampSchema,
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ revision, previousReceiptId, receiptId }) => (revision ?? 1) === 1
+      ? previousReceiptId == null
+      : previousReceiptId != null && previousReceiptId !== receiptId,
+    "Only updated revisions must link a previous receipt",
+  );
 export interface VerifiedPublicationReceipt {
   receiptId: string;
   requestId: string;
@@ -282,10 +319,37 @@ export interface VerifiedPublicationReceipt {
   idempotencyKey: string;
   prNumber: number;
   prUrl: string;
+  revision?: number;
+  previousReceiptId?: string | null;
   prState: "open";
   verificationSource: "github_api";
   verifiedAt: string;
 }
+
+/** Shared across all verified revisions of a PR, not per run or per head. */
+export const MAX_CI_REPAIR_ROUNDS = 2;
+export const PrFeedbackTriggerSchema = z.enum(["manual", "mention", "ci"]);
+export type PrFeedbackTrigger = z.infer<typeof PrFeedbackTriggerSchema>;
+
+export const PrFeedbackSnapshotSchema = z
+  .object({
+    receiptId: z.string().uuid(),
+    prNumber: prNumberSchema,
+    prUrl: prUrlSchema,
+    revision: z.number().int().positive(),
+    headSha: fullShaSchema,
+    isCurrentRevision: z.boolean(),
+    ciStatus: z.enum(["unknown", "pending", "passing", "failing"]),
+    checkedAt: timestampSchema.nullable(),
+    ciRepairEnabled: z.boolean(),
+    ciRepairRounds: z.number().int().min(0).max(MAX_CI_REPAIR_ROUNDS),
+    canIterate: z.boolean(),
+    parentRunId: z.string().uuid().nullable(),
+    trigger: PrFeedbackTriggerSchema.nullable(),
+    activeChild: z.object({ runId: z.string().uuid(), trigger: PrFeedbackTriggerSchema }).strict().nullable(),
+  })
+  .strict();
+export type PrFeedbackSnapshot = z.infer<typeof PrFeedbackSnapshotSchema>;
 
 export const PublicationIssueSchema = z
   .object({
@@ -402,6 +466,10 @@ export function isProtectedPublicationBranch(branch: string, baseBranch: string 
   return false;
 }
 
+export function publicationDiffBaseSha(candidate: PublicationCandidate): string {
+  return candidate.followup?.priorHeadSha ?? candidate.baseSha;
+}
+
 /**
  * Deterministic canonical representation used for candidate hashing. Preview
  * text and capture timestamps are deliberately excluded so redaction/truncation
@@ -417,6 +485,7 @@ export function publicationCandidateCanonicalString(candidate: PublicationCandid
     }))
     .sort((left, right) => left.path.localeCompare(right.path) || left.status.localeCompare(right.status));
   const protectedPaths = [...candidate.protectedPaths].sort();
+  const { followup } = candidate;
   return JSON.stringify({
     schemaVersion: candidate.schemaVersion,
     runId: candidate.runId,
@@ -437,6 +506,15 @@ export function publicationCandidateCanonicalString(candidate: PublicationCandid
       additions: candidate.diff.additions,
       deletions: candidate.diff.deletions,
     },
+    followup: followup === undefined ? undefined : {
+      parentRunId: followup.parentRunId,
+      publicationReceiptId: followup.publicationReceiptId,
+      prNumber: followup.prNumber,
+      priorHeadSha: followup.priorHeadSha,
+      branch: followup.branch,
+      baseRef: followup.baseRef,
+      baseSha: followup.baseSha,
+    },
   });
 }
 
@@ -449,6 +527,7 @@ export const PublicationPolicySchema = z
     publishAvailable: z.boolean(),
     completionRequiresPublication: z.boolean(),
     reason: z.string().max(500).nullable(),
+    followup: PrFollowupTargetSchema.optional(),
   })
   .strict();
 export interface PublicationPolicy {
@@ -456,6 +535,7 @@ export interface PublicationPolicy {
   publishAvailable: boolean;
   completionRequiresPublication: boolean;
   reason: string | null;
+  followup?: PrFollowupTarget;
 }
 
 export const RUNNER_PUBLICATION_ACTIONS = ["none", "upload_bundle"] as const;

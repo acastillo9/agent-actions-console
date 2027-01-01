@@ -1,9 +1,13 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
+  PrFeedbackSnapshotSchema,
   PublicationCandidateSchema,
+  PublicationPolicySchema,
   RunnerPublicationUpdateSchema,
+  VerifiedPublicationReceiptSchema,
   buildPublicationPrTemplate,
   evaluateFactoryPolicy,
   isProtectedPublicationBranch,
@@ -12,7 +16,9 @@ import {
   normalizePublicationBaseRef,
   publicationBaseBranchName,
   publicationCandidateCanonicalString,
+  publicationDiffBaseSha,
   validateBrowserCommand,
+  type PrFollowupTarget,
   type PublicationCandidate,
 } from "../src/index.js";
 
@@ -41,6 +47,91 @@ function candidate(overrides: Partial<PublicationCandidate> = {}): PublicationCa
     ...overrides,
   };
 }
+
+describe("follow-up gates and binding", () => {
+  const followup: PrFollowupTarget = {
+    parentRunId: "00000000-0000-4000-8000-000000000002",
+    publicationReceiptId: "00000000-0000-4000-8000-000000000003",
+    prNumber: 42,
+    priorHeadSha: "c".repeat(40),
+    branch: "feature/demo",
+    baseRef: "refs/heads/main",
+    baseSha: "a".repeat(40),
+  };
+
+  it("keeps the original canonical bytes and diff base for initial publication", () => {
+    expect(publicationCandidateCanonicalString(candidate())).toBe(
+      '{"schemaVersion":1,"runId":"00000000-0000-4000-8000-000000000001",' +
+      '"repository":{"id":42,"name":"target","owner":"acme"},"baseRef":"refs/heads/main",' +
+      '"baseSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"feature/demo",' +
+      '"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cleanTree":true,"protectedPaths":[],' +
+      '"diff":{"files":[{"additions":1,"deletions":0,"path":"feature.txt","status":"A"}],' +
+      '"fileCount":1,"additions":1,"deletions":0}}',
+    );
+    expect(publicationDiffBaseSha(candidate())).toBe("a".repeat(40));
+  });
+
+  it("binds the receipt, parent, PR and incremental diff base independent of key order", () => {
+    const digest = (target: PrFollowupTarget) => createHash("sha256")
+      .update(publicationCandidateCanonicalString(candidate({ followup: target }))).digest("hex");
+    const hash = digest(followup);
+    const hashWithOtherReceipt = digest({ ...followup, publicationReceiptId: "00000000-0000-4000-8000-000000000004" });
+    expect(hashWithOtherReceipt).not.toBe(hash);
+    expect(digest({ ...followup, parentRunId: "00000000-0000-4000-8000-000000000005" })).not.toBe(hash);
+    expect(digest({ ...followup, prNumber: 43 })).not.toBe(hash);
+    expect(digest({ ...followup, priorHeadSha: "d".repeat(40) })).not.toBe(hash);
+    const { prNumber, ...rest } = followup;
+    expect(digest({ prNumber, ...rest })).toBe(hash);
+    expect(publicationDiffBaseSha(candidate({ followup }))).toBe("c".repeat(40));
+  });
+
+  it("rejects invalid targets and inconsistent candidate branches and bases", () => {
+    const policy = { hosted: true, publishAvailable: true, completionRequiresPublication: true, reason: null, followup };
+    expect(PublicationPolicySchema.safeParse(policy).success).toBe(true);
+    expect(PublicationCandidateSchema.safeParse(candidate({ followup })).success).toBe(true);
+    for (const invalid of [
+      { parentRunId: "bad" }, { publicationReceiptId: "bad" }, { prNumber: 0 },
+      { priorHeadSha: "abcdef0" }, { baseSha: "HEAD" }, { branch: "../bad" },
+      { branch: "main" }, { branch: "--help" }, { baseRef: "refs/tags/v1" }, { url: "https://example.com" },
+    ]) {
+      const target = { ...followup, ...invalid };
+      expect(PublicationPolicySchema.safeParse({ ...policy, followup: target }).success).toBe(false);
+      expect(PublicationCandidateSchema.safeParse(candidate({ followup: target })).success).toBe(false);
+    }
+    for (const changed of [{ branch: "feature/other" }, { baseRef: "release" }, { baseSha: "d".repeat(40) }]) {
+      expect(PublicationCandidateSchema.safeParse(candidate({ followup, ...changed })).success).toBe(false);
+    }
+  });
+
+  it("preserves legacy receipts and links numbered updates to their predecessor", () => {
+    const receipt = {
+      receiptId: "00000000-0000-4000-8000-000000000004",
+      requestId: "00000000-0000-4000-8000-000000000005",
+      runId: candidate().runId, repository: candidate().repository,
+      baseRef: followup.baseRef, baseSha: followup.baseSha, branch: followup.branch, headSha: candidate().headSha,
+      candidateHash: "e".repeat(64), idempotencyKey: "f".repeat(64), prNumber: 42,
+      prUrl: "https://github.com/acme/target/pull/42", prState: "open", verificationSource: "github_api",
+      verifiedAt: "2027-01-01T00:00:00Z",
+    };
+    expect(VerifiedPublicationReceiptSchema.safeParse(receipt).success).toBe(true);
+    const update = { ...receipt, revision: 2, previousReceiptId: followup.publicationReceiptId };
+    expect(VerifiedPublicationReceiptSchema.safeParse(update).success).toBe(true);
+    expect(VerifiedPublicationReceiptSchema.safeParse({ ...update, previousReceiptId: null }).success).toBe(false);
+    expect(VerifiedPublicationReceiptSchema.safeParse({ ...update, revision: 1 }).success).toBe(false);
+  });
+
+  it("bounds per-PR repair usage and identifies stale revisions and active triggers", () => {
+    const snapshot = {
+      receiptId: followup.publicationReceiptId, prNumber: 42, prUrl: "https://github.com/acme/target/pull/42",
+      revision: 1, headSha: followup.priorHeadSha, isCurrentRevision: false,
+      ciStatus: "unknown", checkedAt: null, ciRepairEnabled: true, ciRepairRounds: 2, canIterate: false,
+      parentRunId: null, trigger: null, activeChild: { runId: candidate().runId, trigger: "ci" },
+    };
+    expect(PrFeedbackSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+    expect(PrFeedbackSnapshotSchema.safeParse({ ...snapshot, ciRepairRounds: 3 }).success).toBe(false);
+    expect(PrFeedbackSnapshotSchema.safeParse({ ...snapshot, prUrl: "http://example.com" }).success).toBe(false);
+  });
+});
 
 describe("secure publication protocol contracts", () => {
   it("validates bounded candidate contracts and canonical hash inputs", () => {

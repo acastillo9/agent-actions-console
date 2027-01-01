@@ -17,6 +17,22 @@ const registration = {
   executionMode: "inline",
 };
 
+describe("follow-up gates and binding", () => {
+  it("accepts the internal policy from the host but never from a registering runner", () => {
+    const supervisionPolicy = "factory_pr_followup_v1";
+    expect(parseRunnerToControlFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_register",
+      registration: { ...registration, startMode: "automatic", supervisionPolicy },
+    }).ok).toBe(false);
+    expect(parseControlToRunnerFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_policy",
+      policy: { supervisionPolicy, policyVersion: 1, verificationException: null },
+    }).ok).toBe(true);
+  });
+});
+
 describe("relay frame contracts", () => {
   it("validates runner registration, event, and heartbeat frames", () => {
     const register = parseRunnerToControlFrame({

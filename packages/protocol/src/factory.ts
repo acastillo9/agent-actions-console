@@ -28,9 +28,14 @@ export const START_MODES = ["manual", "automatic"] as const;
 export type StartMode = (typeof START_MODES)[number];
 export const StartModeSchema = z.enum(START_MODES);
 
+/** Only these policies may be requested by dispatch or runner registration. */
 export const SUPERVISION_POLICIES = ["legacy", "factory_v1"] as const;
-export type SupervisionPolicy = (typeof SUPERVISION_POLICIES)[number];
-export const SupervisionPolicySchema = z.enum(SUPERVISION_POLICIES);
+export const DispatchSupervisionPolicySchema = z.enum(SUPERVISION_POLICIES);
+export type DispatchSupervisionPolicy = z.infer<typeof DispatchSupervisionPolicySchema>;
+
+/** The host may bind a correlated child to the internal follow-up policy. */
+export const SupervisionPolicySchema = z.enum([...SUPERVISION_POLICIES, "factory_pr_followup_v1"] as const);
+export type SupervisionPolicy = z.infer<typeof SupervisionPolicySchema>;
 
 export const FACTORY_POLICY_VERSION = 1 as const;
 
@@ -311,10 +316,8 @@ export interface FactoryPolicyResult {
 }
 
 export interface FactoryPolicyOptions {
-  /**
-   * Plan 2 extension point: when true, a `push_pr` finish additionally requires
-   * a verified publication receipt. Plan 1 leaves publication unimplemented.
-   */
+  supervisionPolicy?: SupervisionPolicy;
+  /** Defaults to true for follow-ups. Only pre-publication checks should opt out there. */
   requirePublicationForPushPr?: boolean;
 }
 
@@ -335,14 +338,24 @@ export function factoryGatesFromEvidence(evidence: FactoryPolicyEvidence): Facto
 }
 
 /** Evidence required before asking for a finish decision. The decision and receipt come later. */
-export function missingFactoryPrerequisites(gates: FactoryGateState): FactoryGateName[] {
+export function missingFactoryPrerequisites(
+  gates: FactoryGateState,
+  policy?: SupervisionPolicy,
+): FactoryGateName[] {
   const unmet: FactoryGateName[] = [];
-  if (gates.bootstrap === "pending" || gates.bootstrap === "failed") unmet.push("bootstrap");
-  if (gates.designApproval !== "approved") unmet.push("design_approval");
-  if (gates.planApproval !== "approved") unmet.push("plan_approval");
+  const followup = policy === "factory_pr_followup_v1";
+  if (followup) {
+    if (gates.bootstrap !== "satisfied") unmet.push("bootstrap");
+  } else {
+    if (gates.bootstrap === "pending" || gates.bootstrap === "failed") unmet.push("bootstrap");
+    if (gates.designApproval !== "approved") unmet.push("design_approval");
+    if (gates.planApproval !== "approved") unmet.push("plan_approval");
+  }
   if (gates.execution !== "completed") unmet.push("execution");
   if (gates.review !== "completed") unmet.push("review");
-  if (gates.verification !== "passed" && gates.verification !== "exception") unmet.push("verification");
+  if (gates.verification !== "passed" && (followup || gates.verification !== "exception")) {
+    unmet.push("verification");
+  }
   return unmet;
 }
 
@@ -350,9 +363,10 @@ export function evaluateFactoryGates(
   gates: FactoryGateState,
   options: FactoryPolicyOptions = {},
 ): FactoryPolicyResult {
-  const unmet = missingFactoryPrerequisites(gates);
+  const unmet = missingFactoryPrerequisites(gates, options.supervisionPolicy);
   const finishOption = gates.finishOption;
-  if (finishOption === null) {
+  const followup = options.supervisionPolicy === "factory_pr_followup_v1";
+  if (finishOption === null || (followup && finishOption === "merge_local")) {
     unmet.push("finish");
   } else if (finishOption === "push_pr" || finishOption === "merge_local") {
     if (gates.finish !== "approved") unmet.push("finish");
@@ -364,7 +378,7 @@ export function evaluateFactoryGates(
     unmet.push("finish");
   }
   if (
-    options.requirePublicationForPushPr === true &&
+    (options.requirePublicationForPushPr ?? followup) &&
     finishOption === "push_pr" &&
     gates.publication !== "verified"
   ) {
@@ -386,7 +400,12 @@ export function evaluateFactoryPolicy(
   evidence: FactoryPolicyEvidence,
   options: FactoryPolicyOptions = {},
 ): FactoryPolicyResult {
-  return evaluateFactoryGates(factoryGatesFromEvidence(evidence), options);
+  const gates = factoryGatesFromEvidence(evidence);
+  if (options.supervisionPolicy === "factory_pr_followup_v1" &&
+      gates.verification === "passed" && evidence.verification.unresolvedFailures.length > 0) {
+    gates.verification = "failed";
+  }
+  return evaluateFactoryGates(gates, options);
 }
 
 export function inferFinishOptionIdFromChoice(choice: string | null): FinishOptionId | null {
