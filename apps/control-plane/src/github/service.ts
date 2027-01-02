@@ -86,9 +86,9 @@ export class FeedbackService {
     const delivery = await this.queue.claim();
     if (delivery) await this.process(delivery);
     // Refresh is never a dispatch source, even for opted-in failing CI.
-    const runId = await this.repository.nextRefresh(this.deps.config.repositories.map((repo) => repo.id));
-    if (!runId) return;
-    const receipt = await this.publications.findReceiptByRunId(runId);
+    const requestId = await this.repository.nextRefreshRequestId(this.deps.config.repositories.map((repo) => repo.id));
+    if (!requestId) return;
+    const receipt = await this.publications.findReceiptByRequestId(requestId);
     if (!receipt) return;
     const status = await this.deps.client.currentStatus(receipt).catch(() => "unknown" as const);
     await this.repository.recordStatus(receipt, status);
@@ -143,7 +143,7 @@ export class FeedbackService {
     const latest = await this.repository.latestForEvent(delivery.repositoryId, delivery.prNumber, delivery.headSha);
     if (!latest && !delivery.receiptId) return null;
     if (!latest || !await this.queue.bind(delivery, latest.id)) throw new FeedbackReservationError("STALE_RECEIPT");
-    const receipt = await this.publications.findReceiptByRunId(latest.run_id);
+    const receipt = await this.publications.findReceiptByRequestId(latest.publication_request_id);
     if (!receipt || receipt.receiptId !== latest.id) throw new FeedbackReservationError("STALE_RECEIPT");
     return receipt;
   }

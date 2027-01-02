@@ -749,6 +749,7 @@ export class RunsRepository {
          updated_at = now()
        WHERE id = $1
          AND workflow_repository_id = $8
+         AND ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
          AND (github_run_id IS NULL OR github_run_id = $2)
          AND (github_run_attempt IS NULL OR github_run_attempt = $3)
        RETURNING ${runColumns}`,
@@ -875,7 +876,10 @@ export class RunsRepository {
       `SELECT ${runColumns} FROM runs
        WHERE status = 'queued'
          AND ended_at IS NULL
-         AND github_run_id IS NULL
+         -- A checkout grant binds the Actions attempt before the child has
+         -- connected. Checkout or initial registration can still fail.
+         AND (github_run_id IS NULL OR (parent_run_id IS NOT NULL AND runner_connected_at IS NULL))
+         AND runner_connection_id IS NULL
          AND dispatch_state IN ('pending','dispatched')
          AND COALESCE(dispatched_at, created_at) < $1
        ORDER BY created_at ASC
@@ -919,7 +923,7 @@ export class RunsRepository {
          runner_last_seen_at = now(),
          runner_disconnected_at = NULL,
          updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND ended_at IS NULL AND result IS NULL
        RETURNING ${runColumns}`,
       [runId, connectionId],
     );

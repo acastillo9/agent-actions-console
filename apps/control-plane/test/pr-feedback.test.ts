@@ -29,17 +29,17 @@ function fixture(pool: Pool) {
   async function finish(id: string, status = "completed") {
     await pool.query("UPDATE runs SET status = $2, ended_at = now() WHERE id = $1", [id, status]);
   }
-  async function prepare(runId: string, digit: string) {
+  async function prepare(runId: string, digit: string, branch = base.branch) {
     const headSha = digit.repeat(40);
     const hash = digit.repeat(64);
     const followup = await feedback.targetForRun(runId);
     const input = {
-      runId, repository, ...base, headSha, candidateHash: hash, idempotencyKey: hash,
+      runId, repository, ...base, branch, headSha, candidateHash: hash, idempotencyKey: hash,
     };
     const request = await publications.create({
       ...input, state: "verified", publishable: true,
       candidate: {
-        schemaVersion: 1, runId, repository, ...base, headSha, cleanTree: true, protectedPaths: [],
+        schemaVersion: 1, runId, repository, ...base, branch, headSha, cleanTree: true, protectedPaths: [],
         diff: { files: [], fileCount: 0, additions: 0, deletions: 0, preview: "", previewTruncated: false },
         capturedAt: new Date().toISOString(), ...(followup ? { followup } : {}),
       },
@@ -325,6 +325,86 @@ it("authenticates raw webhook bytes and dispatches a comment once across concurr
   expect(dispatches).toHaveLength(2);
   const session = await fetch(`${server.url}/api/session`, { headers: { authorization: "Bearer operator-for-fixture" } });
   expect(await session.json()).toMatchObject({ repositories: [{ owner: "acme", name: "target", role: "admin" }] });
+});
+
+it("times out a checkout-bound iteration that never registered and admits fresh work", async ({ onTestFinished }) => {
+  const { server, pool, receipt, dispatches } = await feedbackServer(onTestFinished);
+  const actor = { type: "operator" as const, id: "77", login: "operator" };
+  const first = await server.feedbackService!.iterate(receipt.runId, actor, "before-checkout");
+  const binding = {
+    githubRunId: 1701, githubRunAttempt: 1, workflowRepository: repository,
+    workflowRef: "refs/heads/main", workflowSha: "e".repeat(40),
+  };
+  expect(await server.runs.bindWorkflowAttempt(first, binding)).toMatchObject({
+    status: "queued", githubRunId: 1701, runnerConnectedAt: null,
+  });
+  expect(await server.dispatchService.sweepPendingDispatches()).toBe(0);
+  await pool.query("UPDATE runs SET dispatched_at = now() - interval '1 day' WHERE id=$1", [first]);
+  expect(await server.dispatchService.sweepPendingDispatches()).toBe(1);
+  expect(await server.dispatchService.sweepPendingDispatches()).toBe(0);
+  expect(await server.runs.findById(first)).toMatchObject({
+    status: "failed", dispatchState: "failed", result: { reason: "dispatch_timeout" },
+  });
+  // A registration already in flight must not revive the timed-out child.
+  expect(await server.runs.markRunnerConnected(first, randomUUID())).toBeNull();
+  expect(await server.runs.bindWorkflowAttempt(first, binding)).toBeNull();
+  const next = await server.feedbackService!.iterate(receipt.runId, actor, "after-timeout");
+  expect(next).not.toBe(first);
+  expect(dispatches).toHaveLength(2);
+  await server.runs.bindWorkflowAttempt(next, { ...binding, githubRunId: 1702 });
+  await server.runs.markRunnerConnected(next, randomUUID());
+  await pool.query("UPDATE runs SET dispatched_at = now() - interval '1 day' WHERE id=$1", [next]);
+  expect(await server.dispatchService.sweepPendingDispatches()).toBe(0);
+  expect((await server.runs.findById(next))?.endedAt).toBeNull();
+});
+
+it("preserves cancellation if a bound iteration never connects", async ({ onTestFinished }) => {
+  const { server, pool, receipt } = await feedbackServer(onTestFinished);
+  const child = await server.feedbackService!.iterate(receipt.runId, { type: "operator", id: "77", login: "alice" }, "cancel");
+  await server.runs.bindWorkflowAttempt(child, {
+    githubRunId: 1703, githubRunAttempt: 1, workflowRepository: repository,
+    workflowRef: "refs/heads/main", workflowSha: "e".repeat(40),
+  });
+  await server.dispatchService.cancelRun(child, { type: "operator", id: "42", login: "admin" });
+  await pool.query("UPDATE runs SET dispatched_at = now() - interval '1 day' WHERE id=$1", [child]);
+  await server.dispatchService.sweepPendingDispatches();
+  expect(await server.runs.findById(child)).toMatchObject({
+    status: "cancelled", dispatchState: "cancelled", result: { reason: "cancelled" },
+  });
+});
+
+it("refreshes and routes each verified PR by its own receipt when a run has multiple PRs", async ({ onTestFinished }) => {
+  const { server, pool, receipt, github, dispatches } = await feedbackServer(onTestFinished);
+  const worker = server.feedbackService!;
+  await worker.close();
+  const { prepare, publications } = fixture(pool);
+  const second = await publications.insertReceipt({
+    ...await prepare(receipt.runId, "c", "feature/second"), prNumber: 8, prUrl: "https://github.com/acme/target/pull/8",
+    verifiedAt: new Date(Date.parse(receipt.verifiedAt) + 1000).toISOString(),
+  });
+  github.addPullRequest({ owner: "acme", name: "target", number: 8, headRef: second.branch, headSha: second.headSha,
+    baseRef: "main", baseSha: base.baseSha });
+  for (const pr of [receipt, second]) {
+    github.setFeedbackResponse("acme", "target", `commits/${pr.headSha}/check-runs`, {
+      total_count: 1, check_runs: [{ id: pr.prNumber, head_sha: pr.headSha, name: "lint", app: { id: 200 },
+        status: "completed", conclusion: pr.prNumber === 7 ? "failure" : "success", output: {} }],
+    });
+  }
+  await worker.tick();
+  await worker.tick();
+  expect((await pool.query("SELECT ci_status FROM github_feedback_prs ORDER BY pr_number")).rows)
+    .toEqual([{ ci_status: "failing" }, { ci_status: "passing" }]);
+  expect(dispatches).toHaveLength(0);
+  const suite = { id: 42, head_sha: receipt.headSha, status: "completed", conclusion: "failure",
+    app: { id: 200 }, pull_requests: [{ number: 7 }] };
+  github.setFeedbackResponse("acme", "target", "check-suites/42", suite);
+  expect((await sendGitHubFeedback(server.url, webhookSecret, "check_suite", {
+    action: "completed", repository: { id: 42, full_name: "acme/target" }, sender: { id: 77 }, check_suite: suite,
+  })).status).toBe(202);
+  await worker.tick();
+  expect(dispatches.map(({ inputs }) => inputs.target_ref)).toEqual([receipt.headSha]);
+  expect((await pool.query("SELECT publication_receipt_id FROM runs WHERE parent_run_id=$1", [receipt.runId])).rows)
+    .toEqual([{ publication_receipt_id: receipt.receiptId }]);
 });
 
 it("projects only authorized durable feedback across list, detail and snapshot, never promoting an old receipt", async ({ onTestFinished }) => {

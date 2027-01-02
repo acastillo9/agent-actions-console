@@ -1405,23 +1405,25 @@ export class DispatchService {
       if (!finalized.event) continue;
       finalizedCount += 1;
       await this.deps.orchestrationService?.refreshRun(run.id).catch(() => undefined);
+      const cancelled = finalized.event.type === "run_finalized" && finalized.event.payload.status === "cancelled";
+      const state = cancelled ? "cancelled" : "failed";
       await this.deps.runs
-        .updateDispatchState(run.id, "failed", "Runner did not connect before the dispatch timeout")
+        .updateDispatchState(run.id, state, cancelled ? null : "Runner did not connect before the dispatch timeout")
         .catch(() => undefined);
       if (run.dispatchRequestId !== null) {
         await this.deps.dispatch
-          .markState(run.dispatchRequestId, "failed", "dispatch_timeout")
+          .markState(run.dispatchRequestId, state, cancelled ? null : "dispatch_timeout")
           .catch(() => undefined);
       }
       await this.deps.audit.recordBestEffort({
         actor: { type: "system", login: "dispatch_timeout" },
         runId: run.id,
-        action: "run_dispatch_timeout",
+        action: cancelled ? "run_finalized" : "run_dispatch_timeout",
         target: run.id,
-        result: "failure",
-        details: { reason: "dispatch_timeout" },
+        result: cancelled ? "success" : "failure",
+        details: { reason: cancelled ? "cancelled" : "dispatch_timeout" },
       });
-      this.deps.metrics.inc("run_dispatch_timeouts_total");
+      if (!cancelled) this.deps.metrics.inc("run_dispatch_timeouts_total");
     }
     return finalizedCount;
   }

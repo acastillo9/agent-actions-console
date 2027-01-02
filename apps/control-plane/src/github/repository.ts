@@ -106,8 +106,8 @@ export class FeedbackRepository {
   }
 
   async latestForEvent(repositoryId: number, prNumber: number | null, headSha: string | null) {
-    const { rows } = await this.pool.query<{ id: string; run_id: string }>(
-      `SELECT p.id, p.run_id FROM publication_receipts p
+    const { rows } = await this.pool.query<{ id: string; publication_request_id: string }>(
+      `SELECT p.id, p.publication_request_id FROM publication_receipts p
        JOIN github_feedback_prs f ON f.latest_receipt_id=p.id
        WHERE p.repository_id=$1 AND ($2::bigint IS NULL OR p.pr_number=$2)
          AND ($3::text IS NULL OR p.head_sha=$3) LIMIT 2`, [repositoryId, prNumber, headSha],
@@ -130,13 +130,15 @@ export class FeedbackRepository {
     return rows[0]?.id ?? null;
   }
 
-  async nextRefresh(repositoryIds: number[]): Promise<string | null> {
-    const { rows } = await this.pool.query<{ run_id: string }>(
-      `SELECT p.run_id FROM github_feedback_prs f JOIN publication_receipts p ON p.id=f.latest_receipt_id
+  // One run may have published several PRs. Only the publication request is
+  // one-to-one with the exact receipt selected for this status refresh.
+  async nextRefreshRequestId(repositoryIds: number[]): Promise<string | null> {
+    const { rows } = await this.pool.query<{ publication_request_id: string }>(
+      `SELECT p.publication_request_id FROM github_feedback_prs f JOIN publication_receipts p ON p.id=f.latest_receipt_id
        WHERE f.repository_id=ANY($1::bigint[]) AND (checked_at IS NULL OR checked_at < now()-interval '5 minutes')
-       ORDER BY checked_at NULLS FIRST LIMIT 1`, [repositoryIds],
+       ORDER BY checked_at NULLS FIRST, p.id LIMIT 1`, [repositoryIds],
     );
-    return rows[0]?.run_id ?? null;
+    return rows[0]?.publication_request_id ?? null;
   }
 
   async recordStatus(receipt: VerifiedPublicationReceipt, status: PrFeedbackSnapshot["ciStatus"]): Promise<void> {

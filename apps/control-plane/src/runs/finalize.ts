@@ -227,8 +227,10 @@ export async function finalizePendingRun(
       status: ControlRunStatus;
       runner_connection_id: string | null;
       ended_at: Date | string | null;
+      cancel_requested_at: Date | string | null;
     }>(
-      "SELECT latest_sequence, status, runner_connection_id, ended_at FROM runs WHERE id = $1 FOR UPDATE",
+      `SELECT latest_sequence, status, runner_connection_id, ended_at, cancel_requested_at
+       FROM runs WHERE id = $1 FOR UPDATE`,
       [runId],
     );
     const run = runResult.rows[0];
@@ -241,7 +243,15 @@ export async function finalizePendingRun(
       run.status === "runner_connecting" ||
       (options.allowDisconnected === true && run.status === "disconnected");
     if (!allowed) return { event: null };
-    const event = makeRunFinalizedEvent(runId, run.latest_sequence + 1, payload);
+    // Cancellation can win the race between selecting a queued child and
+    // taking its row lock. Use the durable decision, not the earlier snapshot.
+    const event = makeRunFinalizedEvent(
+      runId,
+      run.latest_sequence + 1,
+      payload.reason === "dispatch_timeout" && run.cancel_requested_at !== null
+        ? { ...payload, status: "cancelled", reason: "cancelled", error: null }
+        : payload,
+    );
     await events.appendInTransaction(client, runId, event, maxEventBytes);
     await applyRunEventInTransaction(client, runId, event);
     return { event };
