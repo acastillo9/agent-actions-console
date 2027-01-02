@@ -77,7 +77,7 @@ interface PublicationHarness {
 }
 
 async function createHarness(
-  options: { featureCommit?: (dir: string) => void; feedback?: boolean } = {},
+  options: { featureCommit?: (dir: string) => void; feedback?: boolean; publisherTimeoutMs?: number } = {},
 ): Promise<PublicationHarness> {
   const db = await createTestDatabase();
   const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-cp-"));
@@ -142,7 +142,7 @@ async function createHarness(
       } : {}),
       publisherConcurrency: 1,
       publisherLeaseMs: 500,
-      publisherTimeoutMs: 60_000,
+      publisherTimeoutMs: options.publisherTimeoutMs ?? 60_000,
       publisherMaxAttempts: 3,
       publisherTempDir: join(tempDir, "publisher-temp"),
       artifactStoreDir: join(tempDir, "artifacts"),
@@ -1352,8 +1352,8 @@ describe("publication non-approval, one-shot, fail-closed, and recovery", () => 
 
 });
 
-async function iterationHarness(forgery?: "sibling" | "manifest") {
-  const parent = await createHarness({ feedback: true });
+async function iterationHarness(forgery?: "sibling" | "manifest", publisherTimeoutMs?: number) {
+  const parent = await createHarness({ feedback: true, publisherTimeoutMs });
   const { server, targetDir, bareRemote, db, github, baseSha, headSha } = parent;
   const repository = parent.candidate.repository;
   const branch = "feature/demo";
@@ -1527,6 +1527,36 @@ describe("verified PR updates", () => {
       state === "uploading" ? h.prior.headSha : h.candidate.headSha,
     );
     expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it.each(["delayed", "oversized"])("bounds the %s GitHub response body during read-only recovery", async (scenario) => {
+    const h = await iterationHarness(undefined, 1_000);
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    const ref = `refs/heads/${h.prior.branch}`;
+    git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
+    await service.repo.update(h.snapshot.requestId, { state: "pushed", publisherAttempts: 1 });
+    if (scenario === "delayed") h.github.delayNextPullBody(2_500);
+    else h.pr.body = "x".repeat(2 * 1024 * 1024);
+    const publisher = service["publisher"]!;
+    const push = vi.spyOn(publisher, "validateAndPush");
+    paused.mockRestore();
+    await service.reconcile();
+    await service.reconcile();
+    expect(await service.repo.findById(h.snapshot.requestId)).toMatchObject({
+      state: "failed", leaseOwner: null, publisherAttempts: 1,
+      failure: { code: "remote_unavailable", retryable: false },
+    });
+    expect(await service.receiptForRun(h.runId)).toBeNull();
+    expect(push).not.toHaveBeenCalled();
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+    expect(git(h.bareRemote, ["rev-parse", ref])).toBe(h.candidate.headSha);
+    // The service can process a subsequent, healthy inspection without another write.
+    h.pr.body = "recovered";
+    expect(await publisher.verifyPullRequest((await service.repo.findById(h.snapshot.requestId))!,
+      h.prior.prNumber, "", h.prior.prUrl)).toMatchObject({ headSha: h.candidate.headSha });
   });
 
   it("does not reclaim a still-running local inspection when another publisher slot opens", async () => {

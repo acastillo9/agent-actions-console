@@ -199,7 +199,7 @@ tokens, keys, and database URLs.
 | `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication; production fails closed when enabled without complete Publisher App/allowlist/artifact config |
 | `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | required when publishing enabled | Separate least-privilege Publisher App (distinct from dispatch App) installed only on exact allowlisted repositories; repository-scoped tokens request only `contents: write` + `pull_requests: write`; PEM `\n` escapes accepted |
 | `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher API endpoint override (HTTPS except loopback fixtures) |
-| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Bounded single-node publisher worker concurrency, DB lease, Git/API timeout, attempt retry bound |
+| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Worker concurrency, DB lease, timeout and write attempts. GitHub API requests including response bodies are also capped at 15 seconds and 2 MiB each. |
 | `PUBLISHER_TEMP_DIR` | OS temp dir | Isolated per-attempt publisher Git workdirs (bounded/cleaned; crash orphans require operator cleanup) |
 | `JIRA_ENABLED` | `false` | Feature-disabled-by-default signed Jira Cloud intake; production fails closed when enabled with incomplete/insecure config |
 | `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Site identifier and base URL (HTTPS required for non-loopback) |
@@ -857,7 +857,8 @@ inspect delivery state/result codes, audit correlation and run status, not raw b
 checks every two seconds, claims one event with a three-minute lease and allows five claims within
 five minutes, deferring pending publication/finalization and transient reads. Never retry uncertain
 Actions dispatch blindly: reconcile by run ID, allow registration/timeout, then reassess the live
-PR before a fresh request. A successful rerun, ambiguous association, stale or edited-away mention,
+PR before a fresh request. The registration deadline applies even if the child obtained a checkout
+grant but never connected. A successful rerun, ambiguous association, stale or edited-away mention,
 closed/forked PR, missing predecessor, live checkpoint or superseded Jira item cannot authorize work.
 Resuming a checkpoint confers no publication rights. For `remote_head_advanced` or verification
 failure, inspect the remote and receipt; never reset, recreate or force the branch. Only recovery

@@ -634,7 +634,9 @@ A follow-up is a new run, not a reopened session. With [explicit opt-in](./opera
 `POST /api/runs/:id/iterate` and the leased GitHub webhook worker share one admission path.
 `github_feedback_deliveries` deduplicates delivery IDs and source identities. `github_feedback_prs`
 tracks the latest receipt, cached current-head checks and automatic repair heads per repository ID
-and PR number. Refreshing that cache never requests work. Run list and detail show the revision,
+and PR number. Status refresh and signed event resolution use the selected receipt's unique
+publication request, not the most recent PR from the same run. Refreshing the cache never
+requests work. Run list and detail show the revision,
 CI freshness, budget and active child or eligible action; a historical receipt cannot become current
 just because the newest run expires.
 
@@ -651,6 +653,8 @@ just because the newest run expires.
    and correlated registration including exact ref **and** SHA. Only the host supplies
    `factory_pr_followup_v1`, the immutable PR target and the redacted feedback objective. The
    runner attaches the clean pinned checkout to the exact feature branch before Pi starts.
+   Binding a checkout attempt is not a runner connection: an overdue child that never connects
+   is finalized once, preserving any cancellation and releasing the PR for a fresh request.
 3. Reuse automatic bootstrap, skipping only design and plan. Require fresh execution, review,
    passing verification with no unresolved failures or exception, and a structured finish.
    `keep_branch` does not publish. Updating binds a new independent human decision to the exact

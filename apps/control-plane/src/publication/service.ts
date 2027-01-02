@@ -121,7 +121,10 @@ export class PublicationService {
       deps.config.githubPublisher !== undefined &&
       deps.artifactStore !== null
     ) {
-      const github = new PublisherGitHubClient(deps.config.githubPublisher, { now: this.now });
+      const github = new PublisherGitHubClient(deps.config.githubPublisher, {
+        now: this.now,
+        timeoutMs: deps.config.publisherTimeoutMs,
+      });
       this.publisher = new FixedPublisher({
         config: deps.config,
         store: deps.artifactStore,

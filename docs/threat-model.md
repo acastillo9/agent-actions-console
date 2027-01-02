@@ -214,7 +214,9 @@ flowchart LR
   expiry only a previously connected follow-up on the same bound workflow, run, attempt, target
   and pinned ref/SHA can renew via fresh OIDC and the retained grant record. Renewal issues no
   checkout credentials. A reclaimed `publishing` update never pushes again, even after a rewind.
-- **Untrusted text stays data.** GitHub reads have a 10-second deadline and 2 MiB response cap.
+- **Untrusted text stays data.** Feedback reads have a 10-second deadline. Publisher API calls
+  use the shorter of 15 seconds and `PUBLISHER_TIMEOUT_MS`. Both limits include body consumption;
+  both clients refuse redirects and bound each decoded response to 2 MiB.
   Require a complete latest-check page (up to 100); use at most three failing check excerpts,
   three annotations each and ten entries per thread source. The bounded, best-effort redacted
   objective (under 16,000 characters) goes to host bootstrap, not workflow inputs, telemetry,

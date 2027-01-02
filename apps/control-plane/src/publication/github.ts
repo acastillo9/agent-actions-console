@@ -1,15 +1,7 @@
 import { createSign } from "node:crypto";
 import type { GitHubAppConfig } from "../config.js";
+import { boundedGitHubRequest, GitHubApiError, type FetchLike, type FetchResponseLike } from "../github/http.js";
 import { PublicationError, isTransientHttpStatus, publicationError } from "./errors.js";
-
-interface FetchResponseLike {
-  ok: boolean;
-  status: number;
-  json(): Promise<unknown>;
-  text(): Promise<string>;
-}
-
-type FetchLike = (input: string, init?: RequestInit) => Promise<FetchResponseLike>;
 
 export interface PublisherRepositoryInfo {
   id: number;
@@ -103,13 +95,15 @@ export function parsePublisherPullRequest(raw: unknown): PublisherPullRequest | 
 
 export class PublisherGitHubClient {
   private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
   private readonly now: () => number;
   private readonly installationTokens = new Map<string, { token: string; expiresAtMs: number }>();
 
   constructor(
     private readonly config: GitHubAppConfig,
-    options: { fetchImpl?: FetchLike; now?: () => number } = {},
+    options: { fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number } = {},
   ) {
+    this.timeoutMs = Math.min(options.timeoutMs ?? 15_000, 15_000);
     this.fetchImpl = options.fetchImpl ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
     this.now = options.now ?? Date.now;
   }
@@ -123,20 +117,14 @@ export class PublisherGitHubClient {
     };
   }
 
-  private async request(
-    url: string,
-    init: RequestInit,
-    timeoutMs: number = 15_000,
-  ): Promise<FetchResponseLike> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
+  private async request(url: string, init: RequestInit): Promise<FetchResponseLike> {
     try {
-      return await this.fetchImpl(url, { ...init, redirect: "error", signal: controller.signal });
-    } catch {
+      return await boundedGitHubRequest(this.fetchImpl, url, init, this.timeoutMs);
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 413) {
+        throw publicationError("remote_unavailable", "Publisher GitHub response exceeded its size limit");
+      }
       throw publicationError("remote_unavailable", "Publisher GitHub API request failed", true);
-    } finally {
-      clearTimeout(timer);
     }
   }
 

@@ -163,6 +163,7 @@ export class FakeGitHubServer {
   private createThenFailStatus = 500;
   private pullGetFailuresRemaining = 0;
   private pullGetFailureStatus = 500;
+  private nextPullBodyDelayMs = 0;
 
   constructor(options: FakeGitHubOptions = {}) {
     this.jwks = options.jwks;
@@ -300,6 +301,10 @@ export class FakeGitHubServer {
   createThenFailNextPullCreates(count: number, status = 500): void {
     this.createThenFailPullCreates = count;
     this.createThenFailStatus = status;
+  }
+
+  delayNextPullBody(delayMs: number): void {
+    this.nextPullBodyDelayMs = delayMs;
   }
 
   failNextPullGets(count: number, status = 500): void {
@@ -803,6 +808,15 @@ export class FakeGitHubServer {
           this.send(response, 404, { message: "Missing head" });
           return;
         }
+      }
+      if (!feedback && this.nextPullBodyDelayMs > 0) {
+        const delay = this.nextPullBodyDelayMs;
+        this.nextPullBodyDelayMs = 0;
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write(" "); // Flush headers before stalling the valid JSON body.
+        const timer = setTimeout(() => response.end(JSON.stringify(pr)), delay);
+        response.once("close", () => clearTimeout(timer));
+        return;
       }
       this.send(response, 200, pr);
       return;
