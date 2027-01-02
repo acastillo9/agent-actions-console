@@ -263,18 +263,20 @@ See [runner configuration](operations.md#github-actions-workflow) and the
    commands, bounded safe repo-relative paths (rejecting traversal/absolute/backslash/NUL/symlink/
    `.git`), bounded untracked/committed/working/session data, and explicit limit failures. The
    control plane encrypts/stores artifacts in the local AES-256-GCM artifact store (session JSONL,
-   Git bundle/working patch/untracked archive, metadata hashes/sizes) with 30-day retention; old
-   runs finalize `checkpointed`, not `completed`. Resume is a fresh fixed workflow dispatch from an
+   Git bundle/working patch/untracked archive, metadata hashes/sizes) with 30-day retention.
+   Each upload has its own storage prefix. The control plane rechecks the run and commits checkpoint
+   and artifact records together before the runner finalizes `checkpointed`. Resume is a fresh fixed workflow dispatch from an
    available, unexpired checkpoint (admin authorized, idempotency-cleared, active-resume guarded):
    restore Git first (base SHA must match, branch/untracked conflicts fail closed, no
    reset/clean/stash/delete/overwrite), verify repository identity, protocol/bridge/Pi/Superpowers
    versions, model/execution mode, artifact hashes/sizes, and session JSONL syntax; start Pi with
    the restored session file (`--session`), verify session id, leaf and message count via supported
-   state/entries/messages RPC APIs before prompts, deliver the optional settled plain-text answer
+   state/entries RPC APIs before prompts, deliver the optional settled plain-text answer
    at most once and record the result in `checkpoint_restored`. In-flight tools/subagents/commands/dialogs are
    never restored; finish/push/PR side effects are never replayed; prior history stays immutable
    and lineage records ancestor run ids. A live runner process cannot be resumed.
-   Resume inherits the finalized source's supervision policy. The control plane checks availability
+   Resumes preserve `legacy` or `factory_v1` supervision. A PR follow-up resumes with all
+   `factory_v1` gates and no publishing rights. The control plane checks availability
    and competing resumes under the repository dispatch lock. The checkout ref and SHA both identify
    the checkpoint base commit. For factory runs the host also saves the normalized original target
    branch as `publicationBaseRef` in the hashed dispatch request, including across repeated resumes.
@@ -288,7 +290,11 @@ See [runner configuration](operations.md#github-actions-workflow) and the
    the runner stops new work, waits for a safe boundary, captures/finalizes `checkpointed` when
    safe or fails closed (`checkpoint_unsafe_boundary`) otherwise before GitHub termination. A
    deadline timer still bounds a job that never starts; a run mid-Pi-spawn defers inactivity only
-   to the startup timeout.
+   to the startup timeout. At inactivity expiry a settled or safely restored idle session uses
+   the normal encrypted checkpoint path (`checkpoint_inactivity`) with storage configured and no
+   publication in progress. Active work is ineligible. Pending dialogs retain their separate timeout. The runner
+   sends its next timer and remaining duration in heartbeat frames. The current connection owns
+   that estimate, and run detail exposes it to the dashboard with a five-minute warning.
 9. **Limits/redaction/retention/audit:** Central control-plane redaction (configured secret values
    and common token/JWT/bearer/cookie/key patterns) is applied to every incoming event payload
    before persistence/broadcast/ack (deterministic so idempotent retries hash equally), and to
@@ -447,7 +453,7 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
   lifecycle options, and checkpointed finalization. Runner-session-authenticated HTTP calls
   (publication candidate/bundle/failure and checkpoints) retry once after HTTP 401 by refreshing
   the session token via forced auth reconnect; failures surface instead of being log-only. `checkpoint.ts` implements bounded read-only
-  capture (session JSONL inside configured session dir, Git bundle for committed changes using
+  capture (session JSONL up to 16 MiB inside the configured session dir, Git bundle for committed changes using
   HEAD prerequisite, binary working patch, base64 JSON untracked archive with safe path/symlink/
   size limits) and restore (repository remote/identity/HEAD/clean-workspace checks, branch/conflict
   rejection, Git bundle verify/fetch/checkout into new branch, `git apply --binary`, no-overwrite
@@ -455,7 +461,7 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
   compatibility). `pi/process.ts`/`pi/session.ts` support deferred args/`--session` restored file,
   pending request counts; `run.ts` adds active tool/command tracking, safe-boundary checks
   (including checkpoint abort path bypassing command guard), checkpoint command/event/upload,
-  restored session verification (`get_state`/`get_entries`/`get_messages`, session file path),
+  restored session verification (`get_state`, `get_entries` from the saved cursor, session file path),
   once-only pending answer delivery, resume failure classification, and `checkpoint_restored`;
   `lifecycle.ts` adds deadline safe-boundary checkpoint/finalization, awaiting-human timeout
   without auto-approval, checkpointed outcome (no finish metadata synthesis), and resume failure

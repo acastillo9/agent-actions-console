@@ -142,7 +142,7 @@ Common reasons in `run_finalized` and run detail include:
 - `provider_error`, `pi_exit`, `inactivity_timeout`, `awaiting_human_timeout`
 - `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`
 - `cancelled_before_dispatch`, `cancelled`
-- `checkpoint_deadline`, operator-supplied checkpoint reason, `checkpoint_unsafe_boundary`
+- `checkpoint_deadline`, `checkpoint_inactivity`, operator-supplied checkpoint reason, `checkpoint_unsafe_boundary`, `checkpoint_failed`
 - `resume_failed`
 
 Reason strings are bounded and displayed as text. They never trigger automatic approval, merge, or
@@ -156,7 +156,7 @@ remain distinct from `workflow_incomplete`.
 |---|---|---|
 | `--startup-timeout-ms` (local bridge) | 10s | Pi must answer startup state within the deadline. |
 | `--request-timeout-ms` (local bridge) | 15s | Correlated Pi RPC request timeout. |
-| `RUN_INACTIVITY_TIMEOUT_MS` | 30m | Resets on activity; timeout finalizes `failed/inactivity_timeout`. |
+| `RUN_INACTIVITY_TIMEOUT_MS` | 30m | Resets on activity. Eligible settled runs attempt `checkpoint_inactivity` before shutdown. Other inactive runs end as `failed/inactivity_timeout`. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | 30m | Attached to pending dialogs; does not reset on unrelated events; finalizes `failed/awaiting_human_timeout` without approval. |
 | `RUN_DEADLINE_MS` | 325m | Below the 330m workflow timeout. Requests safe-boundary checkpoint/finalization before GitHub termination. |
 | `DISPATCH_TIMEOUT_MS` | 600s (`600000`) | Pending GitHub-dispatched run with no runner finalizes `failed/dispatch_timeout`; queued control-plane Jira work waiting for capacity is not counted. |

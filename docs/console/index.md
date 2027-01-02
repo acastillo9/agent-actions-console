@@ -69,7 +69,9 @@ subscribes to live events after that snapshot’s cursor. Older servers and over
 use paginated history instead. The workspace contains:
 
 - **Run header** with status, repository, ref, SHA, model, execution mode, runner state, cost when
-  reported, and admin controls.
+  reported, and admin controls. A connected runner can show a countdown to the next timeout or
+  [automatic checkpoint](/console/checkpoints-and-resume#requesting-a-checkpoint), with a warning
+  at five minutes. The runner keeps its own timers when the tab is closed.
 - **Run controls** for starting, stopping the agent, and shutting down/finishing.
 - **Conversation and tool console** for messages, thinking, tool calls, retries, compaction,
   diagnostics, and process state.
@@ -93,7 +95,8 @@ remote runner keeps working; reconnecting replays the missing events.
 | Sign-in screen | No | GitHub OAuth in production; dev token locally |
 | Browser dispatch | No | Admin only |
 | Cancel workflow | No | Admin only |
-| Checkpoint and resume | No | Admin only, with encrypted artifact storage |
+| Request a checkpoint or resume | No | Admin only, with encrypted artifact storage |
+| Record a verification exception | No | Repository approver or admin on a blocked `factory_v1` run |
 | Label for shutdown | **Shutdown bridge** | **Finish run** |
 
 ## Rendering and content rules

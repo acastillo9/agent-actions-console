@@ -409,7 +409,9 @@ flowchart LR
   dialogs must be answered or reach a non-approval timeout first, otherwise checkpoint fails closed.
   Capture uses bounded read-only Git commands, safe repo-relative paths (rejecting traversal,
   absolute paths, symlinks, `.git`), bounded untracked/committed/working/diff data, and bounded
-  session JSONL; oversized/invalid checkpoints fail explicitly rather than truncating silently.
+  session JSONL (16 MiB single file, 32 MiB total across artifacts). The 8 MiB RPC record limit
+  stays in force: the runner reads message count and leaf metadata without requesting an entire
+  transcript. Oversized or invalid checkpoints fail explicitly.
 - Resume restores Git first in a fresh workspace (base SHA must match; branch/untracked paths must
   not conflict; no reset/clean/stash/delete/overwrite), verifies repository identity, protocol/
   package versions, model/execution mode, artifact hashes/sizes, and session JSONL containment;
@@ -489,6 +491,11 @@ flowchart LR
   auto-approval on timeout). Deadline triggers stop-new-work -> safe-boundary checkpoint/finalization
   before GitHub termination; if no safe boundary can be reached, the run fails closed with an
   explicit reason. Always enforce live-job deadlines even though cross-run resume is supported.
+  Inactivity triggers a checkpoint only for settled or restored idle sessions with no work,
+  blocking dialog or active publication. Timer samples on the runner connection are display-only;
+  neither rendering nor polling triggers a command or resets a deadline. A verification exception
+  requires an explicit reason, repository authorization and audit. It never initiates a finish,
+  waives PR follow-up checks, or authorizes a push.
 - Single-node container deployment: control-plane and PostgreSQL volumes persist across restarts;
   the selected production ingress terminates public TLS at Cloudflare and routes through the
   loopback-only `console-ingress` Caddy to the internal control-plane port (reference direct-TLS

@@ -594,7 +594,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   `completed`, `failed`, `cancelled`, and `checkpointed` with reasons (`normal_completion`,
   `provider_error`, `pi_exit`, `inactivity_timeout`, `awaiting_human_timeout`,
   `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`, `cancelled_before_dispatch`,
-  `checkpoint_deadline`, operator checkpoint reason, `resume_failed`, `checkpoint_unsafe_boundary`,
+  `checkpoint_deadline`, `checkpoint_inactivity`, operator checkpoint reason, `resume_failed`, `checkpoint_unsafe_boundary`,
   etc.).
 - Audit records contain actor type/id/login (when applicable), run id, action/target, result,
   correlation id, and redacted bounded details (no prompts/tokens/secrets/content). Use admin-only
@@ -738,10 +738,12 @@ endpoints; restore/download follow the same boundary.
   of `pnpm test` with a leading `TEST_DATABASE_URL` assignment can resolve the earlier failure;
   `pnpm test:integration` or a filtered subset leaves it open. Keep connection strings out of reports.
   A later CI run does not change a finalized console run.
-- **Authorized exception:** approver/admin `POST /api/runs/:id/verification-exception` with a
-  bounded reason records an audited exception and sends `runner_policy` to the active runner. The
+- **Authorized exception:** repository approvers and admins can select **Verification exception**
+  on a blocked initial factory run and confirm with **Record exception**. The existing
+  `POST /api/runs/:id/verification-exception` endpoint accepts a reason of 1–500 characters,
+  records an audited run-wide exception and sends `runner_policy` to the active runner. The
   orchestration snapshot/UI labels it `verification.exception` distinctly from reported/observed
-  passing tests; it never fabricates a green test result.
+  passing tests. Follow-up runs reject exceptions. Approval and publication remain separate actions.
 - **Troubleshooting:** inspect `GET /api/runs/:id` `orchestration.bootstrapState/bootstrapError`,
   `factoryState/factoryStateReason`, gates, approvals, and verification failures; `GET
   /api/runs/:id/events` shows the durable command/event trail; `GET /api/audit?runId=...` shows
@@ -1141,6 +1143,15 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   never captures/restores in-flight state. A successful checkpoint emits `checkpoint_created`, ends
   the old run `run_finalized` with status `checkpointed`/reason (not `completed`), preserves
   untracked files in the workspace, and writes no finish/PR metadata for the checkpoint itself.
+- **Inactivity:** the runner automatically tries to save an idle, settled or restored run at the
+  inactivity limit. The header warns with five minutes left. `INACTIVITY_TIMEOUT_MS=7200000`
+  in the workflow repository sets two hours for later jobs unless the request overrides it.
+  Preserve `X-AAC-Run-Timer` on runner WebSocket upgrades through the ingress. Both peers must
+  [negotiate timer support](/reference/relay#relay-frames) for automatic idle checkpoints.
+  An open blocking dialog uses `RUN_AWAITING_HUMAN_TIMEOUT_MS` instead. To preserve a long
+  session, capture and restore use the message count in `get_state` and the leaf from `get_entries`
+  with a saved entry cursor. The 16 MiB session limit and 32 MiB total remain strict; an oversized
+  or failed upload cannot produce a resumable success.
 - **Resuming:** admin-only `Resume from checkpoint` in `CheckpointCard` (or `POST /api/runs` with
   `resumeFromRunId` and optional `pendingAnswer`) validates the source repository/allowlist/
   checkpoint availability/active-resume guard, creates a new pending run with lineage/resume
@@ -1150,10 +1161,11 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   downloads the artifacts with its bound session, verifies versions/model/mode/session JSONL and
   restores Git first (fails closed on base mismatch, dirty workspace, branch conflict, wrong remote
   identity, corrupt bundle/patch or unsafe untracked path). It starts Pi with `--session <restored file>`
-  and verifies session id, leaf, file path and message count via supported state/entries/messages
+  and verifies session id, leaf, file path and message count via supported state/entries
   RPC APIs. An optional plain-text answer is delivered once and `checkpoint_restored` records
   whether it was sent. For `factory_v1`, review the design and plan again, rerun checks and request
   a fresh finish decision. The PR preview pairs the original target branch with the saved base SHA.
+  PR follow-ups resume as `factory_v1` and cannot publish or update a PR.
   The old run remains immutable/read-only and its checkpoint metadata becomes `restored`;
   `resume_failed` finalizes a failed new run without auto-approval.
 - **Never automatic:** restore never resumes in-flight tools/subagents/commands/dialogs, never
@@ -1241,7 +1253,8 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   work, waits for safe boundary, stores encrypted checkpoint, and marks the run `checkpointed`;
   `Finish run` sends shutdown lifecycle completion. None auto-approves or auto-pushes/merges.
 - **Deadlines/timeouts:** deadline triggers safe-boundary checkpoint/finalization before GitHub
-  termination; inactivity timeout finalizes `failed/inactivity_timeout`; pending dialogs use
+  termination; idle checkpoint success finalizes `checkpointed/checkpoint_inactivity`. Ineligible
+  inactive runs finalize `failed/inactivity_timeout`; pending dialogs use
   `failed/awaiting_human_timeout` without auto-approval; deadline with unresolved blocking dialog/
   tool finalizes `failed/checkpoint_unsafe_boundary`. Startup failure cleans up the child.
 - **Shutdown:** browser shutdown/CLI signals reject new prompts, close Pi stdin, wait grace/escalate

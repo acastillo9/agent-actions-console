@@ -152,7 +152,7 @@ Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
 | `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS `PUBLIC_URL`. The sandbox can read only public health endpoints. |
 | `SANDBOX_REGISTRY_HOSTS` | Variable | No | Up to eight exact public registry DNS names, comma-separated. Empty disables registry access. HTTPS GET/HEAD only, e.g. `registry.npmjs.org`. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Variable | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
-| `INACTIVITY_TIMEOUT_MS` | Variable | No | Default 30 minutes. |
+| `INACTIVITY_TIMEOUT_MS` | Variable | No | Workflow fallback: 30 minutes. Set `7200000` for a two-hour inactivity window on new jobs. An explicit dispatch timeout override takes precedence. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | Variable | No | Default 30 minutes; never auto-approves. |
 | `RUN_DEADLINE_MS` | Variable | No | Default 325 minutes, below the 330-minute job timeout. |
 | `checkout_nonce` | Workflow dispatch input | Control-plane dispatch | Deterministic one-time dispatch binding; required for the pre-agent broker call and never passed to Pi. |

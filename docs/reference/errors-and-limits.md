@@ -169,7 +169,7 @@ and bounded temporary workdirs cleaned per attempt.
 | Untracked files | 1,000 |
 | Single untracked file | 4 MiB |
 | Untracked total stored | 8 MiB |
-| Session JSONL | 8 MiB |
+| Session JSONL | 16 MiB |
 | Git bundle | 16 MiB |
 | Tracked patch | 8 MiB |
 | Lineage | 50 run IDs |

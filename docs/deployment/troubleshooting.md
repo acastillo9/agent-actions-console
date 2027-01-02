@@ -82,7 +82,9 @@ inspect audit records (`GET /api/audit`) and content-free metrics (`GET /api/met
 
 | Final reason | Meaning | Resolution |
 |---|---|---|
-| `inactivity_timeout` | No activity within the configured inactivity window | Increase `INACTIVITY_TIMEOUT_MS` within bounds if the workload legitimately pauses. |
+| `inactivity_timeout` | No activity and the runner could not start an idle checkpoint | Check whether work ever settled, whether a tool or publication was active and whether storage was configured. |
+| `checkpoint_inactivity` | The idle runner saved a checkpoint | Resume the available checkpoint as a new run. |
+| `checkpoint_failed` | Capture or encrypted storage failed | Inspect the failure reason and size limits. Confirm a checkpoint is available before relying on it. |
 | `awaiting_human_timeout` | A blocking dialog waited past its timeout | Respond promptly; timeout is never approval. |
 | `checkpoint_deadline` | Deadline reached and a safe checkpoint was stored | Resume from the checkpoint as a new run. |
 | `checkpoint_unsafe_boundary` | Deadline reached but no safe boundary was reachable | Inspect the blocking dialog/tool; the run fails closed. |

@@ -131,6 +131,8 @@ The reviewed workflow lives at `.github/workflows/superpowers-agent.yml` in the 
 
 The runner's default deadline is 325 minutes, below the workflow timeout. Inactivity and
 awaiting-human timeouts default to 30 minutes each. Awaiting-human timeouts never auto-approve.
+At the inactivity limit, a safely settled run can [save a checkpoint](/console/checkpoints-and-resume)
+automatically. The run header shows which timer expires first and warns at five minutes.
 At the deadline, the runner requests a safe-boundary checkpoint and finalizes the run before GitHub
 terminates the job.
 

@@ -64,13 +64,13 @@ Registration is rejected when:
 |---|---|
 | `runner_register` | `registration` object described above. |
 | `runner_event` | `event`: a complete protocol event envelope. |
-| `runner_heartbeat` | No additional fields. |
+| `runner_heartbeat` | Optional `timer` with `reason` and integer `remainingMs` (0–21600000). |
 
 ### Control plane to runner
 
 | Frame | Payload |
 |---|---|
-| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, `reason`, optional `resumeBaseRef`). |
+| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `runTimer` support, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, `reason`, optional `resumeBaseRef` or `followup`). |
 | `runner_event_ack` | Durable `sequence` acknowledged. Ordinary events carry no extra fields; a `run_finalized` acknowledgment also carries optional strictly validated, bounded `acceptedOutcome` (`runId`, `status`, `reason`, `summary`, `branch`, `commit`, `pullRequest`, `error`, `finishOption`, `publicationReceipt`, optional `messageCount`/`sessionId`). |
 | `runner_command` | Run-scoped validated browser `command`. |
 | `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, nullable bounded `verificationException` record, and optional `publicationPolicy`. |
@@ -80,12 +80,22 @@ Registration is rejected when:
 
 All relay frames carry `protocolVersion: 1` and are strict discriminated unions. The optional
 `resume` descriptor contains the bounded checkpoint summary plus a nullable pending answer string;
-it is delivered only to the bound resumed run. `publicationPolicy.hosted` is `true` only for
-`factory_v1` runs enrolled in hosted publication; legacy/manual runs receive `hosted: false` and
+it is delivered only to the bound resumed run. `publicationPolicy.hosted` is `true` for
+supervised factory runs, including verified PR follow-ups; legacy runs receive `hosted: false` and
 keep their runner-configured (or default-disabled) opt-in finish behavior.
 For a publishable factory resume, `publicationPolicy.resumeBaseRef` is the original canonical
 `refs/heads/...` PR target. Registration `ref` and `sha` both remain the checkpoint base SHA.
 The runner uses the PR target only when capturing and rechecking a publication candidate.
+
+Runners advertise `X-AAC-Run-Timer: 1` on WebSocket upgrade. The control plane replies with
+`runTimer: { checkpointStorage: true | false }` on registration only when requested. Without
+this exchange the runner sends plain heartbeats and keeps the previous inactivity behavior.
+`checkpointStorage: false` enables the countdown but disables automatic idle checkpoints.
+
+Timer reasons are `checkpoint_inactivity`, `inactivity_timeout`, `awaiting_human_timeout` and
+`checkpoint_deadline`. The control plane counts down from the remaining duration on the current
+connection, avoiding a dependency on matching system clocks. Older runners can omit this field.
+Heartbeat samples are transient and have no sequence number, approval or lifecycle authority.
 
 ## Persistence and acknowledgement order
 
