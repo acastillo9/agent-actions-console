@@ -1,8 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanionApprovalResultDetailsSchema, FACTORY_FINISH_CHECK_TITLE } from "@agent-actions-console/protocol";
 import extension, { createApprovalState } from "../src/index.js";
 import { ArgumentError } from "../src/validation.js";
 import { createFakePi, mockContext } from "./helpers.js";
+
+beforeEach(() => {
+  // Plain RPC fixtures have no factory readiness responder. Supervised cases opt in below.
+  vi.stubEnv("RUN_SUPERVISION_POLICY", "legacy");
+});
 
 afterEach(() => {
   vi.useRealTimers();

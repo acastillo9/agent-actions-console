@@ -1,15 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import extension, { createApprovalState, evaluateToolCallSafety } from "../src/index.js";
 import { createFakePi, mockContext } from "./helpers.js";
 
 afterEach(() => {
-  delete process.env.RUN_FINISH_PUBLISH_POLICY;
-  delete process.env.RUN_FINISH_PUBLISH_ENABLED;
+  vi.unstubAllEnvs();
 });
 
 function setup(policy: "hosted" | "local_enabled" | "local_disabled" = "local_enabled", enabled = true) {
-  process.env.RUN_FINISH_PUBLISH_POLICY = policy;
-  process.env.RUN_FINISH_PUBLISH_ENABLED = enabled ? "true" : "false";
+  vi.stubEnv("RUN_SUPERVISION_POLICY", policy === "hosted" ? "factory_v1" : "legacy");
+  vi.stubEnv("RUN_FINISH_PUBLISH_POLICY", policy);
+  vi.stubEnv("RUN_FINISH_PUBLISH_ENABLED", enabled ? "true" : "false");
   const fake = createFakePi();
   extension(fake.api);
   return fake;
@@ -163,6 +163,7 @@ describe("companion tool-call safety guard", () => {
     ] as const) {
       const fake = setup(policy, enabled);
       const approvedCtx = mockContext();
+      if (policy === "hosted") approvedCtx.ui.input.mockResolvedValueOnce("ready");
       approvedCtx.ui.select.mockResolvedValueOnce("Push branch and create pull request");
       const result = await fake.callTool(
         "request_superpowers_approval",
@@ -175,6 +176,8 @@ describe("companion tool-call safety guard", () => {
       );
       if (policy === "local_disabled") {
         expect(result.content[0]?.text).toContain("not approved");
+      } else {
+        expect(result.details).toMatchObject({ approval: { outcome: "approved", approved: true } });
       }
       for (const command of [
         "git push origin feature/x",
