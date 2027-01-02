@@ -15,6 +15,7 @@ import {
 } from "@agent-actions-console/protocol";
 import {
   ControlPlaneServer,
+  JiraSyncService,
   createControlPlaneConfig,
   type ControlPlaneConfig,
   type ControlPlaneConfigInput,
@@ -756,6 +757,63 @@ describe("Jira lifecycle synchronization and rollout", () => {
       appliedState: "in_progress",
       mode: "enabled",
     });
+  }, 60_000);
+
+  it("leaves two pool clients available while a full batch of Jira mutations is delayed", async () => {
+    const harness = await createLifecycleHarness({ jiraOverrides: { syncConcurrency: 10, syncLeaseMs: 30_000 } });
+    const { db, server, jira } = harness;
+    // Drive one worker by hand: no timers should consume the ten test operations.
+    await server.jiraService!.close();
+    await server.jiraSyncService!.close();
+    const deps = server.jiraSyncService!["deps"];
+    const sync = new JiraSyncService(deps);
+    for (let index = 0; index < 10; index++) {
+      const issue = addIssue(harness, { key: `PROJ-${900 + index}` });
+      await db.pool.query(
+        `INSERT INTO work_items (id,site_key,site_url,issue_id,issue_key,project_key,repository_owner,repository_name,
+           repository_id,issue_revision,objective_hash,snapshot_hash,mapping_snapshot,state,active)
+         VALUES (gen_random_uuid(),'primary',$1,$2,$3,'PROJ','acme','target',42,'1','','','{}','completed',false)`,
+        [jira.url, issue.issueId, issue.key],
+      );
+    }
+    let batchSize = 0;
+    const claim = deps.outbox.claimDue.bind(deps.outbox);
+    vi.spyOn(deps.outbox, "claimDue").mockImplementationOnce(async (...args) => {
+      const rows = await claim(...args);
+      batchSize = rows.length;
+      return rows;
+    });
+    let inFlight = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const post = deps.client.transitionIssue.bind(deps.client);
+    vi.spyOn(deps.client, "transitionIssue").mockImplementation(async (...args) => {
+      inFlight++;
+      try {
+        await barrier;
+        await post(...args);
+      } finally {
+        inFlight--;
+      }
+    });
+    const tick = sync.tick();
+    try {
+      await waitForCondition(() => batchSize > 0 && inFlight === batchSize, 5_000, "all leased mutations in flight");
+      expect(inFlight).toBeLessThanOrEqual(8);
+      const first = await db.pool.connect();
+      try {
+        await first.query("SELECT 1");
+        expect((await db.pool.query("SELECT 1 AS ok")).rows).toEqual([{ ok: 1 }]);
+      } finally {
+        first.release();
+      }
+    } finally {
+      release();
+      await tick;
+    }
+    await sync.tick();
+    expect(jira.transitionPosts).toHaveLength(10);
+    expect((await db.pool.query("SELECT 1 FROM jira_outbox_operations WHERE state='completed'")).rowCount).toBe(10);
   }, 60_000);
 
   it.each(["transition", "comment"])("fences parent Jira %s after child admission during a remote read", async (stage) => {

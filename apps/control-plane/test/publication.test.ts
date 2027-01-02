@@ -20,6 +20,7 @@ import {
 import {
   ControlPlaneServer,
   createControlPlaneConfig,
+  withTransaction,
 } from "../src/index.js";
 import { FeedbackRepository } from "../src/github/repository.js";
 import { finalizeOfflineRun } from "../src/runs/finalize.js";
@@ -1411,6 +1412,95 @@ async function iterationHarness(forgery?: "sibling" | "manifest") {
 }
 
 describe("verified PR updates", () => {
+  it("locks the child run before the request through binding, upload, pre-push and receipt", async () => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const { repo } = service;
+    const locked = new Set<string>();
+    const probe = async (stage: string) => {
+      // Before the transaction takes its request lock, a competing candidate's
+      // run lock must already be excluded. NOWAIT makes the inverse order visible.
+      try {
+        await h.db.pool.query("SELECT id FROM runs WHERE id=$1 FOR UPDATE NOWAIT", [h.runId]);
+      } catch (error) {
+        if ((error as { code?: string }).code !== "55P03") throw error;
+        locked.add(stage);
+      }
+    };
+    const active = repo.lockActiveByRunId.bind(repo);
+    vi.spyOn(repo, "lockActiveByRunId").mockImplementationOnce(async (client, id) => {
+      await probe("binding");
+      return active(client, id);
+    });
+    const byId = repo.lockById.bind(repo);
+    vi.spyOn(repo, "lockById").mockImplementation(async (client, id) => {
+      const current = await repo.findById(id, client);
+      if (current) await probe(current.state);
+      return byId(client, id);
+    });
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    await expect(submitCandidate(h, h.candidate, "competing-request")).rejects.toMatchObject({ code: "candidate_superseded" });
+    paused.mockRestore();
+    await service.drain();
+    expect(await service.receiptForRun(h.runId)).toMatchObject({ previousReceiptId: h.prior.receiptId });
+    expect([...locked]).toEqual(expect.arrayContaining(["binding", "approved", "uploading", "pushed"]));
+  });
+
+  it.each([
+    { state: "publishing", extra: 0, remote: "approved" },
+    { state: "pushed", extra: 1, remote: "approved" },
+    { state: "publishing", extra: 1, remote: "rewound" },
+    { state: "pr_created", extra: 0, remote: "missing" },
+  ] as const)("recovers an interrupted read-only iteration: $state, $extra, $remote", async ({ state, extra, remote }) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    const ref = `refs/heads/${h.prior.branch}`;
+    git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:${ref}`]);
+    if (remote === "rewound") git(h.bareRemote, ["update-ref", ref, h.prior.headSha]);
+    if (remote === "missing") git(h.bareRemote, ["update-ref", "-d", ref]);
+    const maxAttempts = h.server.config.publisherMaxAttempts;
+    const attempts = maxAttempts + extra;
+    await service.repo.update(h.snapshot.requestId, {
+      state, publisherAttempts: attempts, leaseOwner: "crashed", leaseExpiresAt: new Date(0).toISOString(),
+      prNumber: h.prior.prNumber, prUrl: h.prior.prUrl,
+    });
+    for (const [index, owner] of ["interrupted-once", "interrupted-twice"].entries()) {
+      const now = (index + 1) * 1000;
+      const claim = await withTransaction(h.db.pool, (client) => service.repo.claimNext(owner, {
+        now: new Date(now).toISOString(), leaseExpiresAt: new Date(now + 500).toISOString(), maxAttempts,
+      }, client));
+      expect(claim).not.toBeNull();
+      expect(await service.repo.findById(h.snapshot.requestId)).toMatchObject({ leaseOwner: owner, publisherAttempts: attempts });
+    }
+    let pushes = 0;
+    const publisher = service["publisher"]!;
+    const command = publisher["runGit"].bind(publisher);
+    publisher["runGit"] = async (ctx, args, options) => {
+      if (args[0] === "push") pushes++;
+      return command(ctx, args, options);
+    };
+    paused.mockRestore();
+    await service.reconcile();
+    await service.drain();
+    expect(pushes).toBe(0);
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+    expect(await service.repo.findById(h.snapshot.requestId)).toMatchObject({
+      state: remote === "approved" ? "verified" : "failed", publisherAttempts: attempts, leaseOwner: null, leaseExpiresAt: null,
+    });
+    const receipt = await service.receiptForRun(h.runId);
+    if (remote === "approved") {
+      expect(receipt).toMatchObject({ previousReceiptId: h.prior.receiptId, revision: 2, headSha: h.candidate.headSha });
+    } else {
+      expect(receipt).toBeNull();
+      expect(git(h.bareRemote, ["for-each-ref", "--format=%(objectname)", ref])).toBe(remote === "missing" ? "" : h.prior.headSha);
+    }
+  });
+
   it("allows only the exact single advertised tuple in the executable trusted hook", () => {
     const guard = join(ROOT, "apps/control-plane/scripts/publisher-hooks/pre-push");
     const expected = `refs/aac/candidate ${"a".repeat(40)} refs/heads/feature/demo ${"b".repeat(40)}`;
