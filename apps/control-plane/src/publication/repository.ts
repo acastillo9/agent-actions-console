@@ -461,6 +461,19 @@ export class PublicationRepository {
     return row ? mapRow(row) : null;
   }
 
+  // Combined transactions always acquire runs → publication_requests → approvals.
+  // A stopped runner is provisionally 'completed' while it waits for an approved update.
+  async lockRun(client: PoolClient, runId: string): Promise<{ active: boolean; stopped: boolean } | null> {
+    const { rows } = await client.query<{ active: boolean; stopped: boolean }>(
+      `SELECT ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
+              AND status NOT IN ('failed','cancelled','checkpointed') AS active,
+              status = 'completed' AS stopped
+       FROM runs WHERE id = $1 FOR UPDATE`,
+      [runId],
+    );
+    return rows[0] ?? null;
+  }
+
   async lockById(client: PoolClient, id: string): Promise<PublicationRequestRecord | null> {
     const result = await client.query<PublicationRow>(
       "SELECT * FROM publication_requests WHERE id = $1 FOR UPDATE",
@@ -856,7 +869,7 @@ export class PublicationRepository {
       `SELECT feedback_actor_id FROM runs WHERE id = $1 AND parent_run_id IS NOT NULL
          AND cancel_requested_at IS NULL AND ended_at IS NULL AND result IS NULL
          AND status NOT IN ('failed','cancelled','checkpointed')
-         AND (status <> 'completed' OR $2) FOR SHARE`,
+         AND (status <> 'completed' OR $2)`,
       [runId, publishing],
     );
     return rows[0]?.feedback_actor_id ?? null;

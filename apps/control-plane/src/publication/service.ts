@@ -380,18 +380,8 @@ export class PublicationService {
     let createdId: string | null = null;
     try {
       await withTransaction(this.deps.pool, async (client) => {
-        const runLock = await client.query<{
-          ended_at: Date | string | null;
-          result: unknown;
-          status: string;
-        }>("SELECT ended_at, result, status FROM runs WHERE id = $1 FOR UPDATE", [run.id]);
-        const lockedRun = runLock.rows[0];
-        if (
-          !lockedRun ||
-          lockedRun.ended_at !== null ||
-          lockedRun.result !== null ||
-          ["completed", "failed", "cancelled", "checkpointed"].includes(lockedRun.status)
-        ) {
+        const lockedRun = await this.repo.lockRun(client, run.id);
+        if (!lockedRun?.active || lockedRun.stopped) {
           throw publicationError("run_not_active", "Run is not active", false);
         }
         const existing = await this.repo.lockActiveByRunId(client, run.id);
@@ -787,6 +777,7 @@ export class PublicationService {
     const now = isoNow(this.now);
     let updatedRecord: PublicationRequestRecord | null = null;
     await withTransaction(this.deps.pool, async (client) => {
+      await this.repo.lockRun(client, runId);
       const active = await this.repo.lockActiveByRunId(client, runId);
       if (active === null) return;
       const prior = await this.updatePrior(active, client);
@@ -1045,6 +1036,7 @@ export class PublicationService {
     let result: { snapshot: PublicationSnapshot; idempotent: boolean } | null = null;
     let updatedRecord: PublicationRequestRecord | null = null;
     await withTransaction(this.deps.pool, async (client) => {
+      const lockedRun = await this.repo.lockRun(client, run.id);
       const record = await this.repo.lockById(client, requestId);
       if (record === null) {
         toThrow = publicationError("bundle_invalid", "Publication request was not found", false);
@@ -1054,18 +1046,7 @@ export class PublicationService {
         toThrow = publicationError("bundle_conflict", "Publication request belongs to another run", false);
         return;
       }
-      const runCheck = await client.query<{ ended_at: Date | string | null; status: string }>(
-        `SELECT ended_at, status FROM runs WHERE id = $1 AND result IS NULL
-           AND (parent_run_id IS NULL OR cancel_requested_at IS NULL)`,
-        [run.id],
-      );
-      const runRow = runCheck.rows[0];
-      if (
-        !runRow ||
-        runRow.ended_at !== null ||
-        ["failed", "cancelled", "checkpointed"].includes(runRow.status) ||
-        (runRow.status === "completed" && !record.candidate?.followup)
-      ) {
+      if (!lockedRun?.active || (lockedRun.stopped && !record.candidate?.followup)) {
         toThrow = publicationError("run_not_active", "Run is not active", false);
         return;
       }
@@ -1422,8 +1403,9 @@ export class PublicationService {
     prior?: PublicationReceiptRecord | null,
   ): Promise<PublicationRequestRecord> {
     const updated = await withTransaction(this.deps.pool, async (client) => {
+      if (prior) await this.repo.lockRun(client, record.runId);
       const current = await this.repo.lockById(client, record.id);
-      if (current === null || current.leaseOwner !== record.leaseOwner || current.state !== record.state ||
+      if (current === null || current.runId !== record.runId || current.leaseOwner !== record.leaseOwner || current.state !== record.state ||
           current.candidateHash !== record.candidateHash) {
         throw publicationError(
           "candidate_superseded",
@@ -1473,7 +1455,10 @@ export class PublicationService {
       if (publisher === null || store === null) {
         throw publicationError("publication_not_configured", "Publisher is not configured", false);
       }
-      const prior = await withTransaction(this.deps.pool, (client) => this.checkUpdateClaim(claimed, client));
+      const prior = await withTransaction(this.deps.pool, async (client) => {
+        await this.repo.lockRun(client, claimed.runId);
+        return this.checkUpdateClaim(claimed, client);
+      });
       // Recheck a queued bundle before first access. An uncertain push or PR
       // creation must still be reconciled against GitHub during recovery.
       if (!prior && claimed.state === "uploading") {
@@ -1618,8 +1603,9 @@ export class PublicationService {
         const verifiedAt = isoNow(this.now);
         let persisted: PublicationRequestRecord | null = null;
         await withTransaction(this.deps.pool, async (client) => {
+          await this.repo.lockRun(client, record.runId);
           const locked = await this.repo.lockById(client, record.id);
-          if (locked === null || locked.state !== record.state || locked.leaseOwner !== claimed.leaseOwner ||
+          if (locked === null || locked.runId !== record.runId || locked.state !== record.state || locked.leaseOwner !== claimed.leaseOwner ||
               locked.candidateHash !== claimed.candidateHash) {
             throw publicationError(
               "candidate_superseded",
