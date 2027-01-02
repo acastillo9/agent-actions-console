@@ -1,6 +1,8 @@
 import {
+  MAX_RUN_TIMER_MS,
   RELAY_LIMITS,
   evaluateFactoryCompletion,
+  isActivePublicationState,
   type AcceptedFinalOutcome,
   type BridgeEvent,
   type BridgeEventFor,
@@ -8,6 +10,7 @@ import {
   type FactoryPublicationState,
   type FactoryVerificationException,
   type RunFinalizedPayload,
+  type RunTimer,
   type RunnerPublicationUpdate,
   type StartMode,
   type SupervisionPolicy,
@@ -24,6 +27,7 @@ export interface LifecycleOptions {
   run: LocalRun;
   artifactDir: string;
   inactivityTimeoutMs: number;
+  checkpointStorageAvailable?: () => boolean;
   awaitingHumanTimeoutMs?: number;
   deadlineMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -122,6 +126,7 @@ export class LifecycleController {
   private readonly run: LocalRun;
   private readonly artifactDir: string;
   private readonly inactivityTimeoutMs: number;
+  private readonly checkpointStorageAvailable?: () => boolean;
   private readonly awaitingHumanTimeoutMs: number;
   private readonly deadlineMs: number;
   private readonly env: NodeJS.ProcessEnv;
@@ -146,6 +151,8 @@ export class LifecycleController {
   private inactivityTimer: NodeJS.Timeout | null = null;
   private awaitingHumanTimer: NodeJS.Timeout | null = null;
   private deadlineTimer: NodeJS.Timeout | null = null;
+  private activityExpiresAt: number | null = null;
+  private deadlineAt: number | null = null;
   private awaitingHuman = false;
   private unsubscribe: (() => void) | null = null;
 
@@ -153,6 +160,7 @@ export class LifecycleController {
     this.run = options.run;
     this.artifactDir = options.artifactDir;
     this.inactivityTimeoutMs = options.inactivityTimeoutMs;
+    this.checkpointStorageAvailable = options.checkpointStorageAvailable;
     this.awaitingHumanTimeoutMs =
       options.awaitingHumanTimeoutMs ??
       (options.inactivityTimeoutMs > 0 ? options.inactivityTimeoutMs : 0);
@@ -306,15 +314,18 @@ export class LifecycleController {
     }
     this.recordActivity();
     if (this.deadlineMs > 0) {
+      this.deadlineAt = Date.now() + this.deadlineMs;
       this.deadlineTimer = setTimeout(() => {
         this.deadlineTimer = null;
-        void this.handleDeadline();
+        void this.automaticCheckpoint("checkpoint_deadline");
       }, this.deadlineMs);
       this.deadlineTimer.unref?.();
     }
   }
 
   dispose(): void {
+    this.activityExpiresAt = null;
+    this.deadlineAt = null;
     if (this.inactivityTimer) {
       clearTimeout(this.inactivityTimer);
       this.inactivityTimer = null;
@@ -333,18 +344,46 @@ export class LifecycleController {
     }
   }
 
+  private idleCheckpointEligible(): boolean {
+    return this.checkpointStorageAvailable?.() !== false &&
+      !(this.publication?.state && isActivePublicationState(this.publication.state)) &&
+      this.run.canCheckpointOnInactivity();
+  }
+
+  /** A countdown is read-only. Heartbeats and dashboard polling never extend the timers. */
+  timerSnapshot(): RunTimer | undefined {
+    if (this.finalized || this.finalizing || this.intent || this.run.checkpointInProgress) return;
+    const deadlineFirst = this.deadlineAt !== null &&
+      (this.activityExpiresAt === null || this.deadlineAt <= this.activityExpiresAt);
+    const expiresAt = deadlineFirst ? this.deadlineAt : this.activityExpiresAt;
+    if (expiresAt === null) return;
+    const remainingMs = Math.max(0, Math.min(MAX_RUN_TIMER_MS, expiresAt - Date.now()));
+    if (deadlineFirst) return { reason: "checkpoint_deadline", remainingMs };
+    if (this.awaitingHuman) return { reason: "awaiting_human_timeout", remainingMs };
+    const state = this.run.getStateSnapshot();
+    if (state.status !== "ready" && state.status !== "not_started" && state.status !== "streaming") return;
+    return { reason: this.idleCheckpointEligible() ? "checkpoint_inactivity" : "inactivity_timeout", remainingMs };
+  }
+
   recordActivity(): void {
-    if (this.finalized || this.awaitingHuman) return;
+    if (this.finalized || this.awaitingHuman || this.intent !== null) return;
     if (this.inactivityTimer) clearTimeout(this.inactivityTimer);
+    this.activityExpiresAt = null;
     if (this.inactivityTimeoutMs <= 0) return;
+    this.activityExpiresAt = Date.now() + this.inactivityTimeoutMs;
     this.inactivityTimer = setTimeout(() => {
       this.inactivityTimer = null;
+      this.activityExpiresAt = null;
       if (this.finalized || this.finalizing || this.intent !== null) return;
       // A run that is still spawning Pi is bounded by startupTimeoutMs; give it
       // another inactivity window rather than killing a healthy startup. A run
       // that never starts (not_started, waiting for a browser) still times out.
-      if (this.run.getStateSnapshot().status === "starting") {
+      if (this.run.getStateSnapshot().status === "starting" || this.run.checkpointInProgress) {
         this.recordActivity();
+        return;
+      }
+      if (this.idleCheckpointEligible()) {
+        void this.automaticCheckpoint("checkpoint_inactivity");
         return;
       }
       void this.timeout("inactivity_timeout", "Run exceeded the inactivity timeout");
@@ -354,7 +393,9 @@ export class LifecycleController {
 
   private startAwaitingHumanTimer(): void {
     if (this.awaitingHumanTimer) clearTimeout(this.awaitingHumanTimer);
+    this.activityExpiresAt = null;
     if (this.awaitingHumanTimeoutMs <= 0) return;
+    this.activityExpiresAt = Date.now() + this.awaitingHumanTimeoutMs;
     this.awaitingHumanTimer = setTimeout(() => {
       this.awaitingHumanTimer = null;
       void this.timeout(
@@ -537,7 +578,13 @@ export class LifecycleController {
     if (this.finalizing) return this.finalizing;
     this.intent = "checkpoint";
     this.finalizing = (async () => {
-      const snapshot = this.snapshot ?? (await this.run.collectFinalSnapshot().catch(() => null));
+      // The checkpoint already contains the verified metadata. Do not ask Pi
+      // to serialize the entire conversation again while shutting down.
+      const snapshot = this.snapshot ?? {
+        state: this.run.getStateSnapshot(), sessionId: summary.sessionId, messageCount: summary.messageCount,
+        messages: [], lastAssistant: summary.pendingQuestion
+          ? { text: summary.pendingQuestion, stopReason: null, errorMessage: null } : null,
+      };
       this.snapshot = snapshot;
       if (this.run.pid !== undefined) {
         try {
@@ -558,20 +605,24 @@ export class LifecycleController {
     return this.finalizing;
   }
 
-  private async handleDeadline(): Promise<void> {
+  private async automaticCheckpoint(reason: "checkpoint_deadline" | "checkpoint_inactivity"): Promise<void> {
     if (this.intent !== null || this.finalizing || this.finalized) return;
+    this.intent = "checkpoint";
+    // A manual checkpoint already uploading at the deadline owns the result.
+    // Its normal callback finalizes success; handleRunEvent handles rejection.
+    if (this.run.checkpointInProgress) return;
     try {
-      const summary = await this.run.performCheckpoint("checkpoint_deadline");
+      const summary = await this.run.performCheckpoint(reason);
       await this.finalizeCheckpointed(summary);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Checkpoint at deadline could not be created";
-      this.onError?.(`Deadline checkpoint failed: ${message}`);
-      const reason =
+      const message = redactText(error instanceof Error ? error.message : "Checkpoint could not be created",
+        RELAY_LIMITS.maxErrorChars, this.env).text;
+      this.onError?.(`Automatic checkpoint failed (${reason}): ${message}`);
+      const failure =
         error instanceof RunCommandError && error.code === "CHECKPOINT_UNSAFE_BOUNDARY"
           ? "checkpoint_unsafe_boundary"
           : "checkpoint_failed";
-      await this.fail(reason, message);
+      await this.fail(failure, message);
     }
   }
 
@@ -621,6 +672,12 @@ export class LifecycleController {
     }
     this.recordActivity();
     if (this.finalized || this.finalizing) return;
+    if (this.intent === "checkpoint" && !this.run.checkpointInProgress &&
+        event.type === "command_error" && event.payload.commandType === "checkpoint") {
+      const reason = event.payload.code === "CHECKPOINT_UNSAFE_BOUNDARY" ? "checkpoint_unsafe_boundary" : "checkpoint_failed";
+      void this.fail(reason, event.payload.message);
+      return;
+    }
     if (event.type === "process_exit" && !event.payload.expected) {
       const detail =
         event.payload.error ??

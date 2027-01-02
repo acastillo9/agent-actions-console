@@ -651,7 +651,7 @@ export class LocalRun implements CommandHost {
           if (error instanceof CheckpointError) throw error;
           throw new CheckpointError("Restored Pi session file verification failed", "CHECKPOINT_CORRUPT");
         }
-        const entries = await this.session.getEntries();
+        const entries = await this.session.getEntries(restoreResult.lastEntryId ?? expected.sessionLeafId ?? undefined);
         const leafId = typeof entries.leafId === "string" ? entries.leafId : null;
         if (expected.sessionLeafId !== null && leafId !== expected.sessionLeafId) {
           throw new CheckpointError(
@@ -659,10 +659,7 @@ export class LocalRun implements CommandHost {
             "CHECKPOINT_CORRUPT",
           );
         }
-        const restoredMessages = await this.session.getMessages();
-        const restoredCount = Array.isArray(restoredMessages.messages)
-          ? restoredMessages.messages.length
-          : 0;
+        const restoredCount = this.sessionMessageCount(piState.messageCount);
         if (restoredCount < expected.messageCount) {
           throw new CheckpointError(
             "Restored Pi session messages do not match the checkpoint",
@@ -982,6 +979,24 @@ export class LocalRun implements CommandHost {
     };
   }
 
+  get checkpointInProgress(): boolean {
+    return this.checkpointRequested;
+  }
+
+  canCheckpointOnInactivity(): boolean {
+    return !!this.checkpointContext && !!this.checkpointUploader && !this.checkpointRequested &&
+      (this.settledCount > 0 || this.resumeCompleted) && this.getCheckpointUnsafeReasons().length === 0;
+  }
+
+  private sessionMessageCount(count: number | undefined): number {
+    // Pinned Pi reports the active context count in get_state. Asking for the
+    // entire transcript can exceed the bounded RPC line size on a long run.
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > 10_000_000) {
+      throw new CheckpointError("Invalid Pi session message count", "CHECKPOINT_CORRUPT");
+    }
+    return count;
+  }
+
   private getCheckpointUnsafeReasons(excludeCommandId?: string): string[] {
     const reasons: string[] = [];
     if (this.state.status !== "ready") reasons.push(`status_${this.state.status}`);
@@ -1063,24 +1078,11 @@ export class LocalRun implements CommandHost {
           { reasons: unsafe },
         );
       }
-      const snapshot = await this.collectFinalSnapshot().catch(() => null);
-      if (snapshot === null) {
-        throw new RunCommandError("CHECKPOINT_FAILED", "Failed to collect Pi session snapshot");
+      const piState = await this.session.getState();
+      if (piState.isStreaming || piState.isCompacting || piState.pendingMessageCount) {
+        throw new RunCommandError("CHECKPOINT_UNSAFE_BOUNDARY", "Pi is still processing work");
       }
-      let leafId: string | null = null;
-      try {
-        const entries = await this.session.getEntries();
-        leafId = typeof entries.leafId === "string" ? entries.leafId : null;
-      } catch {
-        leafId = null;
-      }
-      if (this.session.getPendingRequestCount() > 0) {
-        throw new RunCommandError(
-          "CHECKPOINT_UNSAFE_BOUNDARY",
-          "Pi RPC request is still in flight during checkpoint",
-          { reasons: ["pending_rpc_requests"] },
-        );
-      }
+      const messageCount = this.sessionMessageCount(piState.messageCount);
       let pendingQuestion: string | null = null;
       for (const event of [...this.eventsSnapshot()].reverse()) {
         if (
@@ -1092,15 +1094,9 @@ export class LocalRun implements CommandHost {
           break;
         }
       }
-      if (pendingQuestion === null) {
-        if (this.lastAssistantMessageText !== null) {
-          pendingQuestion = this.lastAssistantMessageText;
-        } else if (
-          snapshot.lastAssistant !== null &&
-          snapshot.lastAssistant.text.trim().length > 0
-        ) {
-          pendingQuestion = snapshot.lastAssistant.text;
-        }
+      pendingQuestion ??= this.lastAssistantMessageText;
+      if (this.resumeCompleted && !this.pendingAnswerDelivered && this.settledCount === 0) {
+        pendingQuestion ??= this.pendingResume?.checkpoint.pendingQuestion ?? null;
       }
       const context = this.checkpointContext;
       let captured: Awaited<ReturnType<typeof captureCheckpoint>>;
@@ -1110,24 +1106,28 @@ export class LocalRun implements CommandHost {
           sourceRunId: this.runId,
           repository: context.repository,
           baseSha: context.baseSha,
-          model:
-            context.model ??
-            snapshot.state.model ??
-            this.state.model ??
-            this.config.model ??
-            null,
+          model: context.model ?? this.state.model ?? this.config.model ?? null,
           thinkingLevel:
             context.thinkingLevel ??
-            snapshot.state.thinkingLevel ??
             this.state.thinkingLevel ??
             this.config.thinkingLevel ??
             null,
           executionMode: this.workflowCapabilities.executionMode,
-          sessionId: snapshot.state.sessionId ?? this.state.sessionId,
-          sessionFile: snapshot.state.sessionFile ?? this.state.sessionFile,
+          sessionId: piState.sessionId ?? this.state.sessionId,
+          sessionFile: piState.sessionFile ?? this.state.sessionFile,
           sessionDir: this.config.sessionDir,
-          messageCount: snapshot.messageCount,
-          sessionLeafId: leafId,
+          messageCount,
+          sessionLeafId: async (since) => {
+            if (messageCount && !since) {
+              throw new CheckpointError("Pi session entry cursor is unavailable", "CHECKPOINT_CORRUPT");
+            }
+            const entries = await this.session.getEntries(since);
+            // Pi reconstructs its leaf from the last persisted entry on startup.
+            if (entries.entries.length !== 0 || (entries.leafId ?? undefined) !== since) {
+              throw new CheckpointError("Pi session does not match the saved leaf", "CHECKPOINT_UNSAFE_BOUNDARY");
+            }
+            return entries.leafId ?? null;
+          },
           pendingQuestion,
           reason: reason.slice(0, 128),
           lineage: context.lineage,
@@ -1145,6 +1145,9 @@ export class LocalRun implements CommandHost {
           );
         }
         throw error;
+      }
+      if (this.getCheckpointUnsafeReasons(currentCommandId).length > 0) {
+        throw new RunCommandError("CHECKPOINT_UNSAFE_BOUNDARY", "Run left the safe boundary during capture");
       }
       try {
         await this.checkpointUploader(
@@ -1255,6 +1258,9 @@ export class LocalRun implements CommandHost {
     this.currentCommandId = command.commandId;
     if (mutatingLane) this.activeCommands.set(command.commandId, command.type);
     try {
+      if (mutatingLane && this.checkpointRequested) {
+        throw new RunCommandError("RUN_STOPPING", "Checkpoint is in progress");
+      }
       const data = await executeCommand(this, command, client);
       this.rememberOutcome(command.commandId, {
         commandType: command.type,

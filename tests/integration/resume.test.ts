@@ -281,6 +281,48 @@ async function sendCommand(
 }
 
 describe("Phase 4 safe-boundary checkpoint and cross-run resume", () => {
+  it.each([
+    { storage: "available", reason: "checkpoint_inactivity", status: "checkpointed" },
+    { storage: "disabled", reason: "inactivity_timeout", status: "failed" },
+    { storage: "failed insert", reason: "checkpoint_failed", status: "failed" },
+  ])("reports the live countdown and preserves idle work only after durable storage ($storage)", async ({ storage, reason, status }) => {
+    const harness = await createResumeHarness({
+      heartbeatIntervalMs: 1_000, ...(storage === "disabled" ? { artifactEncryptionKey: undefined } : {}),
+    });
+    cleanups.push(harness.cleanup);
+    if (storage === "failed insert") {
+      await harness.db.pool.query("ALTER TABLE checkpoint_artifacts ADD CONSTRAINT reject_artifact CHECK (false)");
+    }
+    const remote = createRemoteFixture(harness, {
+      cwd: harness.repoDir, sessionDir: join(harness.tempDir, "idle-sessions"),
+      artifactDir: join(harness.tempDir, "idle-artifacts"), argvLog: join(harness.tempDir, "idle-argv"),
+      githubRunId: 6088, ref: "main", sha: harness.baseSha, inactivityTimeoutMs: 5_000,
+    });
+    remote.runner.start();
+    await waitForCondition(() => !!remote.runner.currentRunId, 10_000, "runner registration");
+    const runId = remote.runner.currentRunId!;
+    const operator = await connectOperatorWithResume(harness, runId);
+    cleanups.push(() => operator.close());
+    await sendCommand(operator, "start-idle", "start");
+    await sendCommand(operator, "prompt-idle", "prompt", { message: "hello" });
+    await operator.waitFor((event) => event.type === "agent_settled");
+    const read = async (suffix = "") => (await fetchJson<{
+      run: { timer?: { reason: string; remainingMs: number }; status: string; checkpointStatus?: string };
+    }>(`${harness.server.url}/api/runs/${runId}${suffix}`, { headers: { Authorization: `Bearer ${DEV_OPERATOR_TOKEN}` } })).body.run;
+    const timer = storage === "disabled" ? "inactivity_timeout" : "checkpoint_inactivity";
+    await waitForCondition(async () => (await read()).timer?.reason === timer, 4_000, "live countdown");
+    const remaining = (await read("/snapshot")).timer!.remainingMs;
+    expect(remaining).toBeGreaterThan(0);
+    expect(remaining).toBeLessThanOrEqual(5_000);
+    const outcome = await operator.waitFor((event) => event.type === "run_finalized", 15_000);
+    expect(outcome.payload).toMatchObject({ status, reason });
+    expect((await remote.runner.stopped).exitCode).toBe(status === "checkpointed" ? 0 : 1);
+    const final = await read();
+    expect(final).toMatchObject({ checkpointStatus: status === "checkpointed" ? "available" : null, status });
+    expect(final.timer).toBeUndefined();
+    if (storage === "failed insert") expect(await harness.server.artifactStore!.usageBytes()).toBe(0);
+  }, 40_000);
+
   it("checkpoints an idle settled run, dispatches a resume workflow, restores Git/session, delivers the pending answer once, and keeps immutable lineage without repeated side effects", async () => {
     const harness = await createResumeHarness();
     cleanups.push(harness.cleanup);

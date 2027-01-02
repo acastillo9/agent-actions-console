@@ -176,6 +176,7 @@ export class RemoteRunner {
       reconnectBaseDelayMs: this.remoteConfig.reconnectBaseDelayMs,
       reconnectMaxDelayMs: this.remoteConfig.reconnectMaxDelayMs,
       initialHeartbeatIntervalMs: this.remoteConfig.heartbeatIntervalMs,
+      timerSnapshot: () => this.lifecycle?.timerSnapshot(),
       onRegistered: async (info) => {
         try {
           await this.handleRegistered(info);
@@ -363,6 +364,7 @@ export class RemoteRunner {
       run,
       artifactDir: this.remoteConfig.artifactDir,
       inactivityTimeoutMs: this.remoteConfig.inactivityTimeoutMs,
+      checkpointStorageAvailable: () => this.client.checkpointStorageAvailable,
       awaitingHumanTimeoutMs: this.remoteConfig.awaitingHumanTimeoutMs,
       deadlineMs: this.remoteConfig.deadlineMs,
       settleTimeoutMs: this.remoteConfig.settleTimeoutMs,
@@ -379,6 +381,9 @@ export class RemoteRunner {
     run.subscribe((event) => {
       this.outbox.enqueue(event);
       this.client.flushOutbox();
+      if (event.type === "run_state" || event.type === "checkpoint_restored") {
+        this.client.queueTimerUpdate();
+      }
     });
     lifecycle.start();
 
@@ -424,6 +429,7 @@ export class RemoteRunner {
   private handlePublicationUpdate(update: RunnerPublicationUpdate): void {
     this.publicationUpdate = update;
     this.lifecycle?.updatePublication(update);
+    this.client.queueTimerUpdate();
     if (
       update.action === "upload_bundle" &&
       update.requestId !== null &&

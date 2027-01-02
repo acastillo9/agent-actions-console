@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -11,8 +11,10 @@ import {
   CHECKPOINT_LIMITS,
   CheckpointSummarySchema,
   LIMITS,
+  MAX_RUN_TIMER_MS,
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
+  RUN_TIMER_HEADER,
   RunnerPublicationCandidateSubmissionSchema,
   SAFE_CHECKPOINT_ARTIFACT_NAME,
   THINKING_LEVELS,
@@ -876,8 +878,14 @@ export class ControlPlaneServer {
     const enrichedSync = this.enrichJiraSync(run.jiraSync);
     const detail = toRunDetail(run);
     const prFeedback = (await this.feedbackFor([detail], () => role, db))?.get(run.id);
+    const runner = this.registry.getRunner(run.id);
+    const timer = detail.runnerConnected && !run.endedAt && !run.cancelRequestedAt &&
+      runner?.connectionId === run.runnerConnectionId ? runner?.timer : undefined;
     return {
       ...detail,
+      ...(timer ? { timer: {
+        reason: timer.reason, remainingMs: Math.max(0, Math.min(MAX_RUN_TIMER_MS, timer.expiresAt - this.now())),
+      } } : {}),
       ...(prFeedback ? { prFeedback } : {}),
       ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
       orchestration,
@@ -1953,7 +1961,7 @@ export class ControlPlaneServer {
         }
         const decoded: Array<{ name: string; data: Buffer; bytes: number; sha256: string }> = [];
         const names = new Set<string>();
-        let totalBytes = 8;
+        let totalBytes = 0;
         for (const artifact of artifacts) {
           if (names.has(artifact.name)) {
             reply.code(400).send({ error: "CHECKPOINT_INVALID" });
@@ -2013,10 +2021,12 @@ export class ControlPlaneServer {
           reply.code(200).send({ checkpoint: existing.summary, idempotent: true });
           return;
         }
+        // A failed upload must only clean up its own files, even if a retry has succeeded.
+        const prefix = `checkpoints/${checkpointId}/${randomUUID()}`;
         const storedArtifacts: Array<{ name: string; bytes: number; sha256: string; storageKey: string }> = [];
         try {
           for (const artifact of decoded) {
-            const storageKey = `checkpoints/${checkpointId}/${artifact.name}.aac`;
+            const storageKey = `${prefix}/${artifact.name}.aac`;
             const stored = await this.artifactStore.put(storageKey, artifact.data);
             storedArtifacts.push({
               name: artifact.name,
@@ -2028,9 +2038,23 @@ export class ControlPlaneServer {
           const expiresAt = new Date(
             this.now() + this.config.runRetentionDays * 24 * 60 * 60 * 1000,
           ).toISOString();
-          await this.checkpoints.create(summary, storedArtifacts, expiresAt);
+          // Only expose an available checkpoint once its complete manifest is durable.
+          const saved = await withTransaction(this.pool, async (client) => {
+            const locked = await this.publications.repo.lockRun(client, run.id);
+            if (!locked?.active || locked.stopped) return false;
+            if (summary.reason === "checkpoint_inactivity" && await this.publications.repo.lockActiveByRunId(client, run.id)) {
+              return false;
+            }
+            await this.checkpoints.create(summary, storedArtifacts, expiresAt, client);
+            return true;
+          });
+          if (!saved) {
+            await this.artifactStore.deletePrefix(prefix).catch(() => undefined);
+            reply.code(409).send({ error: "CHECKPOINT_UNSAFE_BOUNDARY" });
+            return;
+          }
         } catch {
-          await this.artifactStore.deletePrefix(`checkpoints/${checkpointId}`).catch(() => undefined);
+          await this.artifactStore.deletePrefix(prefix).catch(() => undefined);
           reply.code(500).send({ error: "CHECKPOINT_STORE_FAILED" });
           return;
         }
@@ -2241,7 +2265,9 @@ export class ControlPlaneServer {
       },
       (socket: WebSocket, request: FastifyRequest) => {
         const req = request as AuthenticatedRequest;
-        this.runnerManager.handleConnection(socket, req.aacRunnerAuth ?? { kind: "dev-token" });
+        const runTimer = request.headers[RUN_TIMER_HEADER] === "1"
+          ? { checkpointStorage: this.artifactStore !== null } : undefined;
+        this.runnerManager.handleConnection(socket, req.aacRunnerAuth ?? { kind: "dev-token" }, runTimer);
       },
     );
   }

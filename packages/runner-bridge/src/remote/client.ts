@@ -2,6 +2,7 @@ import WebSocket, { type RawData } from "ws";
 import {
   PROTOCOL_VERSION,
   RELAY_LIMITS,
+  RUN_TIMER_HEADER,
   parseControlToRunnerFrame,
   type AcceptedFinalOutcome,
   type BrowserCommand,
@@ -12,6 +13,8 @@ import {
   type RelayErrorCode,
   type RunnerPublicationUpdate,
   type RunnerRegistration,
+  type RunTimer,
+  type RunTimerSupport,
   type SupervisionPolicy,
 } from "@agent-actions-console/protocol";
 import type { Outbox } from "./outbox.js";
@@ -60,6 +63,7 @@ export interface RemoteClientOptions {
   onCommand: (command: BrowserCommand) => void | Promise<void>;
   onPolicy?: (policy: RunnerPolicyUpdate) => void | Promise<void>;
   onPublication?: (publication: RunnerPublicationUpdate) => void | Promise<void>;
+  timerSnapshot?: () => RunTimer | undefined;
   onFatalError?: (error: RemoteClientFatalError) => void;
   onDisconnect?: () => void;
   onError?: (message: string) => void;
@@ -106,6 +110,8 @@ export class RemoteClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatIntervalMs: number;
+  private runTimer?: RunTimerSupport;
+  private timerUpdateQueued = false;
   private lastServerSeen = 0;
   private readonly sentAt = new Map<number, number>();
   private messageChain: Promise<void> = Promise.resolve();
@@ -126,6 +132,10 @@ export class RemoteClient {
 
   get isRegistered(): boolean {
     return this.registered;
+  }
+
+  get checkpointStorageAvailable(): boolean {
+    return this.runTimer?.checkpointStorage === true;
   }
 
   get currentRunId(): string | undefined {
@@ -388,7 +398,10 @@ export class RemoteClient {
       let ws: WebSocket;
       try {
         ws = new WebSocket(this.options.url, {
-          headers: { Authorization: `Bearer ${bearer}` },
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            ...(this.options.timerSnapshot ? { [RUN_TIMER_HEADER]: "1" } : {}),
+          },
           maxPayload: this.maxFrameBytes,
           handshakeTimeout: 10_000,
         });
@@ -530,6 +543,7 @@ export class RemoteClient {
         }
         this.reconnectAttempt = 0;
         this.heartbeatIntervalMs = Math.max(20, frame.heartbeatIntervalMs);
+        this.runTimer = frame.runTimer;
         this.startHeartbeat();
         this.options.outbox.resync(frame.lastPersistedSequence);
         const acked = this.options.outbox.lastAckedSequence;
@@ -549,6 +563,7 @@ export class RemoteClient {
         });
         this.everRegistered = true;
         this.flushOutbox();
+        this.queueTimerUpdate();
         return;
       }
       case "runner_event_ack": {
@@ -638,6 +653,22 @@ export class RemoteClient {
     }
   }
 
+  // Sample after all listeners have applied the state change, once per turn.
+  queueTimerUpdate(): void {
+    if (!this.runTimer || this.timerUpdateQueued || !this.registered) return;
+    this.timerUpdateQueued = true;
+    setImmediate(() => {
+      this.timerUpdateQueued = false;
+      this.sendHeartbeat();
+    });
+  }
+
+  private sendHeartbeat(): void {
+    if (!this.registered) return;
+    const timer = this.runTimer ? this.options.timerSnapshot?.() : undefined;
+    this.sendFrame({ protocolVersion: PROTOCOL_VERSION, type: "runner_heartbeat", timer });
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
@@ -652,7 +683,7 @@ export class RemoteClient {
         }
         return;
       }
-      this.sendFrame({ protocolVersion: PROTOCOL_VERSION, type: "runner_heartbeat" });
+      this.sendHeartbeat();
       this.flushOutbox();
     }, this.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();

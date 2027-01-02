@@ -13,6 +13,7 @@ import {
   type RelayErrorCode,
   type RunnerRegistration,
   type RunnerToControlFrame,
+  type RunTimerSupport,
 } from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import type { AuditRepository } from "../audit.js";
@@ -123,6 +124,7 @@ class RunnerRecord implements RunnerConnection {
   cleaned = false;
   invalidFrames = 0;
   lastSeenAt = Date.now();
+  timer?: RunnerConnection["timer"];
   isAlive = true;
   eventChain: Promise<void> = Promise.resolve();
   pendingEvents = 0;
@@ -132,7 +134,7 @@ class RunnerRecord implements RunnerConnection {
   finalReplayOnly = false;
   replayFinalSequence: number | null = null;
 
-  constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext) {
+  constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext, readonly runTimer?: RunTimerSupport) {
     this.connectionId = connectionId;
     this.socket = socket;
     this.auth = auth;
@@ -187,8 +189,8 @@ export class RunnerSocketManager {
     this.now = deps.now ?? Date.now;
   }
 
-  handleConnection(socket: WebSocket, auth: RunnerAuthContext = { kind: "dev-token" }): void {
-    const record = new RunnerRecord(randomUUID(), socket, auth);
+  handleConnection(socket: WebSocket, auth: RunnerAuthContext = { kind: "dev-token" }, runTimer?: RunTimerSupport): void {
+    const record = new RunnerRecord(randomUUID(), socket, auth, runTimer);
     this.records.add(record);
     this.deps.metrics.inc("runner_connections_total");
     this.deps.metrics.set("runner_connections_active", this.records.size);
@@ -351,6 +353,9 @@ export class RunnerSocketManager {
       case "runner_heartbeat": {
         record.isAlive = true;
         if (record.registered && record.runId) {
+          record.timer = record.runTimer && frame.timer
+            ? { reason: frame.timer.reason, expiresAt: this.now() + frame.timer.remainingMs }
+            : undefined;
           sendFrame(
             record.socket,
             {
@@ -390,6 +395,9 @@ export class RunnerSocketManager {
           return;
         }
         const event = this.deps.redactor.redactEvent(frame.event);
+        if (event.type === "run_state" || event.type === "agent_start" || event.type === "run_finalized") {
+          record.timer = undefined;
+        }
         record.pendingEvents += 1;
         this.updatePendingEventsGauge();
         record.eventChain = record.eventChain
@@ -1048,6 +1056,7 @@ export class RunnerSocketManager {
         runId: run.id,
         lastPersistedSequence: connected.latestSequence,
         heartbeatIntervalMs: config.heartbeatIntervalMs,
+        ...(record.runTimer ? { runTimer: record.runTimer } : {}),
         sessionToken: session.token,
         ...(resume !== undefined ? { resume } : {}),
         ...(publicationPolicy !== undefined ? { publicationPolicy } : {}),

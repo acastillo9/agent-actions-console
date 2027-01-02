@@ -94,7 +94,8 @@ export interface CheckpointCaptureInput {
   sessionFile: string | null;
   sessionDir: string;
   messageCount: number;
-  sessionLeafId: string | null;
+  /** A live capture asks Pi for the current leaf starting at the last saved entry. */
+  sessionLeafId: string | null | ((since?: string) => Promise<string | null>);
   pendingQuestion: string | null;
   reason: string;
   lineage: string[];
@@ -267,6 +268,35 @@ function parseStatus(statusRaw: string): { untracked: string[]; trackedDirty: bo
   return { untracked: [...new Set(untracked)].sort(), trackedDirty };
 }
 
+/** Validate the saved records and find a cursor for a bounded get_entries request. */
+function sessionCursor(data: Buffer, sessionId: string | null): string | undefined {
+  let header = false;
+  let lastEntryId: string | undefined;
+  for (const line of data.toString("utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new CheckpointError("Checkpoint session JSONL is malformed", "CHECKPOINT_CORRUPT");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new CheckpointError("Checkpoint session JSONL records must be objects", "CHECKPOINT_CORRUPT");
+    }
+    const entry = parsed as Record<string, unknown>;
+    if (!header || entry.type === "session") {
+      if (header || entry.type !== "session" || !sessionId || entry.id !== sessionId) {
+        throw new CheckpointError("Checkpoint session identity does not match", "CHECKPOINT_CORRUPT");
+      }
+      header = true;
+    } else if (typeof entry.id === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(entry.id)) {
+      lastEntryId = entry.id;
+    }
+  }
+  if (!header) throw new CheckpointError("Checkpoint session is empty", "CHECKPOINT_CORRUPT");
+  return lastEntryId;
+}
+
 export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<CapturedCheckpoint> {
   const limits: CheckpointCaptureLimits = { ...DEFAULT_CAPTURE_LIMITS, ...(input.limits ?? {}) };
   const checkpointId = input.checkpointId ?? randomUUID();
@@ -357,6 +387,9 @@ export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<
       throw new CheckpointError("Pi session file exceeds the checkpoint size limit", "CHECKPOINT_LIMIT");
     }
     const sessionData = readFileSync(sessionFileReal);
+    if (sessionData.byteLength > limits.maxSessionBytes) {
+      throw new CheckpointError("Pi session file exceeds the checkpoint size limit", "CHECKPOINT_LIMIT");
+    }
     if (sessionData.byteLength === 0) {
       throw new CheckpointError("Pi session file is empty", "CHECKPOINT_CORRUPT");
     }
@@ -364,19 +397,9 @@ export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<
     if (!/^[A-Za-z0-9._-]{1,512}$/.test(sessionFileName)) {
       throw new CheckpointError("Pi session filename is not safe for a checkpoint", "CHECKPOINT_FAILED");
     }
-    // Validate JSONL records are objects before storing the private session.
-    for (const line of sessionData.toString("utf8").split("\n")) {
-      if (line.trim().length === 0) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        throw new CheckpointError("Pi session JSONL is malformed", "CHECKPOINT_CORRUPT");
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        throw new CheckpointError("Pi session JSONL records must be objects", "CHECKPOINT_CORRUPT");
-      }
-    }
+    const lastEntryId = sessionCursor(sessionData, input.sessionId);
+    const sessionLeafId = typeof input.sessionLeafId === "function"
+      ? await input.sessionLeafId(lastEntryId) : input.sessionLeafId;
     addArtifact("session.jsonl", sessionData);
 
     // Committed local changes preserved as a Git bundle with the base prerequisite.
@@ -455,9 +478,6 @@ export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<
       throw new CheckpointError("Checkpoint artifacts exceed the total size limit", "CHECKPOINT_LIMIT");
     }
 
-    if (input.sessionId === null || input.sessionId.length === 0) {
-      throw new CheckpointError("Pi session id is unavailable for checkpoint", "CHECKPOINT_CORRUPT");
-    }
     const artifactRefs: CheckpointArtifactRef[] = artifacts
       .map((artifact) => ({
         name: artifact.name,
@@ -474,7 +494,7 @@ export async function captureCheckpoint(input: CheckpointCaptureInput): Promise<
       headSha,
       branch,
       sessionId: input.sessionId,
-      sessionLeafId: input.sessionLeafId,
+      sessionLeafId,
       sessionFileName,
       model: input.model,
       ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
@@ -520,6 +540,7 @@ export interface CheckpointRestoreInput {
 
 export interface CheckpointRestoreResult {
   sessionFile: string;
+  lastEntryId?: string;
   sessionFileName: string;
   sessionId: string | null;
   sessionLeafId: string | null;
@@ -615,6 +636,9 @@ function verifyRestoreCompatibility(input: CheckpointRestoreInput): void {
     const data = input.artifacts[artifact.name];
     if (data === undefined) {
       throw new CheckpointError(`Checkpoint artifact ${artifact.name} is missing`, "CHECKPOINT_CORRUPT");
+    }
+    if (data.byteLength > CHECKPOINT_LIMITS.maxArtifactBytes) {
+      throw new CheckpointError("Checkpoint artifact exceeds the size limit", "CHECKPOINT_LIMIT");
     }
     if (data.byteLength !== artifact.bytes || hashBytes(data) !== artifact.sha256) {
       throw new CheckpointError(`Checkpoint artifact ${artifact.name} failed verification`, "CHECKPOINT_CORRUPT");
@@ -805,19 +829,7 @@ export async function restoreCheckpoint(input: CheckpointRestoreInput): Promise<
     if (sessionData === undefined || expected.sessionFileName === null) {
       throw new CheckpointError("Checkpoint session artifact is missing", "CHECKPOINT_CORRUPT");
     }
-    // Validate session JSONL syntax before placing it in the session directory.
-    for (const line of sessionData.toString("utf8").split("\n")) {
-      if (line.trim().length === 0) continue;
-      let parsedLine: unknown;
-      try {
-        parsedLine = JSON.parse(line);
-      } catch {
-        throw new CheckpointError("Checkpoint session JSONL is malformed", "CHECKPOINT_CORRUPT");
-      }
-      if (typeof parsedLine !== "object" || parsedLine === null || Array.isArray(parsedLine)) {
-        throw new CheckpointError("Checkpoint session JSONL records must be objects", "CHECKPOINT_CORRUPT");
-      }
-    }
+    const lastEntryId = sessionCursor(sessionData, expected.sessionId);
     mkdirSync(input.sessionDir, { recursive: true, mode: 0o700 });
     const sessionPath = join(input.sessionDir, expected.sessionFileName);
     try {
@@ -833,6 +845,7 @@ export async function restoreCheckpoint(input: CheckpointRestoreInput): Promise<
     }
     return {
       sessionFile: sessionPath,
+      lastEntryId,
       sessionFileName: expected.sessionFileName,
       sessionId: expected.sessionId,
       sessionLeafId: expected.sessionLeafId,

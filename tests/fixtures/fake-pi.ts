@@ -69,8 +69,8 @@ function nextTimestamp(): number {
 
 const queue = { steering: [] as string[], followUp: [] as string[] };
 let streaming = false;
-let messageCount = 0;
 const completedMessages: Array<Record<string, unknown>> = [];
+const entryIds: string[] = [];
 
 const cliArgs = process.argv.slice(2);
 function argValue(flag: string): string | undefined {
@@ -106,9 +106,9 @@ if (requestedSessionFile !== undefined) {
       sessionId = parsed.id;
     } else if (parsed.type === "message" && typeof parsed.message === "object" && parsed.message !== null) {
       completedMessages.push(parsed.message as Record<string, unknown>);
+      entryIds.push(typeof parsed.id === "string" ? parsed.id : `entry-${entryIds.length}`);
     }
   }
-  messageCount = completedMessages.length;
 } else {
   writeFileSync(
     sessionFile,
@@ -118,10 +118,9 @@ if (requestedSessionFile !== undefined) {
 }
 function persistMessage(message: Record<string, unknown>): void {
   completedMessages.push(message);
-  appendFileSync(sessionFile, `${JSON.stringify({ type: "message", message })}\n`);
-}
-function currentLeafId(): string {
-  return `fake-leaf-${sessionId}-${completedMessages.length}`;
+  const id = `entry-${entryIds.length}`;
+  entryIds.push(id);
+  appendFileSync(sessionFile, `${JSON.stringify({ type: "message", id, message })}\n`);
 }
 
 interface ActiveRun {
@@ -158,7 +157,6 @@ function queueUpdate(): void {
 
 function emitUserMessage(text: string): void {
   const timestamp = nextTimestamp();
-  messageCount += 1;
   const message = { role: "user", content: text, timestamp };
   persistMessage(message);
   emit({
@@ -1326,7 +1324,7 @@ function handleCommand(command: JsonRecord): void {
         sessionFile,
         sessionId,
         autoCompactionEnabled: false,
-        messageCount,
+        messageCount: completedMessages.length,
         pendingMessageCount: queue.steering.length + queue.followUp.length,
       });
       return;
@@ -1335,16 +1333,22 @@ function handleCommand(command: JsonRecord): void {
       respond(id, "get_messages", true, { messages: completedMessages.slice(-500) });
       return;
 
-    case "get_entries":
+    case "get_entries": {
+      const index = typeof command.since === "string" ? entryIds.indexOf(command.since) : -1;
+      if (command.since !== undefined && index < 0) {
+        respond(id, "get_entries", false, undefined, "Entry not found");
+        return;
+      }
       respond(id, "get_entries", true, {
-        entries: completedMessages.map((message, index) => ({
+        entries: completedMessages.slice(index + 1).map((message, offset) => ({
           type: "message",
-          id: `entry-${index}`,
+          id: entryIds[index + 1 + offset],
           message,
         })),
-        leafId: currentLeafId(),
+        leafId: entryIds.at(-1) ?? null,
       });
       return;
+    }
 
     case "prompt": {
       const message = typeof command.message === "string" ? command.message : "";

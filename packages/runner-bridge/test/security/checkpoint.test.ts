@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -268,6 +269,12 @@ describe("safe-boundary checkpoint capture and restore", () => {
     await expect(
       captureCheckpoint(baseCaptureOptions(root, repoDir, baseSha, { sessionFile: null })),
     ).rejects.toBeInstanceOf(CheckpointError);
+
+    const oversized = baseCaptureOptions(root, repoDir, baseSha);
+    truncateSync(oversized.sessionFile, 16 * 1024 * 1024 + 1);
+    await expect(captureCheckpoint(oversized)).rejects.toMatchObject({ code: "CHECKPOINT_LIMIT" });
+    await expect(captureCheckpoint(baseCaptureOptions(root, repoDir, baseSha, { sessionId: "wrong" })))
+      .rejects.toMatchObject({ code: "CHECKPOINT_CORRUPT" });
 
     writeFileSync(join(repoDir, "notes.txt"), "restorable\n");
     const captured = await captureCheckpoint(baseCaptureOptions(root, repoDir, baseSha));

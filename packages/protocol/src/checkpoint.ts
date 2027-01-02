@@ -13,7 +13,9 @@ export const CHECKPOINT_LIMITS = {
   maxTotalBytes: 32 * 1024 * 1024,
   maxUntrackedFiles: 1_000,
   maxUntrackedFileBytes: 4 * 1024 * 1024,
-  maxSessionBytes: 8 * 1024 * 1024,
+  // Session files can span multiple RPC records. Keep the single-artifact and
+  // total checkpoint bounds even for long conversations.
+  maxSessionBytes: 16 * 1024 * 1024,
   maxUntrackedStoreBytes: 8 * 1024 * 1024,
   maxGitBundleBytes: 16 * 1024 * 1024,
   maxPatchBytes: 8 * 1024 * 1024,

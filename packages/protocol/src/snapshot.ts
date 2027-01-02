@@ -11,7 +11,7 @@ import {
   type JiraSyncRunSnapshot,
 } from "./jira.js";
 import { PublicationSnapshotSchema } from "./publication.js";
-import { CONTROL_RUN_STATUSES } from "./relay.js";
+import { CONTROL_RUN_STATUSES, RunTimerSchema } from "./relay.js";
 
 const issue = z.object({
   workItemId: z.string(), siteKey: z.string(), siteUrl: z.string(), issueId: z.string(),
@@ -54,6 +54,7 @@ export const RunSnapshotDetailSchema = z.object({
   model: z.string().nullable(),
   executionMode: z.string().nullable(),
   runnerConnected: z.boolean(),
+  timer: RunTimerSchema.optional(),
   createdAt: z.string(),
   startedAt: z.string().nullable(),
   endedAt: z.string().nullable(),
