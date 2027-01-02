@@ -1008,11 +1008,7 @@ export class FixedPublisher {
     );
   }
 
-  async findOrCreatePullRequest(
-    record: PublicationRequestRecord,
-    token: string,
-  ): Promise<{ pr: PublisherPullRequest; reused: boolean }> {
-    void token;
+  async findExistingPullRequest(record: PublicationRequestRecord): Promise<PublisherPullRequest | null> {
     const candidate = record.candidate;
     if (candidate === null) {
       throw publicationError("candidate_invalid", "Publication request has no approved candidate");
@@ -1036,8 +1032,20 @@ export class FixedPublisher {
     if (matching.length > 1) {
       throw publicationError("pr_conflict", "Multiple matching pull requests exist for the candidate branch");
     }
-    const found = matching[0];
-    if (found !== undefined) return { pr: found, reused: true };
+    return matching[0] ?? null;
+  }
+
+  async findOrCreatePullRequest(
+    record: PublicationRequestRecord,
+    onBeforeCreate: () => Promise<void>,
+  ): Promise<{ pr: PublisherPullRequest; reused: boolean }> {
+    const candidate = record.candidate;
+    if (candidate === null) {
+      throw publicationError("candidate_invalid", "Publication request has no approved candidate");
+    }
+    const { owner, name } = record.repository;
+    const found = await this.findExistingPullRequest(record);
+    if (found !== null) return { pr: found, reused: true };
 
     const template = buildPublicationPrTemplate({
       runId: record.runId,
@@ -1059,6 +1067,7 @@ export class FixedPublisher {
     const body = this.deps.redactor
       .redactText(template.body, PUBLICATION_LIMITS.maxPrBodyChars)
       .slice(0, PUBLICATION_LIMITS.maxPrBodyChars);
+    await onBeforeCreate();
     try {
       const created = await this.deps.github.createPullRequest(owner, name, {
         title,

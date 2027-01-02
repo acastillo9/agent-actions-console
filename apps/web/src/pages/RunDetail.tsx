@@ -334,10 +334,12 @@ export function RunDetail({
   const handleResume = useCallback(
     async (pendingAnswer?: string): Promise<void> => {
       if (!runRecord) return;
+      const sourcePolicy = runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy;
       const response = await dispatchRun(
         {
           repository: `${runRecord.repository.owner}/${runRecord.repository.name}`,
           resumeFromRunId: runRecord.id,
+          supervisionPolicy: sourcePolicy === "factory_pr_followup_v1" ? "factory_v1" : sourcePolicy,
           ...(pendingAnswer !== undefined ? { pendingAnswer } : {}),
         },
         newIdempotencyKey("ui-resume"),
@@ -528,6 +530,7 @@ export function RunDetail({
             <CheckpointCard
               checkpoint={runRecord.checkpoint}
               status={runRecord.checkpointStatus ?? null}
+              supervisionPolicy={runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy}
               canResume={canAdmin}
               onResume={handleResume}
             />

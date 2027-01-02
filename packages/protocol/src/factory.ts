@@ -520,6 +520,16 @@ export interface FactoryPolicyDerivationOptions {
   publication?: FactoryPublicationState;
 }
 
+/** A restored session never receives the automatic objective, even if the dispatch specified automatic. */
+export function factoryBootstrapEvidence(
+  record: Pick<RunOrchestrationSnapshot, "startMode" | "bootstrapState">,
+): Pick<FactoryPolicyDerivationOptions, "startMode" | "bootstrapSucceeded"> {
+  return {
+    startMode: record.bootstrapState === "skipped_resume" ? "manual" : record.startMode,
+    bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+  };
+}
+
 type VerificationCheck = Pick<WorkflowVerification, "command" | "suite" | "outcome" | "source">;
 
 /** Both the runner and control plane supply checks in execution order. */

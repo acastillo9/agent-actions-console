@@ -9,6 +9,7 @@ import {
   type CheckpointSummary,
   type ControlRunStatus,
   type FactoryState,
+  type FactoryVerificationState,
   type FinishOptionId,
   type PublicationSnapshot,
   type PrFeedbackSnapshot,
@@ -65,6 +66,7 @@ export interface RunSummary {
   bootstrapError?: string | null;
   factoryState?: FactoryState;
   factoryStateReason?: string | null;
+  verificationState?: FactoryVerificationState;
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
   jiraSync?: JiraSyncRunSnapshot;

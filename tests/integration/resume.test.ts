@@ -441,6 +441,8 @@ describe("Phase 4 safe-boundary checkpoint and cross-run resume", () => {
         objective: "Resume feature",
         model: "fake-model",
         execution_mode: "inline",
+        start_mode: "manual",
+        supervision_policy: "legacy",
         control_plane_run_id: pendingRunId,
         resume_from_run_id: run1Id,
       },

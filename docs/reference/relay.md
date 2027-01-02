@@ -70,7 +70,7 @@ Registration is rejected when:
 
 | Frame | Payload |
 |---|---|
-| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, reason). |
+| `runner_registered` | `runId`, `lastPersistedSequence`, `heartbeatIntervalMs`, optional `sessionToken`, optional `resume` descriptor, optional `publicationPolicy` (`hosted`, `publishAvailable`, `completionRequiresPublication`, `reason`, optional `resumeBaseRef`). |
 | `runner_event_ack` | Durable `sequence` acknowledged. Ordinary events carry no extra fields; a `run_finalized` acknowledgment also carries optional strictly validated, bounded `acceptedOutcome` (`runId`, `status`, `reason`, `summary`, `branch`, `commit`, `pullRequest`, `error`, `finishOption`, `publicationReceipt`, optional `messageCount`/`sessionId`). |
 | `runner_command` | Run-scoped validated browser `command`. |
 | `runner_policy` | Effective `supervisionPolicy`, `policyVersion`, nullable bounded `verificationException` record, and optional `publicationPolicy`. |
@@ -83,6 +83,9 @@ All relay frames carry `protocolVersion: 1` and are strict discriminated unions.
 it is delivered only to the bound resumed run. `publicationPolicy.hosted` is `true` only for
 `factory_v1` runs enrolled in hosted publication; legacy/manual runs receive `hosted: false` and
 keep their runner-configured (or default-disabled) opt-in finish behavior.
+For a publishable factory resume, `publicationPolicy.resumeBaseRef` is the original canonical
+`refs/heads/...` PR target. Registration `ref` and `sha` both remain the checkpoint base SHA.
+The runner uses the PR target only when capturing and rechecking a publication candidate.
 
 ## Persistence and acknowledgement order
 

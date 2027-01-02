@@ -62,9 +62,9 @@ export interface PublicationRequestRecord {
   updatedAt: string;
 }
 
-export interface PublicationClaim extends PublicationRequestRecord {
-  /** Lease for inspection only; it does not consume or grant a write attempt. */
-  readOnly: boolean;
+export interface PublicationClaim {
+  record: PublicationRequestRecord;
+  mode: "publish" | "read_only" | "inactive";
 }
 
 export interface PublicationArtifactRecord {
@@ -468,11 +468,12 @@ export class PublicationRepository {
 
   // Combined transactions always acquire runs → publication_requests → approvals.
   // A stopped runner is provisionally 'completed' while it waits for an approved update.
-  async lockRun(client: PoolClient, runId: string): Promise<{ active: boolean; stopped: boolean } | null> {
-    const { rows } = await client.query<{ active: boolean; stopped: boolean }>(
+  async lockRun(client: PoolClient, runId: string) {
+    const { rows } = await client.query<{ active: boolean; stopped: boolean; offline: boolean }>(
       `SELECT ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
               AND status NOT IN ('failed','cancelled','checkpointed') AS active,
-              status = 'completed' AS stopped
+              status = 'completed' AS stopped,
+              cancel_requested_at IS NULL AND status = 'failed' AND result->>'reason' = 'runner_unreachable' AS offline
        FROM runs WHERE id = $1 FOR UPDATE`,
       [runId],
     );
@@ -680,32 +681,35 @@ export class PublicationRepository {
       inProgressIds?: string[];
       states?: readonly PublicationState[];
     },
-    queryable: Queryable = this.pool,
+    client: PoolClient,
   ): Promise<PublicationClaim | null> {
     const states = options.states ?? ["uploading", "publishing", "pushed", "pr_created"];
     // Only the pre-push upload stage can start a child write. A crashed inspection
     // must remain claimable even if an older worker already exceeded the cap.
     // Read lineage without locking the run: this statement locks only the request.
-    const result = await queryable.query<PublicationRow & { read_only: boolean }>(
+    const result = await client.query<PublicationRow & { mode: PublicationClaim["mode"] }>(
       `WITH due AS (
-         SELECT p.id, r.parent_run_id IS NOT NULL AND
-                (p.status <> 'uploading' OR p.publisher_attempts >= $2) AS read_only
+         SELECT p.id, CASE
+           WHEN r.cancel_requested_at IS NOT NULL THEN 'inactive'
+           WHEN r.status = 'failed' AND r.result->>'reason' = 'runner_unreachable' THEN 'read_only'
+           WHEN r.ended_at IS NOT NULL OR r.result IS NOT NULL OR r.status IN ('failed','cancelled','checkpointed') THEN 'inactive'
+           WHEN p.publisher_attempts >= $2 OR (r.parent_run_id IS NOT NULL AND p.status <> 'uploading') THEN 'read_only'
+           ELSE 'publish' END AS mode
          FROM publication_requests p JOIN runs r ON r.id = p.run_id
          WHERE p.status = ANY($1::text[])
-           AND (p.publisher_attempts < $2 OR r.parent_run_id IS NOT NULL)
            AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= $3::timestamptz)
            AND p.id <> ALL($4::uuid[])
          ORDER BY p.updated_at, p.created_at, p.id
          LIMIT 1 FOR UPDATE OF p SKIP LOCKED
        )
        UPDATE publication_requests p SET lease_owner = $5, lease_expires_at = $6::timestamptz,
-         publisher_attempts = p.publisher_attempts + CASE WHEN due.read_only THEN 0 ELSE 1 END,
+         publisher_attempts = p.publisher_attempts + CASE WHEN due.mode = 'publish' THEN 1 ELSE 0 END,
          updated_at = now()
-       FROM due WHERE p.id = due.id RETURNING p.*, due.read_only`,
+       FROM due WHERE p.id = due.id RETURNING p.*, due.mode`,
       [[...states], options.maxAttempts, options.now, options.inProgressIds ?? [], owner, options.leaseExpiresAt],
     );
     const row = result.rows[0];
-    return row ? { ...mapRow(row), readOnly: row.read_only } : null;
+    return row ? { record: mapRow(row), mode: row.mode } : null;
   }
 
   async insertArtifact(

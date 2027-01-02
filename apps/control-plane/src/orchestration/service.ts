@@ -5,6 +5,7 @@ import {
   RELAY_LIMITS,
   deriveFactoryPolicyEvidenceFromProjection,
   evaluateFactoryPolicy,
+  factoryBootstrapEvidence,
   factoryGatesFromEvidence,
   missingFactoryPrerequisites,
   type BridgeEvent,
@@ -999,19 +1000,10 @@ export class OrchestrationService {
       supervisionPolicy: record.supervisionPolicy,
       requirePublicationForPushPr: true,
     });
-    const bootstrapGate: FactoryGateState["bootstrap"] =
-      record.startMode !== "automatic"
-        ? "not_required"
-        : record.bootstrapState === "prompt_accepted"
-          ? "satisfied"
-          : record.bootstrapState === "failed"
-            ? "failed"
-            : record.bootstrapState === "skipped_resume"
-              ? "skipped_resume"
-              : "pending";
     const gates: FactoryGateState = {
       ...factoryGatesFromEvidence(evidence, record.supervisionPolicy),
-      bootstrap: bootstrapGate,
+      ...(record.bootstrapState === "skipped_resume" ? { bootstrap: "skipped_resume" } : {}),
+      ...(record.bootstrapState === "failed" ? { bootstrap: "failed" } : {}),
     };
 
     let factoryState: FactoryState = "active";
@@ -1154,8 +1146,7 @@ async function durableFactoryEvidence(
   const approvals = followup ? (finish ? [finish] : []) : await repository.listApprovals(record.runId);
   const exception = await repository.findLatestVerificationException(record.runId);
   const evidence = deriveFactoryPolicyEvidenceFromProjection(projection, {
-    startMode: record.startMode,
-    bootstrapSucceeded: record.bootstrapState === "prompt_accepted",
+    ...factoryBootstrapEvidence(record),
     verificationException: exception !== null,
     durableApprovals: approvals,
   });

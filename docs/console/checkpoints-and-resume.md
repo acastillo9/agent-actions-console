@@ -96,8 +96,15 @@ deliver once after restore verification.
 
 The control plane creates a new pending run with `resumeFromRunId` (and optional `pendingAnswer`),
 then dispatches the fixed workflow with `control_plane_run_id`, `resume_from_run_id`, and
-`target_ref` set to the checkpoint's base SHA. The fresh runner registers, downloads the encrypted
-artifacts with its bound session, and waits for `start` before restoring.
+`target_ref` set to the checkpoint's base SHA. The fresh runner registers and waits for `start`
+before downloading and restoring the encrypted artifacts with its bound session.
+
+Select **Start run** when the new runner connects. The run keeps the source supervision policy
+and skips automatic bootstrap. For a factory run, obtain fresh design and plan approvals, report
+execution and review, rerun verification, and request a new finish decision. Check that the PR
+preview shows the original target branch and the checkpoint base commit. If the source used a
+tag or a raw commit without a known target branch, you can restore the work but hosted PR
+publication stays disabled.
 
 ### Restore sequence
 
@@ -109,9 +116,9 @@ artifacts with its bound session, and waits for `start` before restoring.
 3. **Verify session state.** Pi starts with the restored session file (`--session`). The runner
    verifies the session ID, leaf ID, file path, and message count through supported state/entries/
    messages RPC APIs before sending any prompt.
-4. **Emit `checkpoint_restored`.** The event records checkpoint/source run IDs, restored session and
+4. **Deliver the optional answer once.** Duplicate start or reconnect does not resend it.
+5. **Emit `checkpoint_restored`.** The event records checkpoint/source run IDs, restored session and
    leaf, message count, artifact count, and whether the pending answer was delivered.
-5. **Deliver the optional answer once.** Duplicate start or reconnect does not resend it.
 
 A live runner process cannot be resumed. The old run's history stays read-only, and its checkpoint
 metadata becomes `restored`. A failed restore finalizes the new run as `failed/resume_failed`.

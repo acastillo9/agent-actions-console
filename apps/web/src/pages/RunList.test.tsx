@@ -379,6 +379,27 @@ describe("RunList", () => {
     expect(unsafeItem.querySelectorAll("a")).toHaveLength(1);
   });
 
+  it("distinguishes failed checks from pending approvals and dialogs in Needs attention", async () => {
+    mocks.listRuns.mockResolvedValue([
+      makeRun({ supervisionPolicy: "factory_v1", factoryState: "waiting_for_human_input",
+        factoryStateReason: "workflow_incomplete: verification, finish", verificationState: "failed" }),
+      makeRun({ id: "approval", supervisionPolicy: "factory_v1", factoryState: "waiting_for_approval",
+        factoryStateReason: "approval_pending", verificationState: "failed" }),
+      makeRun({ id: "dialog", supervisionPolicy: "factory_v1", factoryState: "waiting_for_human_input",
+        factoryStateReason: "dialog_pending", verificationState: "failed" }),
+      makeRun({ id: "missing", supervisionPolicy: "factory_v1", factoryState: "waiting_for_human_input",
+        factoryStateReason: "workflow_incomplete: verification, finish", verificationState: "none" }),
+    ]);
+    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
+    await waitFor(() => expect(screen.getAllByTestId("run-item")).toHaveLength(4));
+    fireEvent.click(screen.getByTestId("status-filter-needs-attention"));
+    const labels = screen.getAllByTestId("run-item-factory").map((el) => el.textContent);
+    expect(labels).toEqual([
+      "factory: Blocked — verification failed", "factory: Waiting for approval",
+      "factory: Waiting for input", "factory: Blocked — workflow incomplete",
+    ]);
+  });
+
   it("computes 4 KPI cards with amber/danger alerts and toggles status filters when clicked", async () => {
     const activeRun = makeRun({
       id: "11111111-1111-4111-8111-111111111111",

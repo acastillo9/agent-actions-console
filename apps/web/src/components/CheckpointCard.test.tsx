@@ -83,7 +83,7 @@ describe("CheckpointCard", () => {
 
     const onResume = vi.fn(async () => undefined);
     const { container } = render(
-      <CheckpointCard checkpoint={checkpoint} canResume onResume={onResume} />,
+      <CheckpointCard checkpoint={checkpoint} status="available" canResume onResume={onResume} />,
     );
 
     const statusBadge = screen.getByTestId("checkpoint-status");
@@ -102,6 +102,15 @@ describe("CheckpointCard", () => {
     expect(container.querySelector("img")).toBeNull();
   });
 
+  it.each(["restored", "expired", "revoked", null])("prevents another resume for status %s", (status) => {
+    const onResume = vi.fn();
+    render(<CheckpointCard checkpoint={checkpoint} status={status} canResume onResume={onResume} />);
+    const button = screen.getByTestId("checkpoint-resume-button") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(onResume).not.toHaveBeenCalled();
+  });
+
   it("handles absent pending question, initial lineage, unknown repo, and trims whitespace-only answers", async () => {
     const onResume = vi.fn(async () => undefined);
     const { container } = render(
@@ -117,13 +126,13 @@ describe("CheckpointCard", () => {
             { name: "patch.diff", bytes: 64, sha256: "d".repeat(64) },
           ],
         }}
-        status="restored"
+        status="available"
         canResume
         onResume={onResume}
       />,
     );
 
-    expect(screen.getByTestId("checkpoint-status").textContent).toBe("restored");
+    expect(screen.getByTestId("checkpoint-status").textContent).toBe("available");
     expect(screen.getByTestId("checkpoint-lineage").textContent).toBe("initial run");
     expect(screen.getByTestId("checkpoint-artifacts").textContent).toContain("2 encrypted artifacts");
     expect(screen.queryByTestId("checkpoint-pending-question")).toBeNull();

@@ -528,14 +528,19 @@ export const PublicationPolicySchema = z
     completionRequiresPublication: z.boolean(),
     reason: z.string().max(500).nullable(),
     followup: PrFollowupTargetSchema.optional(),
+    resumeBaseRef: z.string().max(PUBLICATION_LIMITS.maxBaseRefChars)
+      .refine((ref) => normalizePublicationBaseRef(ref) === ref).optional(),
   })
-  .strict();
+  .strict()
+  .refine(({ followup, resumeBaseRef }) => !followup || !resumeBaseRef, "A resume cannot authorize a PR update");
 export interface PublicationPolicy {
   hosted: boolean;
   publishAvailable: boolean;
   completionRequiresPublication: boolean;
   reason: string | null;
   followup?: PrFollowupTarget;
+  /** Original PR target supplied by the host. Resume checkout stays pinned to the checkpoint SHA. */
+  resumeBaseRef?: string;
 }
 
 export const RUNNER_PUBLICATION_ACTIONS = ["none", "upload_bundle"] as const;
