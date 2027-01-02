@@ -10,6 +10,7 @@ export default defineConfig({
   use: {
     baseURL: "http://127.0.0.1:4317",
     trace: "retain-on-failure",
+    launchOptions: process.env.AAC_TEST_SYSTEM_CHROMIUM === "1" ? { executablePath: "/usr/bin/chromium" } : {},
   },
   webServer: [
     {

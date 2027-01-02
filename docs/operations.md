@@ -47,8 +47,10 @@ The owner decisions and threat model are in [threat-model.md](threat-model.md).
   multi-stage Node 22.23.1 slim Alpine runtime image `< 300 MB` with prod-only dependencies, and
   pinned Caddy 2.10.2-alpine proxy). Production also needs a GitHub OAuth/App configuration and
   GitHub Actions repository variables.
-- Playwright Chromium once for e2e:
+- Install Playwright Chromium once for browser tests with
   `pnpm --filter @agent-actions-console/web exec playwright install chromium`.
+  On Linux, set `AAC_TEST_SYSTEM_CHROMIUM=1` to run the docs and web tests with an existing
+  `/usr/bin/chromium` instead. Leave it unset for Playwright's default browser in CI.
 
 ## Install and automated gate
 
