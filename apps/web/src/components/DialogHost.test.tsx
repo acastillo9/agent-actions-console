@@ -23,6 +23,33 @@ function renderHost(dialogs: UiDialog[], onRespond = vi.fn(), connected = true) 
 }
 
 describe("DialogHost", () => {
+  it.each(["Update existing pull request", "Publish changes", "Push branch", "Approve PR update"])(
+    "blocks unbound %s while waiting for follow-up finish metadata", (label) => {
+      const onRespond = vi.fn();
+      const select = dialog({ method: "select", title: "Finish approval: choose", options: [label, "Keep branch (no push)"] });
+      render(<DialogHost connected followup dialogs={[select]} onRespond={onRespond} />);
+      fireEvent.click(screen.getByTestId("dialog-option-0"));
+      expect(onRespond).not.toHaveBeenCalled();
+      expect(screen.getByTestId("dialog-option-1").hasAttribute("disabled")).toBe(false);
+      fireEvent.click(screen.getByTestId("dialog-cancel"));
+      expect(onRespond).toHaveBeenCalledExactlyOnceWith("d1", { cancelled: true });
+    },
+  );
+
+  it("leaves non-finish follow-up select options unchanged", () => {
+    const onRespond = vi.fn();
+    render(<DialogHost connected followup dialogs={[dialog({ method: "select", title: "Topic", options: ["Push branch"] })]}
+      onRespond={onRespond} />);
+    fireEvent.click(screen.getByTestId("dialog-option-0"));
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith("d1", { value: "Push branch" });
+  });
+
+  it("leaves ordinary select options unchanged", () => {
+    const onRespond = renderHost([dialog({ method: "select", options: ["Publish changes"] })]);
+    fireEvent.click(screen.getByTestId("dialog-option-0"));
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith("d1", { value: "Publish changes" });
+  });
+
   it("renders select dialogs and returns the chosen option", () => {
     const onRespond = renderHost([
       dialog({ method: "select", title: "Pick", options: ["Alpha", "Beta"] }),

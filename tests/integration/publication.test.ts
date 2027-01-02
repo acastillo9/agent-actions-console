@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
@@ -17,17 +17,21 @@ import {
 } from "@agent-actions-console/control-plane";
 import {
   RemoteRunner,
+  buildWorkflowProjection,
+  capturePublicationCandidate,
+  createPublicationBundle,
   createBridgeConfig,
   createRemoteConfig,
 } from "@agent-actions-console/runner-bridge";
 import { createTestDatabase, type TestDatabase } from "../../apps/control-plane/test/db-helper.js";
-import { FakeGitHubServer } from "../fixtures/fake-github.js";
+import { FakeGitHubServer, sendGitHubFeedback } from "../fixtures/fake-github.js";
 import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/fixtures.js";
 import { DEV_OPERATOR_TOKEN, DEV_RUNNER_TOKEN, fetchJson, waitForCondition } from "./phase4-helpers.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const fakePi = join(ROOT, "tests/fixtures/fake-pi.ts");
 const targetRepo = join(ROOT, "tests/fixtures/target-repo");
+const feedbackSecret = "dedicated-iteration-test-secret-012345";
 const cleanups: Array<() => Promise<void> | void> = [];
 const gitEnv = {
   ...process.env,
@@ -61,7 +65,7 @@ interface PublicationIntegrationHarness {
   sessionDir: string;
 }
 
-async function createIntegrationHarness(): Promise<PublicationIntegrationHarness> {
+async function createIntegrationHarness(feedback = false): Promise<PublicationIntegrationHarness> {
   const db = await createTestDatabase();
   const tempDir = mkdtempSync(join(tmpdir(), "aac-pub-int-"));
   const dispatchKeys = generateTestRsaKeyPair("integration-dispatch-key");
@@ -113,6 +117,12 @@ async function createIntegrationHarness(): Promise<PublicationIntegrationHarness
       apiBaseUrl: github.url,
     },
     publishingEnabled: true,
+    ...(feedback ? {
+      githubFeedback: {
+        repositories: ["acme/target=42"], webhookSecret: feedbackSecret,
+        ciRepositories: ["acme/target=42"], ciAppId: 200,
+      },
+    } : {}),
     publisherConcurrency: 1,
     publisherLeaseMs: 500,
     publisherTimeoutMs: 60_000,
@@ -575,8 +585,8 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     expect(harness.github.pullCreateRequests).toHaveLength(1);
   }, 105_000);
 
-  it("publishes one verified PR after candidate-bound push_pr approval and finalizes with verified receipt", async () => {
-    const harness = await createIntegrationHarness();
+  it("publishes one verified PR and advances that PR only after independent approval of a child", async () => {
+    const harness = await createIntegrationHarness(true);
     const runId = await dispatchFactoryRun(harness, {
       objective: "factory:push",
       idempotencyKey: "publication-push-1",
@@ -669,6 +679,15 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     ]);
     expect(result.exitCode).toBe(0);
 
+    const persisted = (await harness.server.runs.findById(runId))!.result!;
+    expect(persisted.publicationReceipt).not.toHaveProperty("revision");
+    expect(persisted.artifacts.map(({ path }) => path).sort()).toEqual(["events.jsonl", "run-summary.json"]);
+    for (const artifact of persisted.artifacts) {
+      const data = readFileSync(join(harness.artifactDir, artifact.path));
+      expect(artifact.bytes).toBe(data.byteLength);
+      expect(artifact.sha256).toBe(createHash("sha256").update(data).digest("hex"));
+    }
+
     const detail = await fetchJson<{
       run: {
         status: string;
@@ -712,6 +731,90 @@ describe("secure hosted GitHub PR publication end-to-end", () => {
     const operatorText = JSON.stringify(operator.events);
     expect(operatorText).not.toContain("inst-token-");
     expect(operatorText).not.toContain("integration publication feature");
+
+    // Admit a fresh child, then drive its host-side handoff with new evidence.
+    const { server, targetDir } = harness;
+    const prior = (await server.publications.receiptForRun(runId))!;
+    // Fail one automatic attempt per head, on either side of the manual update.
+    // The second notification comes via Actions, not a replay of the first suite.
+    const feedback = server.feedbackService!;
+    await feedback.close();
+    const failRepair = async (event: "check_suite" | "workflow_run", headSha: string, suiteId: number) => {
+      const suite = { id: suiteId, head_sha: headSha, status: "completed", conclusion: "failure", app: { id: 200 } };
+      const workflow = { ...suite, id: 404, check_suite_id: suiteId };
+      const check = { ...suite, id: 405, name: "lint", output: { summary: `private-lint-output ${feedbackSecret}` } };
+      const { github, db } = harness;
+      github.setFeedbackResponse("acme", "target", `commits/${headSha}/check-runs`, { total_count: 1, check_runs: [check] });
+      github.setFeedbackResponse("acme", "target", `check-suites/${suiteId}`, suite);
+      github.setFeedbackResponse("acme", "target", "actions/runs/404", workflow);
+      const before = github.dispatchRequests.length;
+      expect((await sendGitHubFeedback(server.url, feedbackSecret, event, {
+        repository: { id: 42, full_name: "acme/target" }, sender: { id: 99 }, action: "completed",
+        [event]: event === "check_suite" ? suite : workflow,
+      })).status).toBe(202);
+      await feedback.tick();
+      expect(github.dispatchRequests).toHaveLength(before + 1);
+      const inputs = github.dispatchRequests.at(-1)!.inputs;
+      expect(inputs.target_ref).toBe(headSha);
+      expect(JSON.stringify([inputs, await server.audit.listRecent()])).not.toContain("private-lint-output");
+      const repairId = inputs.control_plane_run_id!;
+      const repair = await server.runs.findById(repairId);
+      expect(repair?.objective).toContain("private-lint-output");
+      expect(repair?.objective).not.toContain(feedbackSecret);
+      await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [repairId]);
+    };
+    await failRepair("check_suite", prior.headSha, 401);
+    const childId = await feedback.iterate(runId, {
+      type: "operator", id: "123", login: "initiator",
+    }, "publication-followup-1");
+    const { followup } = await server.publications.policyForRun(childId);
+    if (!followup) throw new Error("missing iteration target");
+    const timestamp = new Date().toISOString();
+    await harness.db.pool.query(
+      `UPDATE runs SET status='runner_connecting', latest_workflow_projection=$2 WHERE id=$1`,
+      [childId, {
+        ...buildWorkflowProjection([]),
+        phases: ["execution", "review"].map((phase) => ({ phase, status: "completed", summary: "done", source: "reported", updatedAt: timestamp })),
+        verifications: [{ id: "delta", command: "node --test", suite: null, outcome: "passed", evidence: "pass",
+          source: "observed", independentlyVerified: true, timestamp }],
+      }],
+    );
+    await server.orchestrationRepo.update(childId, { bootstrapState: "prompt_accepted" });
+    const child = (await server.runs.findById(childId))!;
+    writeFileSync(join(targetDir, "fix.txt"), "review fix\n");
+    git(targetDir, ["add", "fix.txt"]);
+    git(targetDir, ["commit", "-qm", "fix review feedback"]);
+    const candidate = await capturePublicationCandidate({
+      cwd: targetDir, runId: childId, repository: prior.repository, baseRef: prior.baseRef, baseSha: prior.baseSha, followup,
+    });
+    expect(candidate.diff.files.map(({ path }) => path)).toEqual(["fix.txt"]);
+    const { snapshot: request } = await server.publications.createCandidateForRun(child, { candidate, toolCallId: "fix" });
+    const selectedChoice = "Update existing pull request";
+    const approval = await server.orchestrationRepo.upsertApproval({
+      runId: childId, kind: "finish", outcome: "approved", approved: true, selectedChoice,
+      structuredApprovalId: "approval:fix", dialogRequestId: "finish-fix", toolCallId: "fix",
+      actorId: "456", actorType: "operator", actorRole: "approver", actorLogin: "reviewer",
+    });
+    await server.publications.handleApprovalDecision(childId, approval, {
+      protocolVersion: PROTOCOL_VERSION, commandId: nextCommandId(), type: "dialog_response", requestId: "finish-fix",
+      response: { value: selectedChoice }, publicationRequestId: request.requestId, candidateHash: request.candidateHash!,
+    });
+    const bundle = await createPublicationBundle({ cwd: targetDir, candidate });
+    await server.publications.storeBundle(child, request.requestId, {
+      candidate, bundle: { bytes: bundle.bytes, sha256: bundle.sha256, data: bundle.data.toString("base64") },
+    });
+    await server.publications.drain();
+    const updated = (await server.publications.receiptForRun(childId))!;
+    expect(updated.prNumber).toBe(prior.prNumber);
+    expect(updated).toMatchObject({ revision: 2, previousReceiptId: prior.receiptId, prUrl: prior.prUrl,
+      headSha: candidate.headSha, baseSha: prior.baseSha });
+    expect(await server.publications.receiptForRun(runId)).toEqual(prior);
+    expect(git(harness.bareRemote, ["rev-parse", `refs/heads/${prior.branch}`])).toBe(candidate.headSha);
+    await harness.db.pool.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [childId]);
+    await failRepair("workflow_run", updated.headSha, 402);
+    const budget = await harness.db.pool.query("SELECT ci_repair_rounds, ci_repair_heads FROM github_feedback_prs");
+    expect(budget.rows).toEqual([{ ci_repair_rounds: 2, ci_repair_heads: [prior.headSha, updated.headSha] }]);
+    expect(harness.github.pullCreateRequests).toHaveLength(1);
   }, 180_000);
 
   it("keep_branch completes without publication, and changed candidate after approval fails closed", async () => {

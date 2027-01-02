@@ -10,7 +10,7 @@ import {
   FACTORY_PUBLICATION_STATES,
   FACTORY_POLICY_VERSION,
   START_MODES,
-  SUPERVISION_POLICIES,
+  SupervisionPolicySchema,
   type BootstrapState,
   type FactoryApprovalRecord,
   type FactoryFinishState,
@@ -128,9 +128,7 @@ function mapOrchestrationRow(row: OrchestrationRow): OrchestrationRecord {
   return {
     runId: row.run_id,
     startMode: START_MODES.includes(row.start_mode) ? row.start_mode : "manual",
-    supervisionPolicy: SUPERVISION_POLICIES.includes(row.supervision_policy)
-      ? row.supervision_policy
-      : "legacy",
+    supervisionPolicy: SupervisionPolicySchema.parse(row.supervision_policy),
     policyVersion: row.policy_version,
     bootstrapState: BOOTSTRAP_STATES.includes(row.bootstrap_state)
       ? row.bootstrap_state
@@ -274,7 +272,7 @@ export class OrchestrationRepository {
               ? "pending"
               : "not_required";
     const factoryState: FactoryState =
-      supervisionPolicy !== "factory_v1"
+      supervisionPolicy === "legacy"
         ? "not_applicable"
         : bootstrapState === "failed"
           ? "failed"
@@ -284,7 +282,7 @@ export class OrchestrationRepository {
             ? "bootstrapping"
             : "active";
     const factoryStateReason: string | null =
-      supervisionPolicy !== "factory_v1"
+      supervisionPolicy === "legacy"
         ? null
         : bootstrapState === "failed"
           ? "bootstrap_failed"
@@ -386,10 +384,10 @@ export class OrchestrationRepository {
     return mapOrchestrationRow(row);
   }
 
-  async upsertApproval(
-    input: ApprovalUpsertInput,
+  async findMatchingApproval(
+    input: Pick<ApprovalUpsertInput, "runId" | "structuredApprovalId" | "dialogRequestId">,
     queryable: Queryable = this.pool,
-  ): Promise<FactoryApprovalRecord> {
+  ): Promise<FactoryApprovalRecord | null> {
     const match = await queryable.query<ApprovalRow>(
       `SELECT * FROM run_approval_records
        WHERE run_id = $1 AND (
@@ -399,23 +397,31 @@ export class OrchestrationRepository {
        ORDER BY created_at DESC LIMIT 1`,
       [input.runId, input.structuredApprovalId ?? null, input.dialogRequestId ?? null],
     );
-    const existing = match.rows[0];
+    const row = match.rows[0];
+    return row ? mapApprovalRow(row) : null;
+  }
+
+  async upsertApproval(
+    input: ApprovalUpsertInput,
+    queryable: Queryable = this.pool,
+  ): Promise<FactoryApprovalRecord> {
+    const existing = await this.findMatchingApproval(input, queryable);
     if (existing) {
       const incomingSystem = input.actorType === "system";
       const preserveExistingActor =
-        incomingSystem && existing.actor_login !== null && existing.actor_login.length > 0;
+        incomingSystem && existing.actorLogin !== null && existing.actorLogin.length > 0;
       const actorType = preserveExistingActor
-        ? existing.actor_type
-        : (input.actorType ?? existing.actor_type);
+        ? existing.actorType
+        : (input.actorType ?? existing.actorType);
       const actorId = preserveExistingActor
-        ? existing.actor_id
-        : (input.actorId ?? existing.actor_id);
+        ? existing.actorId
+        : (input.actorId ?? existing.actorId);
       const actorLogin = preserveExistingActor
-        ? existing.actor_login
-        : (input.actorLogin ?? existing.actor_login);
+        ? existing.actorLogin
+        : (input.actorLogin ?? existing.actorLogin);
       const actorRole = preserveExistingActor
-        ? existing.actor_role
-        : (input.actorRole ?? existing.actor_role);
+        ? existing.actorRole
+        : (input.actorRole ?? existing.actorRole);
       const result = await queryable.query<ApprovalRow>(
         `UPDATE run_approval_records SET
            kind = $2,
@@ -504,6 +510,20 @@ export class OrchestrationRepository {
     return mapApprovalRow(row);
   }
 
+  /** The latest finish, including negative outcomes, independent of the bounded UI history. */
+  async findLatestFinishApproval(
+    runId: string,
+    queryable: Queryable = this.pool,
+  ): Promise<FactoryApprovalRecord | null> {
+    const result = await queryable.query<ApprovalRow>(
+      `SELECT * FROM run_approval_records WHERE run_id = $1 AND kind = 'finish'
+       ORDER BY recorded_at DESC, created_at DESC, id DESC LIMIT 1`,
+      [runId],
+    );
+    const row = result.rows[0];
+    return row ? mapApprovalRow(row) : null;
+  }
+
   async listApprovals(
     runId: string,
     queryable: Queryable = this.pool,
@@ -519,11 +539,15 @@ export class OrchestrationRepository {
   async createVerificationException(
     input: VerificationExceptionInput,
     queryable: Queryable = this.pool,
-  ): Promise<FactoryVerificationException> {
+  ): Promise<FactoryVerificationException | null> {
+    // A cancellation or finalization can race the browser's confirmation.
     const result = await queryable.query<ExceptionRow>(
       `INSERT INTO run_verification_exceptions
          (id, run_id, reason, actor_type, actor_id, actor_login, actor_role, candidate_revision)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       SELECT $1, id, $3, $4, $5, $6, $7, $8 FROM runs
+       WHERE id = $2 AND ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
+         AND status NOT IN ('completed', 'cancelled', 'failed', 'checkpointed')
+       FOR UPDATE
        RETURNING *`,
       [
         randomUUID(),
@@ -537,8 +561,7 @@ export class OrchestrationRepository {
       ],
     );
     const row = result.rows[0];
-    if (!row) throw new Error("Verification exception insert returned no row");
-    return mapExceptionRow(row);
+    return row ? mapExceptionRow(row) : null;
   }
 
   async findLatestVerificationException(

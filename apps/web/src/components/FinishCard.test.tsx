@@ -385,6 +385,86 @@ describe("FinishCard", () => {
     );
   });
 
+  it("preserves a negative PR choice verbatim without a binding even when publication is blocked", () => {
+    const decline = "Decline PR update";
+    const approve = "Approve PR update";
+    const approval = { ...pendingFinishApproval("update"), choices: [
+      { label: approve, approved: true }, { label: decline, approved: false },
+    ] };
+    const dialog = makeDialog({ requestId: "update", method: "select", options: [approve, decline] });
+    const onRespondDialog = vi.fn();
+    render(<FinishCard followup connected projection={finishProjection({ approvals: [approval] })}
+      dialogs={[dialog]} onRespondDialog={onRespondDialog} onSendPrompt={vi.fn()} finishBlockedReason="Missing: review." />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: decline }));
+    expect(onRespondDialog).toHaveBeenCalledExactlyOnceWith("update", { value: decline });
+  });
+
+  it("binds a fresh same-PR update to its incremental candidate without sending a fallback prompt", () => {
+    const option = "Update existing pull request";
+    const approval = pendingFinishApproval("update");
+    const decline = "Decline PR update";
+    approval.choices = [{ label: option, approved: true }, { label: decline, approved: false }];
+    const projection = finishProjection({ approvals: [approval], finish: {
+      options: [{ id: "push_pr", label: "Push branch and create pull request", available: true }],
+    } });
+    const props = {
+      projection, connected: true, followup: true, canApproveUpdate: true, onRespondDialog: vi.fn(), onSendPrompt: vi.fn(),
+      dialogs: [makeDialog({ requestId: "update", method: "select", options: [option, decline] })],
+    };
+    const runId = "00000000-0000-4000-8000-000000000001";
+    const repository = { owner: "acme", name: "target", id: 42 };
+    const base = { branch: "feature/demo", baseRef: "refs/heads/main", baseSha: "a".repeat(40) };
+    const followup = { ...base, prNumber: 42, priorHeadSha: "b".repeat(40),
+      parentRunId: "00000000-0000-4000-8000-000000000002", publicationReceiptId: "00000000-0000-4000-8000-000000000003" };
+    const publication = {
+      requestId: "00000000-0000-4000-8000-000000000004", runId, repository, state: "awaiting_approval" as const,
+      publishable: true, issues: [], candidateHash: "d".repeat(64), idempotencyKey: "e".repeat(64),
+      approval: null, artifact: null, receipt: null, failure: null, externalRef: null,
+      createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+      candidate: { schemaVersion: 1 as const, runId, repository, ...base, headSha: "c".repeat(40),
+        cleanTree: true, protectedPaths: [], capturedAt: "2026-12-21T00:00:00.000Z",
+        diff: { files: [], fileCount: 0, additions: 0, deletions: 0, preview: "", previewTruncated: false } },
+    };
+    const { rerender } = render(<FinishCard {...props} publication={publication} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    const update = { ...publication, candidate: { ...publication.candidate, followup } };
+    rerender(<FinishCard {...props} publication={update} canApproveUpdate={false} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    for (const choices of [
+      [],
+      [...approval.choices, { label: option, approved: false }],
+      [...approval.choices, { label: option, approved: true }],
+    ]) {
+      const ambiguous = { ...projection, approvals: [{ ...approval, choices }] };
+      rerender(<FinishCard {...props} publication={update} projection={ambiguous} />);
+      expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+      fireEvent.click(screen.getByTestId("finish-choice-0"));
+    }
+    const generic = makeDialog({ requestId: "update", method: "select", options: ["Approve"] });
+    const genericApproval = { ...approval, choices: [{ label: "Approve", approved: true }] };
+    rerender(<FinishCard {...props} publication={update} dialogs={[generic]}
+      projection={{ ...projection, approvals: [genericApproval] }} />);
+    expect(screen.getByTestId("finish-choice-0").hasAttribute("disabled")).toBe(true);
+    const confirm = makeDialog({ requestId: "update", method: "confirm" });
+    rerender(<FinishCard {...props} publication={update} dialogs={[confirm]} />);
+    expect(screen.getByTestId("finish-confirm-approve").hasAttribute("disabled")).toBe(true);
+    const onDecline = vi.fn();
+    rerender(<FinishCard key="decline" {...props} publication={update} onRespondDialog={onDecline} />);
+    fireEvent.click(screen.getByRole("button", { name: decline }));
+    expect(onDecline).toHaveBeenCalledExactlyOnceWith("update", { value: decline });
+    rerender(<FinishCard key="approve" {...props} publication={update} />);
+    expect(screen.getByText(followup.priorHeadSha)).toBeTruthy();
+    expect(screen.getByText(/independent.*approver/i)).toBeTruthy();
+    expect(screen.queryByText(/create pull request/i)).toBeNull();
+    expect(props.onRespondDialog).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Update existing pull request · PR #42" }));
+    expect(props.onRespondDialog).toHaveBeenCalledExactlyOnceWith("update", { value: option }, {
+      publicationRequestId: publication.requestId, candidateHash: publication.candidateHash,
+    });
+    expect(props.onSendPrompt).not.toHaveBeenCalled();
+  });
+
   it("disables push_pr when the host candidate is missing, not publishable, or already decided", () => {
     const projection = finishProjection({
       approvals: [pendingFinishApproval("finish-publication")],

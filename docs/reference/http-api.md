@@ -189,6 +189,10 @@ state, durable approval records with actor role/correlation/revision, and any au
 verification exception), plus `jiraSync` sync visibility/verified evidence. Unknown runs return
 `404 RUN_NOT_FOUND`; unauthorized repository access returns `403`.
 
+For connected runs, detail and snapshot responses can include `run.timer` with a `reason` and
+`remainingMs` from the current [runner heartbeat](/reference/relay#runner-to-control-plane).
+It is omitted after finalization or disconnect. Reading these endpoints never extends a timer.
+
 ### `POST /api/runs/:id/jira-sync/retry`
 
 Admin-only for the run's repository. When Jira sync is configured, requeues only the latest
@@ -301,19 +305,22 @@ duplicate key with different inputs returns `409 IDEMPOTENCY_CONFLICT`. Other er
 
 ### `POST /api/runs/:id/verification-exception`
 
-Requires an approver or admin role on the run repository. Records an audited explicit authorized
-factory verification exception before finalization:
+Requires an approver or admin role on the run repository. Records an audited verification
+exception for the rest of a `factory_v1` run. Finish and publication approvals are separate.
 
 ```json
 { "reason": "Maintainer approved the known flaky check for this candidate." }
 ```
 
-`reason` is required, trimmed non-empty, at most 500 characters, and rejects NUL. Returns `{
+`reason` is required, trimmed non-empty, at most 500 characters, and rejects NUL. The host applies
+its standard redaction before storage. PR follow-up runs reject exceptions with `409
+FOLLOWUP_REQUIRES_VERIFICATION`. Returns `{
 "run": { ..., "orchestration": ... }, "exception": { ... } }` with `gates.verification:
 "exception"` and the exception's actor/revision metadata; it is visibly distinct from reported or
 observed passing tests and never rewrites verification reports. The runner receives a
 `runner_policy` update so lifecycle finalization uses the same policy. Terminal runs return `409
-RUN_ALREADY_FINISHED`; invalid bodies return `400 INVALID_REQUEST`.
+RUN_ALREADY_FINISHED`. Legacy runs, cancellation and a concurrent stop return `409
+VERIFICATION_EXCEPTION_UNAVAILABLE`. Invalid bodies return `400 INVALID_REQUEST`.
 
 ### `POST /api/runs/:id/cancel`
 

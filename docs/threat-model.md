@@ -176,7 +176,7 @@ flowchart LR
   permission-downscoped to `contents: write` + `pull_requests: write` only, requested per attempt
   and never logged/stored in DB plaintext/URLs/argv; Git HTTPS auth uses a temporary askpass script
   + child environment. The fixed publisher validates the stored encrypted committed bundle without
-  executing repository code/hooks (isolated config/home/empty hooks, fixed argv `shell:false`,
+  executing repository code/hooks (isolated config/home, empty hooks for initial publication, fixed argv `shell:false`,
   base fetched from configured remote, exact single feature ref, no force/tags/deletion/base push),
   creates/reuses one exact PR through fixed endpoints with a bounded redacted template, independently
   GETs and validates repository/state/base/head/number/HTTPS URL before persisting an immutable
@@ -193,6 +193,44 @@ flowchart LR
   only step receiving `PI_AUTH_JSON`. The host bridge consumes that secret for its proxy. There is
   no provider credential file on the checkout or in the agent environment. Only allowlist trusted
   targets. Changing the central workflow repository requires platform trust.
+
+### Verified PR feedback and updates (AAC-17)
+
+- **A webhook is not a grant.** Disabled unless explicitly configured. Verify a dedicated
+  HMAC-SHA256 over bounded raw JSON, deduplicate by delivery and source (including stable
+  comment/review IDs across changed deliveries), and persist identifiers, hashes and outcome,
+  not payloads. Never follow supplied URLs. The dispatch App uses a single-target GET-only reader
+  (`pull_requests`, `checks`, `actions`, `metadata` read), not Publisher credentials. Require a
+  retained current receipt and re-read the exact open, unmerged, non-fork PR on both repository
+  identities, PR number/URL, base and feature refs and verified head, including for manual requests.
+- **Identity and freshness.** Require the signed and live human author to match the sender, a
+  live leading mention and current write/maintain/admin permission. Reviews and inline comments
+  must match the commit; conversation comments cannot predate verification at GitHub second
+  precision. Reject ambiguous CI associations. Recheck run, suite, trusted App and latest failed
+  check on the pinned SHA before spending one of two automatic rounds. Polls cannot dispatch.
+  Manual iteration requires repository operator access, Origin/CSRF checks and idempotency;
+  no browser or external runner selects the internal policy or supplies an objective.
+- **Checkout is not session renewal.** Require a live one-time grant on first connection. After
+  expiry only a previously connected follow-up on the same bound workflow, run, attempt, target
+  and pinned ref/SHA can renew via fresh OIDC and the retained grant record. Renewal issues no
+  checkout credentials. A reclaimed `publishing` update never pushes again, even after a rewind.
+- **Untrusted text stays data.** Feedback reads have a 10-second deadline. Publisher API calls
+  use the shorter of 15 seconds and `PUBLISHER_TIMEOUT_MS`. Both limits include body consumption;
+  both clients refuse redirects and bound each decoded response to 2 MiB.
+  Require a complete latest-check page (up to 100); use at most three failing check excerpts,
+  three annotations each and ten entries per thread source. The bounded, best-effort redacted
+  objective (under 16,000 characters) goes to host bootstrap, not workflow inputs, telemetry,
+  audit or command-line arguments. It can appear in authorized run history. Neither redaction
+  nor quoting prevents prompt injection; keep the runner isolated and read-only toward GitHub.
+- **No implicit write authority.** Only an independent approver/admin can authorize the exact
+  changed candidate, once. Neither earlier approvals, CI, agent claims nor a checkpoint can
+  authorize a push. Require a strict descendant of the previous head and revalidate the original
+  base, encrypted delta, protected paths, PR and remote. Only the fixed publisher's image-baked
+  pre-push guard runs for an update, checking the single advertised old/new ref and object IDs;
+  a deletion or movement during negotiation must not recreate or overwrite the branch. A remote
+  write and the receipt transaction are not atomic: an unverified push may need investigation.
+  Missing prerequisites fail closed, never fall back to initial publication. No force, merge,
+  GitHub review approval, conflict automation or branch-protection changes.
 
 ### Boundary 3b — Jira Cloud intake (Plan 3)
 
@@ -371,7 +409,9 @@ flowchart LR
   dialogs must be answered or reach a non-approval timeout first, otherwise checkpoint fails closed.
   Capture uses bounded read-only Git commands, safe repo-relative paths (rejecting traversal,
   absolute paths, symlinks, `.git`), bounded untracked/committed/working/diff data, and bounded
-  session JSONL; oversized/invalid checkpoints fail explicitly rather than truncating silently.
+  session JSONL (16 MiB single file, 32 MiB total across artifacts). The 8 MiB RPC record limit
+  stays in force: the runner reads message count and leaf metadata without requesting an entire
+  transcript. Oversized or invalid checkpoints fail explicitly.
 - Resume restores Git first in a fresh workspace (base SHA must match; branch/untracked paths must
   not conflict; no reset/clean/stash/delete/overwrite), verifies repository identity, protocol/
   package versions, model/execution mode, artifact hashes/sizes, and session JSONL containment;
@@ -451,6 +491,11 @@ flowchart LR
   auto-approval on timeout). Deadline triggers stop-new-work -> safe-boundary checkpoint/finalization
   before GitHub termination; if no safe boundary can be reached, the run fails closed with an
   explicit reason. Always enforce live-job deadlines even though cross-run resume is supported.
+  Inactivity triggers a checkpoint only for settled or restored idle sessions with no work,
+  blocking dialog or active publication. Timer samples on the runner connection are display-only;
+  neither rendering nor polling triggers a command or resets a deadline. A verification exception
+  requires an explicit reason, repository authorization and audit. It never initiates a finish,
+  waives PR follow-up checks, or authorizes a push.
 - Single-node container deployment: control-plane and PostgreSQL volumes persist across restarts;
   the selected production ingress terminates public TLS at Cloudflare and routes through the
   loopback-only `console-ingress` Caddy to the internal control-plane port (reference direct-TLS

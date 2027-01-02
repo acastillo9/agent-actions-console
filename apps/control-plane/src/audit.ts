@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { withTransaction } from "./db/migrations.js";
+import type { FeedbackEvent } from "./github/webhook.js";
 import type { Redactor } from "./redaction.js";
 
 export interface AuditActor {
@@ -122,6 +123,21 @@ export class AuditRepository {
     } catch {
       // Audit failure is reported through metrics/health, never silently used to bypass auth.
     }
+  }
+
+  /** Project only correlation and outcome metadata; never spread a delivery or inspection into audit. */
+  async recordFeedbackOutcome(
+    actor: AuditActor,
+    delivery: FeedbackEvent,
+    runId: string | null,
+    outcome: "completed" | "failed" | "ignored" | "pending",
+    code: string,
+  ): Promise<void> {
+    await this.recordBestEffort({
+      actor, action: "github_feedback", runId, correlationId: delivery.deliveryId,
+      result: outcome === "failed" ? "failure" : outcome === "ignored" ? "denied" : "success",
+      details: { outcome, code, repositoryId: delivery.repositoryId, event: delivery.event },
+    });
   }
 
   async listRecent(limit: number = 100): Promise<AuditRecord[]> {

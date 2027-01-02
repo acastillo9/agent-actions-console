@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -11,8 +11,10 @@ import {
   CHECKPOINT_LIMITS,
   CheckpointSummarySchema,
   LIMITS,
+  MAX_RUN_TIMER_MS,
   PROTOCOL_VERSION,
   PUBLICATION_LIMITS,
+  RUN_TIMER_HEADER,
   RunnerPublicationCandidateSubmissionSchema,
   SAFE_CHECKPOINT_ARTIFACT_NAME,
   THINKING_LEVELS,
@@ -80,12 +82,17 @@ import {
   toRunSummary,
   type Queryable,
   type RunRecord,
+  type RunSummary,
 } from "./runs/repository.js";
 import { OrchestrationRepository } from "./orchestration/repository.js";
 import { OrchestrationService } from "./orchestration/service.js";
 import { PublicationService } from "./publication/service.js";
 import { PublicationError } from "./publication/errors.js";
 import type { JiraSyncRunSnapshot } from "@agent-actions-console/protocol";
+import { FeedbackClient } from "./github/client.js";
+import { FeedbackRepository } from "./github/repository.js";
+import { FeedbackService } from "./github/service.js";
+import { GITHUB_WEBHOOK_MAX_BYTES, GitHubWebhookError, parseGitHubWebhook } from "./github/webhook.js";
 import { JiraClient } from "./jira/client.js";
 import { JiraOutboxRepository } from "./jira/outbox.js";
 import { JiraRepository } from "./jira/repository.js";
@@ -162,6 +169,7 @@ export class ControlPlaneServer {
   readonly oidcVerifier?: GitHubOidcVerifier;
   readonly dispatchService: DispatchService;
   readonly checkoutGrants: CheckoutGrantService;
+  readonly feedbackService: FeedbackService | null;
   readonly jiraRepo: JiraRepository;
   readonly jiraOutbox: JiraOutboxRepository;
   readonly jiraService: JiraService | null;
@@ -282,6 +290,13 @@ export class ControlPlaneServer {
       onCancelRequested: (runId) => this.runnerManager.onCancelRequested(runId),
       now: this.now,
     });
+    this.feedbackService = this.config.githubFeedback ? new FeedbackService({
+      config: this.config.githubFeedback,
+      pool: this.pool,
+      client: new FeedbackClient(this.config, this.githubClient),
+      dispatch: this.dispatchService,
+      audit: this.audit,
+    }) : null;
     this.checkoutGrants = new CheckoutGrantService({
       config: this.config,
       pool: this.pool,
@@ -473,6 +488,7 @@ export class ControlPlaneServer {
     }, maintenanceInterval);
     this.maintenanceTimer.unref?.();
     void this.runMaintenance();
+    this.feedbackService?.start();
     this.jiraService?.start();
     this.jiraSyncService?.start();
 
@@ -493,6 +509,7 @@ export class ControlPlaneServer {
       }
       this.operatorManager.closeAll();
       this.runnerManager.closeAll();
+      await this.feedbackService?.close();
       await this.jiraService?.close().catch(() => undefined);
       await this.jiraSyncService?.close().catch(() => undefined);
       await this.publications.close().catch(() => undefined);
@@ -779,9 +796,7 @@ export class ControlPlaneServer {
   private async viewRepositoriesFor(
     actor: OperatorActor,
   ): Promise<Array<{ owner: string; name: string; id: number; role: Role }>> {
-    if (actor.type === "dev-token" && !this.config.production) {
-      return [];
-    }
+    if (actor.type === "dev-token" && !this.config.production && !this.config.githubFeedback) return [];
     const result: Array<{ owner: string; name: string; id: number; role: Role }> = [];
     for (const repo of this.config.allowedRepositories) {
       const role = await this.roleFor(actor, repo);
@@ -820,7 +835,26 @@ export class ControlPlaneServer {
     return { ...sync, mode: this.config.jira?.syncMode ?? "disabled" };
   }
 
-  private async viewableRun(request: FastifyRequest, reply: FastifyReply): Promise<RunRecord | null> {
+  private async feedbackFor(runs: RunSummary[], roleFor: (run: RunSummary) => Role | null, db: Queryable) {
+    const config = this.config.githubFeedback;
+    if (!config) return;
+    const eligible = runs.flatMap((run) => {
+      const matches = (repo: RunSummary["repository"]) => repo.id === run.repository.id &&
+        repo.owner === run.repository.owner && repo.name === run.repository.name;
+      if (!config.repositories.some(matches)) return [];
+      const role = roleFor(run);
+      if (!role) return [];
+      return [{
+        id: run.id,
+        ciRepairEnabled: config.ciRepositories.some(matches),
+        canIterate: isAuthorizedForAction(role, "iterate") && run.model !== null &&
+          this.config.allowedModels.includes(run.model) && (run.executionMode === "inline" || run.executionMode === "subagent"),
+      }];
+    });
+    return new FeedbackRepository(this.pool).snapshotsForRuns(eligible, db);
+  }
+
+  private async viewableRun(request: FastifyRequest, reply: FastifyReply) {
     const { id } = request.params as { id?: string };
     const run = id && UUID_PATTERN.test(id) ? await this.runs.findById(id) : null;
     if (!run) {
@@ -834,16 +868,25 @@ export class ControlPlaneServer {
       "view",
       run.id,
     );
-    return role ? run : null;
+    return role ? { run, role } : null;
   }
 
-  private async runDetail(run: RunRecord, db: Queryable = this.pool) {
+  private async runDetail(run: RunRecord, role: Role, db: Queryable = this.pool) {
     const checkpoint = await this.checkpoints.findLatestBySourceRun(run.id, db).catch(() => null);
     const orchestration = await this.orchestrationRepo.snapshot(run.id, db).catch(() => null);
     const publication = await this.publications.snapshotForRun(run.id, db);
     const enrichedSync = this.enrichJiraSync(run.jiraSync);
+    const detail = toRunDetail(run);
+    const prFeedback = (await this.feedbackFor([detail], () => role, db))?.get(run.id);
+    const runner = this.registry.getRunner(run.id);
+    const timer = detail.runnerConnected && !run.endedAt && !run.cancelRequestedAt &&
+      runner?.connectionId === run.runnerConnectionId ? runner?.timer : undefined;
     return {
-      ...toRunDetail(run),
+      ...detail,
+      ...(timer ? { timer: {
+        reason: timer.reason, remainingMs: Math.max(0, Math.min(MAX_RUN_TIMER_MS, timer.expiresAt - this.now())),
+      } } : {}),
+      ...(prFeedback ? { prFeedback } : {}),
       ...(enrichedSync !== undefined ? { jiraSync: enrichedSync } : {}),
       orchestration,
       publication,
@@ -1176,6 +1219,29 @@ export class ControlPlaneServer {
       return reply;
     });
 
+    this.app.register(async (instance) => {
+      instance.addContentTypeParser("application/json", { parseAs: "buffer", bodyLimit: GITHUB_WEBHOOK_MAX_BYTES },
+        (_request, body, done) => done(null, body));
+      instance.post("/api/integrations/github/webhook", { bodyLimit: GITHUB_WEBHOOK_MAX_BYTES }, async (request, reply) => {
+        if (!this.feedbackService || !this.config.githubFeedback) {
+          return reply.code(404).send({ error: "FEEDBACK_DISABLED" });
+        }
+        try {
+          if (!Buffer.isBuffer(request.body)) throw new GitHubWebhookError(415);
+          const event = parseGitHubWebhook(request.body, request.headers, this.config.githubFeedback);
+          const accepted = event && await this.feedbackService.enqueue(event);
+          await this.audit.recordBestEffort({
+            actor: { type: "github" }, action: "github_webhook", result: "success",
+            correlationId: event?.deliveryId ?? null, details: { queued: Boolean(accepted) },
+          });
+          return reply.code(202).send({ accepted: true });
+        } catch (error) {
+          await this.audit.recordBestEffort({ actor: { type: "github" }, action: "github_webhook", result: "denied" });
+          return reply.code(error instanceof GitHubWebhookError ? error.status : 500).send({ error: "WEBHOOK_REJECTED" });
+        }
+      });
+    });
+
     const jiraWebhookBodyLimit = this.config.jira?.maxWebhookBytes ?? 256 * 1024;
     this.app.register(async (instance) => {
       instance.addContentTypeParser(
@@ -1274,18 +1340,20 @@ export class ControlPlaneServer {
         }
         jiraFilter.jiraSiteKey = query.jiraSiteKey;
       }
-      const enrich = (runs: Awaited<ReturnType<RunsRepository["listSummaries"]>>) =>
-        runs.map((run) => {
-          const enriched = this.enrichJiraSync(run.jiraSync);
-          if (enriched === undefined) return run;
-          return { ...run, jiraSync: enriched };
+      const enrich = async (runs: RunSummary[], roleFor: (run: RunSummary) => Role | null) => {
+        const feedback = await this.feedbackFor(runs, roleFor, this.pool);
+        return runs.map((run) => {
+          const jiraSync = this.enrichJiraSync(run.jiraSync);
+          const prFeedback = feedback?.get(run.id);
+          return { ...run, ...(jiraSync ? { jiraSync } : {}), ...(prFeedback ? { prFeedback } : {}) };
         });
+      };
       const actor = this.actorOf(request);
       if (actor.type === "dev-token" && !this.config.production) {
         const runs = await this.runs.listSummaries(limit, jiraFilter);
-        return { runs: enrich(runs) };
+        return { runs: await enrich(runs, () => "admin") };
       }
-      let accessible;
+      let accessible: Array<{ owner: string; name: string; id: number; role: Role }>;
       try {
         accessible = await this.viewRepositoriesFor(actor);
       } catch (error) {
@@ -1299,13 +1367,16 @@ export class ControlPlaneServer {
         repositories: accessible.map((repo) => ({ owner: repo.owner, name: repo.name })),
         ...jiraFilter,
       });
-      return { runs: enrich(runs) };
+      const roleFor = ({ repository }: RunSummary) => accessible.find((repo) =>
+        repo.id === repository.id && repo.owner === repository.owner && repo.name === repository.name,
+      )?.role ?? null;
+      return { runs: await enrich(runs, roleFor) };
     });
 
     this.app.get("/api/runs/:id", { preHandler: requireOperator }, async (request, reply) => {
-      const run = await this.viewableRun(request, reply);
-      if (!run) return;
-      return { run: await this.runDetail(run) };
+      const authorized = await this.viewableRun(request, reply);
+      if (!authorized) return;
+      return { run: await this.runDetail(authorized.run, authorized.role) };
     });
 
     this.app.get("/api/runs/:id/snapshot", { preHandler: requireOperator }, async (request, reply) => {
@@ -1316,16 +1387,16 @@ export class ControlPlaneServer {
         // Don't hold a DB transaction across the external permission check.
         const snapshot = await withTransaction(this.pool, async (client) => {
           await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-          const run = await this.runs.findById(authorized.id, client);
+          const run = await this.runs.findById(authorized.run.id, client);
           if (
             !run ||
-            run.repositoryId !== authorized.repositoryId ||
-            run.repositoryOwner !== authorized.repositoryOwner ||
-            run.repositoryName !== authorized.repositoryName
+            run.repositoryId !== authorized.run.repositoryId ||
+            run.repositoryOwner !== authorized.run.repositoryOwner ||
+            run.repositoryName !== authorized.run.repositoryName
           ) {
             return null;
           }
-          const detail = await this.runDetail(run, client);
+          const detail = await this.runDetail(run, authorized.role, client);
           const state = await reduceRunSnapshot(client, run.id, run.latestSequence);
           return { run: detail, state, atSequence: run.latestSequence };
         });
@@ -1341,8 +1412,9 @@ export class ControlPlaneServer {
       "/api/runs/:id/events",
       { preHandler: requireOperator },
       async (request, reply) => {
-        const run = await this.viewableRun(request, reply);
-        if (!run) return;
+        const authorized = await this.viewableRun(request, reply);
+        if (!authorized) return;
+        const { run } = authorized;
         const id = run.id;
         const query = request.query as { after?: unknown; limit?: unknown };
         let after = 0;
@@ -1454,10 +1526,6 @@ export class ControlPlaneServer {
           reply.code(404).send({ error: "RUN_NOT_FOUND" });
           return;
         }
-        if (run.endedAt !== null || run.result !== null) {
-          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
-          return;
-        }
         const role = await this.requireRole(
           request,
           reply,
@@ -1466,6 +1534,10 @@ export class ControlPlaneServer {
           run.id,
         );
         if (role === null) return;
+        if (run.endedAt !== null || run.result !== null) {
+          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
+          return;
+        }
         const body = request.body as { reason?: unknown } | null | undefined;
         if (
           typeof body !== "object" ||
@@ -1486,6 +1558,18 @@ export class ControlPlaneServer {
           actorLogin: actor.login,
           actorRole: role,
         });
+        if ("error" in result) {
+          await this.audit.recordBestEffort({
+            actor: { type: actor.type, id: actor.userId, login: actor.login },
+            runId: run.id,
+            action: "verification_exception",
+            target: run.id,
+            result: "denied",
+            details: { reason: result.error.toLowerCase(), role },
+          });
+          reply.code(409).send(result);
+          return;
+        }
         await this.audit.recordBestEffort({
           actor: { type: actor.type, id: actor.userId, login: actor.login },
           runId: run.id,
@@ -1504,6 +1588,34 @@ export class ControlPlaneServer {
         };
       },
     );
+
+    this.app.post("/api/runs/:id/iterate", { preHandler: requireOperator }, async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const run = UUID_PATTERN.test(id) ? await this.runs.findById(id) : null;
+      if (!run) return reply.code(404).send({ error: "RUN_NOT_FOUND" });
+      const repository = { owner: run.repositoryOwner, name: run.repositoryName, id: run.repositoryId };
+      if (!await this.requireRole(request, reply, repository, "iterate", run.id)) return;
+      const { type, userId, login } = this.actorOf(request);
+      const audit = { actor: { type, id: userId, login }, runId: run.id, action: "run_iterate" };
+      try {
+        if (!this.feedbackService || !this.config.githubFeedback?.repositories.some((repo) =>
+          repo.id === repository.id && repo.owner === repository.owner && repo.name === repository.name)) {
+          throw new DispatchError(404, "FEEDBACK_DISABLED", "Iteration unavailable");
+        }
+        const key = request.headers["idempotency-key"];
+        if (typeof key !== "string" || !z.object({}).strict().optional().safeParse(request.body).success ||
+            !z.object({}).strict().safeParse(request.query).success) {
+          throw new DispatchError(400, "INVALID_REQUEST", "Provide only an Idempotency-Key header");
+        }
+        const runId = await this.feedbackService.iterate(run.id, audit.actor, key);
+        await this.audit.recordBestEffort({ ...audit, result: "success", target: runId });
+        return reply.code(202).send({ runId });
+      } catch (error) {
+        const code = error instanceof DispatchError ? error.code : "INTERNAL_ERROR";
+        await this.audit.recordBestEffort({ ...audit, result: "denied", details: { code } });
+        this.handleDispatchError(reply, error);
+      }
+    });
 
     this.app.post(
       "/api/runs/:id/cancel",
@@ -1849,7 +1961,7 @@ export class ControlPlaneServer {
         }
         const decoded: Array<{ name: string; data: Buffer; bytes: number; sha256: string }> = [];
         const names = new Set<string>();
-        let totalBytes = 8;
+        let totalBytes = 0;
         for (const artifact of artifacts) {
           if (names.has(artifact.name)) {
             reply.code(400).send({ error: "CHECKPOINT_INVALID" });
@@ -1909,10 +2021,12 @@ export class ControlPlaneServer {
           reply.code(200).send({ checkpoint: existing.summary, idempotent: true });
           return;
         }
+        // A failed upload must only clean up its own files, even if a retry has succeeded.
+        const prefix = `checkpoints/${checkpointId}/${randomUUID()}`;
         const storedArtifacts: Array<{ name: string; bytes: number; sha256: string; storageKey: string }> = [];
         try {
           for (const artifact of decoded) {
-            const storageKey = `checkpoints/${checkpointId}/${artifact.name}.aac`;
+            const storageKey = `${prefix}/${artifact.name}.aac`;
             const stored = await this.artifactStore.put(storageKey, artifact.data);
             storedArtifacts.push({
               name: artifact.name,
@@ -1924,9 +2038,23 @@ export class ControlPlaneServer {
           const expiresAt = new Date(
             this.now() + this.config.runRetentionDays * 24 * 60 * 60 * 1000,
           ).toISOString();
-          await this.checkpoints.create(summary, storedArtifacts, expiresAt);
+          // Only expose an available checkpoint once its complete manifest is durable.
+          const saved = await withTransaction(this.pool, async (client) => {
+            const locked = await this.publications.repo.lockRun(client, run.id);
+            if (!locked?.active || locked.stopped) return false;
+            if (summary.reason === "checkpoint_inactivity" && await this.publications.repo.lockActiveByRunId(client, run.id)) {
+              return false;
+            }
+            await this.checkpoints.create(summary, storedArtifacts, expiresAt, client);
+            return true;
+          });
+          if (!saved) {
+            await this.artifactStore.deletePrefix(prefix).catch(() => undefined);
+            reply.code(409).send({ error: "CHECKPOINT_UNSAFE_BOUNDARY" });
+            return;
+          }
         } catch {
-          await this.artifactStore.deletePrefix(`checkpoints/${checkpointId}`).catch(() => undefined);
+          await this.artifactStore.deletePrefix(prefix).catch(() => undefined);
           reply.code(500).send({ error: "CHECKPOINT_STORE_FAILED" });
           return;
         }
@@ -2137,7 +2265,9 @@ export class ControlPlaneServer {
       },
       (socket: WebSocket, request: FastifyRequest) => {
         const req = request as AuthenticatedRequest;
-        this.runnerManager.handleConnection(socket, req.aacRunnerAuth ?? { kind: "dev-token" });
+        const runTimer = request.headers[RUN_TIMER_HEADER] === "1"
+          ? { checkpointStorage: this.artifactStore !== null } : undefined;
+        this.runnerManager.handleConnection(socket, req.aacRunnerAuth ?? { kind: "dev-token" }, runTimer);
       },
     );
   }

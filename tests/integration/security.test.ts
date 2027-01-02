@@ -587,6 +587,78 @@ describe("Phase 4 production operator auth, roles, and action authorization", ()
 });
 
 describe("Phase 4 GitHub OIDC runner identity, replay, takeover, reconnect, and revocation", () => {
+  it("requires live initial checkout but renews only the original follow-up attempt after one hour", async () => {
+    let now = Date.now();
+    const repository = { owner: "acastillo9", name: "other", id: 67890 };
+    const h = await createProductionHarness({ now: () => now, configOverrides: {
+      runnerOfflineTimeoutMs: 7_200_000, publishingEnabled: true,
+      githubPublisher: { appId: "54321", privateKeyPem: generateTestRsaKeyPair().privateKeyPem },
+      githubFeedback: { repositories: [repository], webhookSecret: randomBytes(32).toString("hex") },
+    } });
+    cleanups.push(h.cleanup);
+    const parent = await h.server.runs.create({ id: randomUUID(), repository, ref: "main", sha: "a".repeat(40) });
+    const base = {
+      repository, runId: parent.id, branch: "feature/demo", baseRef: "refs/heads/main", baseSha: parent.sha,
+      headSha: "c".repeat(40), candidateHash: "a".repeat(64), idempotencyKey: "b".repeat(64),
+    };
+    const request = await h.server.publications.repo.create({ ...base, state: "verified", publishable: true });
+    const receipt = await h.server.publications.repo.insertReceipt({
+      ...base, prNumber: 7, prUrl: "https://github.com/acastillo9/other/pull/7", requestId: request.id,
+      verifiedAt: new Date(now).toISOString(),
+    });
+    await h.db.pool.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [parent.id]);
+    const child = await h.server.runs.create({
+      id: randomUUID(), repository, ref: receipt.headSha, sha: receipt.headSha, model: "kimi-k3.1-pro",
+      executionMode: "inline", objective: "host objective", dispatchRequestId: randomUUID(), dispatchState: "dispatched",
+      githubRunId: 1000, githubRunAttempt: 1, workflowRef: "refs/heads/main", workflowSha: "b".repeat(40),
+      workflowRepository: { owner: "acastillo9", name: "demo", id: 12345 }, checkoutBindingHash: "d".repeat(64),
+    });
+    await h.db.pool.query(
+      `UPDATE runs SET parent_run_id=$2, publication_receipt_id=$3, feedback_trigger='manual',
+        feedback_source_key='manual-1', feedback_actor_id='123' WHERE id=$1`, [child.id, parent.id, receipt.receiptId],
+    );
+    await h.server.orchestrationRepo.ensure(child.id, { startMode: "automatic", supervisionPolicy: "factory_pr_followup_v1" });
+    const grant = randomUUID();
+    await h.db.pool.query(
+      `INSERT INTO runner_checkout_grants (id,run_id,workflow_repository_id,github_run_id,github_run_attempt,
+         repository_owner,repository_name,repository_id,ref,expires_at)
+       VALUES ($1,$2,12345,1000,1,'acastillo9','other',67890,$3,$4)`,
+      [grant, child.id, child.ref, new Date(now - 1_000)],
+    );
+    const connect = async (attempt = 1, workflowSha = "b".repeat(40)) => {
+      const seconds = Math.floor(now / 1000);
+      const token = h.oidcToken({ attempt, workflowSha, overrides: { iat: seconds, nbf: seconds, exp: seconds + 300 } });
+      const socket = await h.connectRunnerSocket(token);
+      const frame = await socket.register(h.registration({
+        repository, controlPlaneRunId: child.id, githubRunAttempt: attempt, workflowSha,
+        ref: child.ref, sha: child.sha, model: "kimi-k3.1-pro", executionMode: "inline",
+        startMode: "automatic", supervisionPolicy: "factory_v1",
+      }));
+      await socket.close();
+      if (frame.type === "runner_registered") {
+        await waitForCondition(async () => (await h.server.runs.findById(child.id))?.runnerConnectionId === null);
+      }
+      return frame;
+    };
+    expect((await connect()).type).toBe("runner_error");
+    await h.db.pool.query("UPDATE runner_checkout_grants SET expires_at=$2 WHERE id=$1", [grant, new Date(now + 3_600_000)]);
+    const initial = await connect();
+    expect(initial.type).toBe("runner_registered");
+    now += 3_700_000;
+    expect((await connect(2)).type).toBe("runner_error");
+    expect((await connect(1, "e".repeat(40))).type).toBe("runner_error");
+    const renewed = await connect();
+    expect(renewed).toMatchObject({ type: "runner_registered", runId: child.id });
+    if (initial.type === "runner_registered" && renewed.type === "runner_registered") {
+      expect(renewed.sessionToken).toBeTruthy();
+      expect(renewed.sessionToken).not.toBe(initial.sessionToken);
+      expect(await h.server.runnerSessions.findValidByToken(initial.sessionToken!, now)).toBeNull();
+      expect(await h.server.runnerSessions.findValidByToken(renewed.sessionToken!, now)).toMatchObject({ runId: child.id });
+    }
+    expect((await h.db.pool.query("DELETE FROM runner_checkout_grants RETURNING id")).rows).toEqual([{ id: grant }]);
+    expect((await connect()).type).toBe("runner_error");
+  });
+
   it("rejects claim substitutions and replay, prevents attempt/run takeover, supports session reconnect, and revokes on finalization without leaking tokens", async () => {
     const harness = await createProductionHarness();
     cleanups.push(harness.cleanup);

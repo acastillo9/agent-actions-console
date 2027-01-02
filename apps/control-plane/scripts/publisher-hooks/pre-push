@@ -1,0 +1,12 @@
+#!/bin/sh
+# Git supplies local ref, local oid, remote ref and advertised remote oid.
+# The fixed publisher sets the single permitted line, never the checkout.
+set -eu
+reject() {
+  echo AAC_UNEXPECTED_REF >&2
+  exit 1
+}
+IFS= read -r update || reject
+[ "$update" = "${AAC_EXPECTED_PUSH:?}" ] || reject
+extra=''
+if IFS= read -r extra || [ -n "$extra" ]; then reject; fi

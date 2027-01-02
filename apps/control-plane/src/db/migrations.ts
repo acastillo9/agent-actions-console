@@ -1133,6 +1133,170 @@ export const MIGRATIONS: Migration[] = [
         EXECUTE FUNCTION cache_workflow_projection();
     `,
   },
+  {
+    id: 11,
+    name: "verified_pr_feedback",
+    sql: `
+      ALTER TABLE run_orchestration
+        DROP CONSTRAINT run_orchestration_supervision_policy_check,
+        ADD CHECK (supervision_policy IN ('legacy','factory_v1','factory_pr_followup_v1'));
+
+      -- Keep historical IDs after independent run retention. A missing predecessor
+      -- must remain distinguishable from a first publication, never SET NULL.
+      ALTER TABLE publication_receipts
+        DROP CONSTRAINT publication_receipts_repository_id_pr_number_key,
+        ADD COLUMN revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+        ADD COLUMN previous_receipt_id uuid UNIQUE,
+        ADD UNIQUE (repository_id, pr_number, revision),
+        ADD CHECK ((revision = 1) = (previous_receipt_id IS NULL)),
+        ADD CHECK (previous_receipt_id <> id);
+      ALTER TABLE runs
+        ADD COLUMN parent_run_id uuid,
+        ADD COLUMN publication_receipt_id uuid,
+        ADD COLUMN feedback_resume_receipt_id uuid,
+        ADD COLUMN feedback_trigger text CHECK (feedback_trigger IN ('manual','mention','ci')),
+        ADD COLUMN feedback_actor_id varchar(128) CHECK (feedback_actor_id <> ''),
+        ADD COLUMN feedback_source_key varchar(256) CHECK (feedback_source_key <> ''),
+        ADD CHECK (num_nonnulls(parent_run_id, publication_receipt_id, feedback_trigger,
+                               feedback_actor_id, feedback_source_key) IN (0, 5)),
+        ADD CHECK (parent_run_id <> id),
+        ADD CHECK (parent_run_id IS NULL OR (resume_from_run_id IS NULL AND resume_from_checkpoint_id IS NULL));
+      CREATE UNIQUE INDEX runs_feedback_source_idx ON runs (repository_id, feedback_source_key)
+        WHERE feedback_source_key IS NOT NULL;
+      CREATE INDEX runs_feedback_receipt_idx ON runs (publication_receipt_id)
+        WHERE publication_receipt_id IS NOT NULL;
+      CREATE INDEX runs_feedback_resume_idx ON runs (feedback_resume_receipt_id)
+        WHERE feedback_resume_receipt_id IS NOT NULL;
+      CREATE UNIQUE INDEX runs_one_active_feedback_resume_idx ON runs (resume_from_checkpoint_id)
+        WHERE feedback_resume_receipt_id IS NOT NULL AND ended_at IS NULL
+          AND status NOT IN ('completed','failed','cancelled','checkpointed');
+      CREATE INDEX runs_resume_source_idx ON runs (resume_from_run_id) WHERE resume_from_run_id IS NOT NULL;
+      ALTER TABLE work_items ADD COLUMN prior_publication_ref jsonb;
+
+      CREATE TABLE github_feedback_prs (
+        repository_id bigint NOT NULL,
+        pr_number bigint NOT NULL,
+        latest_receipt_id uuid NOT NULL,
+        ci_repair_heads text[] NOT NULL DEFAULT '{}' CHECK (cardinality(ci_repair_heads) <= 2),
+        ci_repair_rounds integer GENERATED ALWAYS AS (cardinality(ci_repair_heads)) STORED,
+        ci_status text NOT NULL DEFAULT 'unknown' CHECK (ci_status IN ('unknown','pending','passing','failing')),
+        checked_at timestamptz,
+        PRIMARY KEY (repository_id, pr_number)
+      );
+      CREATE INDEX github_feedback_refresh_idx ON github_feedback_prs (checked_at NULLS FIRST);
+      INSERT INTO github_feedback_prs (repository_id, pr_number, latest_receipt_id)
+        SELECT repository_id, pr_number, id FROM publication_receipts;
+
+      -- A restored session may block another attempt but never inherits update rights.
+      CREATE FUNCTION mark_feedback_resume() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        SELECT COALESCE(publication_receipt_id, feedback_resume_receipt_id)
+          INTO NEW.feedback_resume_receipt_id FROM runs WHERE id = NEW.resume_from_run_id FOR KEY SHARE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Resume source is unavailable'; END IF;
+        IF NEW.feedback_resume_receipt_id IS NOT NULL THEN
+          PERFORM 1 FROM github_feedback_prs f JOIN publication_receipts p USING (repository_id, pr_number)
+            WHERE p.id = NEW.feedback_resume_receipt_id FOR UPDATE OF f;
+          IF NOT EXISTS (SELECT 1 FROM checkpoints WHERE id = NEW.resume_from_checkpoint_id
+                         AND source_run_id = NEW.resume_from_run_id AND status = 'available'
+                         AND expires_at > clock_timestamp()) THEN
+            RAISE EXCEPTION 'Follow-up checkpoint is unavailable';
+          END IF;
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER runs_mark_feedback_resume BEFORE INSERT ON runs
+        FOR EACH ROW WHEN (NEW.resume_from_run_id IS NOT NULL) EXECUTE FUNCTION mark_feedback_resume();
+
+      -- Serialize publication and admission on the same PR row. The latest ID is
+      -- a high-water mark: deleting a receipt cannot make an older one current.
+      CREATE FUNCTION append_pr_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        prior publication_receipts%ROWTYPE;
+      BEGIN
+        IF NEW.previous_receipt_id IS NULL THEN
+          IF EXISTS (
+            SELECT 1 FROM runs r
+            LEFT JOIN run_orchestration o ON o.run_id = r.id
+            JOIN publication_requests q ON q.id = NEW.publication_request_id
+            WHERE r.id = NEW.run_id AND (r.parent_run_id IS NOT NULL
+              OR r.feedback_resume_receipt_id IS NOT NULL
+              OR o.supervision_policy = 'factory_pr_followup_v1' OR q.candidate ? 'followup')
+          ) THEN
+            RAISE EXCEPTION 'Follow-up publication requires a predecessor';
+          END IF;
+          INSERT INTO github_feedback_prs (repository_id, pr_number, latest_receipt_id)
+            VALUES (NEW.repository_id, NEW.pr_number, NEW.id);
+          RETURN NEW;
+        END IF;
+
+        UPDATE github_feedback_prs SET latest_receipt_id = NEW.id, ci_status = 'unknown', checked_at = NULL
+          WHERE repository_id = NEW.repository_id AND pr_number = NEW.pr_number
+            AND latest_receipt_id = NEW.previous_receipt_id;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Stale publication predecessor'; END IF;
+
+        SELECT p.* INTO prior FROM publication_receipts p
+        JOIN runs r ON r.id = NEW.run_id AND r.publication_receipt_id = p.id AND r.parent_run_id = p.run_id
+        JOIN publication_requests q ON q.id = NEW.publication_request_id AND q.run_id = r.id
+        WHERE p.id = NEW.previous_receipt_id AND p.head_sha <> NEW.head_sha
+          AND (p.repository_id, p.repository_owner, p.repository_name, p.pr_number, p.pr_url,
+               p.base_ref, p.base_sha, p.branch) =
+              (NEW.repository_id, NEW.repository_owner, NEW.repository_name, NEW.pr_number, NEW.pr_url,
+               NEW.base_ref, NEW.base_sha, NEW.branch)
+          AND (q.repository_id, q.repository_owner, q.repository_name, q.base_ref, q.base_sha, q.branch,
+               q.head_sha, q.candidate_hash, q.idempotency_key) =
+              (NEW.repository_id, NEW.repository_owner, NEW.repository_name, NEW.base_ref, NEW.base_sha,
+               NEW.branch, NEW.head_sha, NEW.candidate_hash, NEW.idempotency_key)
+          AND q.candidate->'followup' = jsonb_build_object(
+            'parentRunId', p.run_id, 'publicationReceiptId', p.id, 'prNumber', p.pr_number,
+            'priorHeadSha', p.head_sha, 'branch', p.branch, 'baseRef', p.base_ref, 'baseSha', p.base_sha)
+        FOR SHARE OF p;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Invalid publication predecessor'; END IF;
+        NEW.revision := prior.revision + 1;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER publication_receipts_append_revision BEFORE INSERT ON publication_receipts
+        FOR EACH ROW EXECUTE FUNCTION append_pr_revision();
+
+      CREATE TABLE github_feedback_deliveries (
+        delivery_id varchar(128) PRIMARY KEY,
+        payload_hash text NOT NULL CHECK (payload_hash ~ '^[0-9a-f]{64}$'),
+        event_name text NOT NULL CHECK (event_name IN ('issue_comment','pull_request_review',
+          'pull_request_review_comment','check_suite','workflow_run')),
+        action varchar(32) NOT NULL,
+        repository_id bigint NOT NULL,
+        pr_number bigint CHECK (pr_number > 0),
+        sender_id bigint NOT NULL,
+        subject_id bigint NOT NULL,
+        head_sha text CHECK (head_sha ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'),
+        receipt_id uuid,
+        source_key varchar(256),
+        state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','processing','completed','ignored','failed')),
+        attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_attempt_at timestamptz NOT NULL DEFAULT now(),
+        lease_owner varchar(128),
+        lease_expires_at timestamptz,
+        result_code varchar(128),
+        run_id uuid,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (repository_id, source_key)
+      );
+      CREATE INDEX github_feedback_due_idx ON github_feedback_deliveries (next_attempt_at, lease_expires_at)
+        WHERE state IN ('pending','processing');
+      CREATE INDEX github_feedback_retention_idx ON github_feedback_deliveries (updated_at);
+
+      -- A parent trigger can enter while a child is taking ownership. Wait for the
+      -- previous writer before reading work_items, not just before updating the version.
+      ALTER FUNCTION jira_sync_recompute(uuid) RENAME TO jira_sync_recompute_locked;
+      CREATE FUNCTION jira_sync_recompute(p_work_item_id uuid) RETURNS void
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM 1 FROM jira_work_item_sync_states WHERE work_item_id = p_work_item_id FOR UPDATE;
+        PERFORM jira_sync_recompute_locked(p_work_item_id);
+      END;
+      $$;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK_KEY = 7_204_112_331;

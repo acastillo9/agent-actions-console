@@ -1,14 +1,15 @@
 import { useEffect, useId, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { DialogResponse } from "@agent-actions-console/protocol";
+import { inferFinishOptionIdFromChoice, type DialogResponse } from "@agent-actions-console/protocol";
 import type { UiDialog } from "../state/run";
 
 export interface DialogHostProps {
   dialogs: UiDialog[];
+  followup?: boolean;
   connected: boolean;
   onRespond: (requestId: string, response: DialogResponse) => void;
 }
 
-export function DialogHost({ dialogs, connected, onRespond }: DialogHostProps) {
+export function DialogHost({ dialogs, connected, followup = false, onRespond }: DialogHostProps) {
   const pending = dialogs.filter((dialog) => dialog.status === "pending");
   if (pending.length === 0) {
     return (
@@ -43,6 +44,7 @@ export function DialogHost({ dialogs, connected, onRespond }: DialogHostProps) {
           <DialogCard
             key={dialog.requestId}
             dialog={dialog}
+            followup={followup && /^Finish approval(?:$|:)/i.test(dialog.title ?? "")}
             connected={connected}
             onRespond={onRespond}
           />
@@ -54,10 +56,12 @@ export function DialogHost({ dialogs, connected, onRespond }: DialogHostProps) {
 
 function DialogCard({
   dialog,
+  followup,
   connected,
   onRespond,
 }: {
   dialog: UiDialog;
+  followup: boolean;
   connected: boolean;
   onRespond: (requestId: string, response: DialogResponse) => void;
 }) {
@@ -119,7 +123,7 @@ function DialogCard({
               type="button"
               className="btn-secondary"
               data-testid={`dialog-option-${index}`}
-              disabled={disabled}
+              disabled={disabled || (followup && inferFinishOptionIdFromChoice(option) === "push_pr")}
               onClick={() => respond({ value: option })}
             >
               {option}

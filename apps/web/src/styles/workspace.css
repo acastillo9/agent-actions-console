@@ -216,6 +216,28 @@
   flex: 1 1 18rem;
 }
 
+.run-countdown {
+  font-size: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.verification-exception-form {
+  display: grid;
+  gap: var(--space-2);
+  border-color: var(--warning-border);
+  scroll-margin-top: calc(var(--workspace-bar-height) + var(--space-3));
+}
+
+.verification-exception-form :is(h2, p) {
+  margin: 0;
+}
+
+.verification-exception-form ul {
+  max-height: 10rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .theme-toggle-compact .theme-toggle-button {
   padding: 0.2rem 0.42rem;
   font-size: 0.72rem;

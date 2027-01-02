@@ -31,7 +31,7 @@ Control-plane runs end in one of four terminal states:
 
 Common final reasons include `normal_completion`, `provider_error`, `pi_exit`, `inactivity_timeout`,
 `awaiting_human_timeout`, `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`,
-`cancelled_before_dispatch`, `checkpoint_deadline`, `resume_failed`, and
+`cancelled_before_dispatch`, `checkpoint_deadline`, `checkpoint_inactivity`, `checkpoint_failed`, `resume_failed`, and
 `checkpoint_unsafe_boundary`.
 
 ## Finalization is a durable handshake

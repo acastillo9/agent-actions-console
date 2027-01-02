@@ -1,4 +1,4 @@
-import type { BridgeEvent, ControlToRunnerFrame } from "@agent-actions-console/protocol";
+import type { BridgeEvent, ControlToRunnerFrame, RunTimer } from "@agent-actions-console/protocol";
 
 export interface RunnerConnection {
   readonly connectionId: string;
@@ -7,6 +7,7 @@ export interface RunnerConnection {
   readonly readyForCommands?: boolean;
   isAlive: boolean;
   lastSeenAt: number;
+  timer?: { reason: RunTimer["reason"]; expiresAt: number };
   send(frame: ControlToRunnerFrame): boolean;
   close(code: number, reason: string): void;
 }

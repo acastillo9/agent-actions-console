@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import {
   JIRA_OUTBOX_STATES,
   JIRA_SYNC_CATEGORIES,
@@ -335,8 +335,9 @@ export class JiraOutboxRepository {
     id: string,
     leaseOwner: string,
     reason: string = "superseded_by_newer_state",
+    db: Queryable = this.pool,
   ): Promise<void> {
-    await this.pool.query(
+    await db.query(
       `UPDATE jira_outbox_operations SET
          state = 'superseded',
          lease_owner = NULL,
@@ -363,12 +364,47 @@ export class JiraOutboxRepository {
     );
   }
 
+  // Lock in work-item -> desired-state -> operation order, as in ownership
+  // transfer and recomputation. Hold only across a single bounded mutation,
+  // never across the preceding issue, transition or comment reads.
+  async withCurrentOperation<T>(
+    operation: JiraOutboxOperationRecord,
+    leaseOwner: string,
+    write: (client: PoolClient) => Promise<T>,
+  ): Promise<T | null> {
+    return withTransaction(this.pool, async (client) => {
+      const owner = await client.query<{ run_id: string | null; state: JiraWorkItemState }>(
+        "SELECT run_id, state FROM work_items WHERE id=$1 FOR UPDATE", [operation.workItemId],
+      );
+      const item = owner.rows[0];
+      const desired = await client.query(
+        `SELECT 1 FROM jira_work_item_sync_states WHERE work_item_id=$1
+           AND desired_version=$2 AND desired_state=$3 FOR UPDATE`,
+        [operation.workItemId, operation.desiredVersion, operation.desiredState],
+      );
+      const lease = await client.query(
+        `SELECT 1 FROM jira_outbox_operations WHERE id=$1 AND state='processing' AND lease_owner=$2
+           AND attempts=$3 AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+        [operation.id, leaseOwner, operation.attempts],
+      );
+      if (!lease.rowCount) return null;
+      // Queued snapshots intentionally omit the run while dispatch is binding.
+      const queued = operation.desiredState === "queued" && operation.runId === null &&
+        (item?.state === "queued" || item?.state === "dispatching");
+      if (!item || !desired.rowCount || (!queued && item.run_id !== operation.runId)) {
+        await this.supersedeOperation(operation.id, leaseOwner, "superseded_by_newer_state", client);
+        return null;
+      }
+      return write(client);
+    });
+  }
+
   async completeOperation(
     operation: JiraOutboxOperationRecord,
     leaseOwner: string,
     externalResult: Record<string, unknown>,
   ): Promise<boolean> {
-    return withTransaction(this.pool, async (client) => {
+    return (await this.withCurrentOperation(operation, leaseOwner, async (client) => {
       const updated = await client.query<OutboxRow>(
         `UPDATE jira_outbox_operations SET
            state = 'completed',
@@ -417,7 +453,7 @@ export class JiraOutboxRepository {
         ],
       );
       return true;
-    });
+    })) ?? false;
   }
 
   async simulateOperation(

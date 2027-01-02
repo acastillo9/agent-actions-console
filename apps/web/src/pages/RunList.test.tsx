@@ -107,6 +107,7 @@ describe("RunList", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     mocks.listRuns.mockReset();
     mocks.dispatchRun.mockReset();
     window.localStorage.clear();
@@ -116,6 +117,74 @@ describe("RunList", () => {
       writable: true,
       value: originalMatchMedia,
     });
+  });
+
+  const feedback = {
+    receiptId: "22222222-2222-4222-8222-222222222222", revision: 1, headSha: "a".repeat(40),
+    prNumber: 42, prUrl: "https://github.com/acme/target/pull/42", isCurrentRevision: true,
+    ciStatus: "failing", checkedAt: "2026-12-29T10:15:00.000Z", ciRepairEnabled: true,
+    ciRepairRounds: 1, canIterate: true, parentRunId: null, trigger: null, activeChild: null,
+  } as const;
+  const published = makeRun({ status: "completed", endedAt: feedback.checkedAt, prFeedback: feedback });
+
+  it("keeps iteration outside links and sends only a keyed POST as a repository operator", async () => {
+    const child = "33333333-3333-4333-8333-333333333333";
+    const post = vi.fn().mockResolvedValue(Response.json({ runId: child }, { status: 202 }));
+    vi.stubGlobal("fetch", post);
+    mocks.listRuns.mockResolvedValue([published]);
+    const onOpen = vi.fn();
+    render(<RunList onOpen={onOpen} onLogout={vi.fn()} session={{ authenticated: true,
+      repositories: [{ owner: "acme", name: "target", role: "operator" }] }} />);
+    const action = await screen.findByRole("button", { name: "Iterate on PR" });
+    expect(action.closest("a")).toBeNull();
+    expect(screen.getByText("CI failing")).toBeTruthy();
+    expect(screen.getByText("1/2 auto repairs")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "PR #42" }).getAttribute("href")).toBe(feedback.prUrl);
+    fireEvent.click(action);
+    fireEvent.click(action);
+    await waitFor(() => expect(onOpen).toHaveBeenCalledExactlyOnceWith(child));
+    expect(post).toHaveBeenCalledExactlyOnceWith(`/api/runs/${published.id}/iterate`, expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "Idempotency-Key": expect.any(String) }),
+    }));
+    expect(post.mock.calls[0]?.[1].body).toBeUndefined();
+  });
+
+  it("hides iteration from viewers even when admin elsewhere", async () => {
+    mocks.listRuns.mockResolvedValue([published]);
+    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={{ ...VIEWER_SESSION, canDispatch: true,
+      repositories: [{ owner: "acme", name: "target", role: "viewer" }, { owner: "acme", name: "other", role: "admin" }] }} />);
+    await screen.findByText("CI failing");
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+  });
+
+  it("labels historical evidence separately from current checks and suppresses stale actions", async () => {
+    mocks.listRuns.mockResolvedValue([{ ...published, prFeedback: { ...feedback,
+      isCurrentRevision: false, ciRepairEnabled: false } }]);
+    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
+    await screen.findByText(/revision 1 · historical/i);
+    expect(screen.getByText(/Current head/)).toBeTruthy();
+    expect(screen.getByText(/auto repairs off/i)).toBeTruthy();
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+  });
+
+  it("renders no unsafe PR link or action, even with a current revision", async () => {
+    mocks.listRuns.mockResolvedValue([{ ...published, prFeedback: { ...feedback, prUrl: "javascript:alert(1)" } }]);
+    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
+    await screen.findByText("CI failing");
+    expect(screen.queryByRole("link", { name: "PR #42" })).toBeNull();
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+  });
+
+  it("does not offer another submission after losing the response", async () => {
+    const post = vi.fn().mockRejectedValue(new Error("secret"));
+    vi.stubGlobal("fetch", post);
+    mocks.listRuns.mockResolvedValue([published]);
+    render(<RunList onOpen={vi.fn()} onLogout={vi.fn()} session={ADMIN_SESSION} />);
+    fireEvent.click(await screen.findByText("Iterate on PR"));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/check.*runs/i);
+    expect(screen.queryByText("secret")).toBeNull();
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it("adopts AppHeader preserving signed-in-user, rollout-mode, logout-button, ThemeToggle, and safety invariants", async () => {

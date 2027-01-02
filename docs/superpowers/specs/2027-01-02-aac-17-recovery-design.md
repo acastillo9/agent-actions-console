@@ -1,0 +1,17 @@
+# AAC-17 continuation — safe publication recovery and Jira capacity
+
+## Intent and approaches
+
+Deliver the saved verified-PR loop from `954ff6e` without repeating writes, losing receipts to conflicting locks, or starving runner and operator requests. The original AAC-17 design and its explicit opt-in, two CI rounds, pinned identity, independent one-shot approval, verified receipt and Jira rules still apply. This is a focused follow-up, not a new workflow.
+
+Apply the fixes directly on `feature/aac-pr-feedback-loop` from saved commit `5d8b67a`. The host forbids local merges and a rebase would rewrite saved history. Leave upstream overlap with PR #34 for a maintainer before merge. Do not fetch, merge, rebase, cherry-pick, change the trusted base, alter Git guards, edit workflows, force-push or change credentials or dependency pins.
+
+## Behavior
+
+1. **Lock order:** Transactions touching both tables lock the run first, then its publication request, then relevant approval evidence. A claim locks only the request, in a short separate transaction. Preserve cancellation and durable finalization checks, allow previously approved work to finish across a provisional normal stop, and recheck the exact candidate, decision and unique lease owner before side effects and receipt persistence. No Git or GitHub operations inside these locks.
+2. **Recovery:** Distinguish writing and read-only claims on the saved branch. A reclaimed update in `publishing`, `pushed` or `pr_created` may only reconcile the exact authorized new head and same PR. An interrupted read-only claim stays reclaimable after expiry, even at or above the attempt ceiling, without increasing the write count. One bounded inspection per lease: verify or report terminal failure, never spin, push again, recreate a missing ref or create another PR. A durably failed offline iteration can report an observed write for manual reconciliation, never reopen or produce a late update receipt. Preserve the saved branch's ordinary publication and checkpoint behavior. An iteration checkpoint confers no update rights and never replays the objective or prior approval.
+3. **Jira:** Retain the owner/version/lease checks across each transition or comment. Bound the batch before claiming leases to the configured concurrency or pool capacity minus two, whichever is smaller (eight at most for the production pool of ten; default remains two). Do not increase the shared pool or weaken ordering. Confirm unrelated database work can proceed during delayed Jira writes.
+
+## Evidence and finish
+
+Use real temporary PostgreSQL clients, disposable Git, fake GitHub/Jira/Pi and browser fixtures. Test competing locks, repeated interrupted read-only recovery, negative and exact-head outcomes, and a saturated Jira batch. Install via `pnpm install --frozen-lockfile`. Add the four missing AAC-17 navigation entries. Use the installed `/usr/bin/chromium` for Playwright locally without changing CI defaults or test assertions. Resolve additional verified regressions in scope and run the complete repository gate in order. No live acceptance or external writes. Only after all checks and review pass, present the exact clean committed candidate for a fresh finish decision; only the host publisher may push and create the PR.

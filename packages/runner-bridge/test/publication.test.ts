@@ -9,6 +9,7 @@ import {
   capturePublicationCandidate,
   createPublicationBundle,
   publicationCandidateHash,
+  prepareFollowupBranch,
 } from "../src/publication.js";
 
 const cleanups: Array<() => void> = [];
@@ -273,4 +274,61 @@ describe("publication candidate capture", () => {
       createPublicationBundle({ cwd: fixture.dir, candidate, maxBundleBytes: 16 }),
     ).rejects.toBeInstanceOf(PublicationCaptureError);
   }, 180_000);
+});
+
+function iteration(fixture: RepoFixture) {
+  const followup = {
+    parentRunId: "00000000-0000-4000-8000-000000000001",
+    publicationReceiptId: "00000000-0000-4000-8000-000000000002",
+    prNumber: 7, priorHeadSha: fixture.headSha, branch: "feature/demo",
+    baseRef: "refs/heads/main", baseSha: fixture.baseSha,
+  };
+  return {
+    cwd: fixture.dir, repository: fixture.repository, runId: "00000000-0000-4000-8000-000000000003",
+    baseRef: followup.baseRef, baseSha: fixture.baseSha, followup,
+  };
+}
+
+describe("pinned PR follow-up", () => {
+  it("attaches the pinned detached checkout and bundles only commits after the verified head", async () => {
+    const fixture = createRepo();
+    const input = iteration(fixture);
+    const { cwd, followup } = input;
+    git(cwd, ["branch", "-m", "parent"]);
+    git(cwd, ["checkout", "-q", "--detach"]);
+    await prepareFollowupBranch(cwd, followup);
+    expect(git(cwd, ["branch", "--show-current"])).toBe(followup.branch);
+    await expect(capturePublicationCandidate(input)).rejects.toMatchObject({ code: "candidate_no_changes" });
+    writeFileSync(join(cwd, "fix.txt"), "fix\n");
+    git(cwd, ["add", "fix.txt"]);
+    git(cwd, ["commit", "-qm", "fix"]);
+    const { candidate, bundle } = await captureAndBundlePublicationCandidate(input);
+    expect(candidate).toMatchObject({ baseRef: followup.baseRef, baseSha: fixture.baseSha, followup });
+    const delta = candidate.diff;
+    expect(delta.files).toHaveLength(1);
+    expect(delta.files[0]?.path).toBe("fix.txt");
+    expect(bundle.data.toString("utf8", 0, 256)).toContain(`-${fixture.headSha} `);
+    git(cwd, ["branch", "-m", "other"]);
+    await expect(capturePublicationCandidate(input)).rejects.toMatchObject({ code: "candidate_branch_invalid" });
+  });
+
+  it("rejects a wrong SHA, wrong branch, conflicting ref, dirty tree and non-descendant without replacing work", async () => {
+    const fixture = createRepo();
+    const { cwd, followup } = iteration(fixture);
+    await expect(prepareFollowupBranch(cwd, { ...followup, priorHeadSha: fixture.baseSha })).rejects.toThrow();
+    await expect(prepareFollowupBranch(cwd, { ...followup, branch: "other" })).rejects.toThrow();
+    git(cwd, ["checkout", "-q", "--detach"]);
+    git(cwd, ["branch", "conflict", fixture.baseSha]);
+    await expect(prepareFollowupBranch(cwd, { ...followup, branch: "conflict" })).rejects.toThrow();
+    expect(git(cwd, ["rev-parse", "conflict"])).toBe(fixture.baseSha);
+    writeFileSync(join(cwd, "leftover"), "unfinished");
+    await expect(prepareFollowupBranch(cwd, followup)).rejects.toThrow();
+    expect(git(cwd, ["status", "--porcelain"])).toBe("?? leftover");
+    git(cwd, ["checkout", "-qb", "sibling", fixture.baseSha]);
+    git(cwd, ["add", "leftover"]);
+    git(cwd, ["commit", "-qm", "sibling"]);
+    await expect(capturePublicationCandidate({
+      ...iteration(fixture), followup: { ...followup, branch: "sibling" },
+    })).rejects.toMatchObject({ code: "base_ancestry_failed" });
+  });
 });

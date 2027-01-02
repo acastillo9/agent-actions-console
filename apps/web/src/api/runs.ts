@@ -12,10 +12,12 @@ import {
   type FactoryVerificationState,
   type FinishOptionId,
   type PublicationSnapshot,
+  type PrFeedbackSnapshot,
   type RunFinalizedPayload,
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type RunSourceRef,
+  type RunTimer,
   type RunUiState,
   type StartMode,
   type SupervisionPolicy,
@@ -69,9 +71,11 @@ export interface RunSummary {
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
   jiraSync?: JiraSyncRunSnapshot;
+  prFeedback?: PrFeedbackSnapshot;
 }
 
 export interface RunDetail extends RunSummary {
+  timer?: RunTimer;
   target: string | null;
   objective: string | null;
   piSessionFile: string | null;
@@ -112,6 +116,11 @@ export interface OperatorSessionInfo {
   allowedModels?: string[];
   thinkingLevels?: ThinkingLevel[];
   rollout?: RolloutInfo;
+}
+
+export function repositoryRole(session: OperatorSessionInfo | null | undefined, repository: RunSummary["repository"]) {
+  if (!session?.authenticated) return;
+  return session.repositories?.find(({ owner, name }) => owner === repository.owner && name === repository.name)?.role;
 }
 
 export interface RunEventPage {
@@ -315,6 +324,15 @@ export async function dispatchRun(
     headers: { "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(input),
   });
+}
+
+export async function iteratePr(id: string, key: string): Promise<string> {
+  const { runId } = await requestJson<{ runId: string }>(`/api/runs/${encodeURIComponent(id)}/iterate`, {
+    method: "POST",
+    headers: { "Idempotency-Key": key },
+  });
+  if (typeof runId !== "string" || !runId) throw new ApiError(502, "Invalid iteration response");
+  return runId;
 }
 
 export async function cancelRun(id: string): Promise<RunDetail> {

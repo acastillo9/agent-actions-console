@@ -77,6 +77,8 @@ export interface PublicationArtifactRecord {
 }
 
 export interface PublicationReceiptRecord extends VerifiedPublicationReceipt {
+  revision: number;
+  previousReceiptId: string | null;
   createdAt: string;
 }
 
@@ -129,6 +131,8 @@ interface ArtifactRow {
 }
 
 interface ReceiptRow {
+  revision: number;
+  previous_receipt_id: string | null;
   id: string;
   publication_request_id: string;
   run_id: string;
@@ -236,6 +240,8 @@ function mapArtifactRow(row: ArtifactRow): PublicationArtifactRecord {
 function mapReceiptRow(row: ReceiptRow): PublicationReceiptRecord {
   return {
     receiptId: row.id,
+    revision: row.revision,
+    previousReceiptId: row.previous_receipt_id,
     requestId: row.publication_request_id,
     runId: row.run_id,
     repository: {
@@ -290,6 +296,29 @@ export function publicationApprovalBinding(
   return parsed.success ? (parsed.data as PublicationApprovalBinding) : null;
 }
 
+export function verifiedReceiptFromRecord(receipt: PublicationReceiptRecord): VerifiedPublicationReceipt {
+  return {
+    receiptId: receipt.receiptId,
+    ...(receipt.previousReceiptId !== null
+      ? { revision: receipt.revision, previousReceiptId: receipt.previousReceiptId }
+      : {}),
+    requestId: receipt.requestId,
+    runId: receipt.runId,
+    repository: receipt.repository,
+    baseRef: receipt.baseRef,
+    baseSha: receipt.baseSha,
+    branch: receipt.branch,
+    headSha: receipt.headSha,
+    candidateHash: receipt.candidateHash,
+    idempotencyKey: receipt.idempotencyKey,
+    prNumber: receipt.prNumber,
+    prUrl: receipt.prUrl,
+    prState: receipt.prState,
+    verificationSource: receipt.verificationSource,
+    verifiedAt: receipt.verifiedAt,
+  };
+}
+
 export function toPublicationSnapshot(
   record: PublicationRequestRecord,
   artifact: PublicationArtifactRecord | null,
@@ -314,26 +343,7 @@ export function toPublicationSnapshot(
             bytes: artifact.bytes,
             sha256: artifact.sha256,
           },
-    receipt:
-      receipt === null
-        ? null
-        : {
-            receiptId: receipt.receiptId,
-            requestId: receipt.requestId,
-            runId: receipt.runId,
-            repository: receipt.repository,
-            baseRef: receipt.baseRef,
-            baseSha: receipt.baseSha,
-            branch: receipt.branch,
-            headSha: receipt.headSha,
-            candidateHash: receipt.candidateHash,
-            idempotencyKey: receipt.idempotencyKey,
-            prNumber: receipt.prNumber,
-            prUrl: receipt.prUrl,
-            prState: receipt.prState,
-            verificationSource: receipt.verificationSource,
-            verifiedAt: receipt.verifiedAt,
-          },
+    receipt: receipt === null ? null : verifiedReceiptFromRecord(receipt),
     failure: record.failure,
     externalRef: record.externalRef,
     createdAt: record.createdAt,
@@ -454,6 +464,20 @@ export class PublicationRepository {
     );
     const row = result.rows[0];
     return row ? mapRow(row) : null;
+  }
+
+  // Combined transactions always acquire runs → publication_requests → approvals.
+  // A stopped runner is provisionally 'completed' while it waits for an approved update.
+  async lockRun(client: PoolClient, runId: string) {
+    const { rows } = await client.query<{ active: boolean; stopped: boolean; offline: boolean }>(
+      `SELECT ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
+              AND status NOT IN ('failed','cancelled','checkpointed') AS active,
+              status = 'completed' AS stopped,
+              cancel_requested_at IS NULL AND status = 'failed' AND result->>'reason' = 'runner_unreachable' AS offline
+       FROM runs WHERE id = $1 FOR UPDATE`,
+      [runId],
+    );
+    return rows[0] ?? null;
   }
 
   async lockById(client: PoolClient, id: string): Promise<PublicationRequestRecord | null> {
@@ -660,52 +684,32 @@ export class PublicationRepository {
     client: PoolClient,
   ): Promise<PublicationClaim | null> {
     const states = options.states ?? ["uploading", "publishing", "pushed", "pr_created"];
-    // Lock only the request here. The worker locks the run first when it
-    // rechecks eligibility before a push, PR creation or receipt commit.
-    const result = await client.query<{ id: string; mode: PublicationClaim["mode"] }>(
-      `SELECT p.id, CASE
-         WHEN r.cancel_requested_at IS NOT NULL THEN 'inactive'
-         WHEN r.status = 'failed' AND r.result->>'reason' = 'runner_unreachable' THEN 'read_only'
-         WHEN r.ended_at IS NOT NULL OR r.result IS NOT NULL OR r.status IN ('failed','cancelled','checkpointed') THEN 'inactive'
-         WHEN p.publisher_attempts >= $4 THEN 'read_only'
-         ELSE 'publish' END AS mode
-       FROM publication_requests p JOIN runs r ON r.id = p.run_id
-       WHERE p.status = ANY($1::text[])
-         AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= $2::timestamptz)
-         AND p.id <> ALL($3::uuid[])
-       ORDER BY p.updated_at ASC, p.created_at ASC
-       LIMIT 1
-       FOR UPDATE OF p SKIP LOCKED`,
-      [[...states], options.now, options.inProgressIds ?? [], options.maxAttempts],
+    // Only the pre-push upload stage can start a child write. A crashed inspection
+    // must remain claimable even if an older worker already exceeded the cap.
+    // Read lineage without locking the run: this statement locks only the request.
+    const result = await client.query<PublicationRow & { mode: PublicationClaim["mode"] }>(
+      `WITH due AS (
+         SELECT p.id, CASE
+           WHEN r.cancel_requested_at IS NOT NULL THEN 'inactive'
+           WHEN r.status = 'failed' AND r.result->>'reason' = 'runner_unreachable' THEN 'read_only'
+           WHEN r.ended_at IS NOT NULL OR r.result IS NOT NULL OR r.status IN ('failed','cancelled','checkpointed') THEN 'inactive'
+           WHEN p.publisher_attempts >= $2 OR (r.parent_run_id IS NOT NULL AND p.status <> 'uploading') THEN 'read_only'
+           ELSE 'publish' END AS mode
+         FROM publication_requests p JOIN runs r ON r.id = p.run_id
+         WHERE p.status = ANY($1::text[])
+           AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= $3::timestamptz)
+           AND p.id <> ALL($4::uuid[])
+         ORDER BY p.updated_at, p.created_at, p.id
+         LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+       )
+       UPDATE publication_requests p SET lease_owner = $5, lease_expires_at = $6::timestamptz,
+         publisher_attempts = p.publisher_attempts + CASE WHEN due.mode = 'publish' THEN 1 ELSE 0 END,
+         updated_at = now()
+       FROM due WHERE p.id = due.id RETURNING p.*, due.mode`,
+      [[...states], options.maxAttempts, options.now, options.inProgressIds ?? [], owner, options.leaseExpiresAt],
     );
     const row = result.rows[0];
-    if (!row) return null;
-    // The last writer may have stopped after GitHub accepted a request. Lease
-    // the read-only check again if interrupted, without granting another write.
-    const updated = await client.query<PublicationRow>(
-      `UPDATE publication_requests SET
-         lease_owner = $2,
-         lease_expires_at = $3::timestamptz,
-         publisher_attempts = publisher_attempts + $4,
-         updated_at = now()
-       WHERE id = $1
-       RETURNING *`,
-      [row.id, owner, options.leaseExpiresAt, row.mode === "publish" ? 1 : 0],
-    );
-    const next = updated.rows[0];
-    return next ? { record: mapRow(next), mode: row.mode } : null;
-  }
-
-  async releaseLease(
-    id: string,
-    owner: string,
-    queryable: Queryable = this.pool,
-  ): Promise<void> {
-    await queryable.query(
-      `UPDATE publication_requests SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
-       WHERE id = $1 AND lease_owner = $2`,
-      [id, owner],
-    );
+    return row ? { record: mapRow(row), mode: row.mode } : null;
   }
 
   async insertArtifact(
@@ -765,6 +769,7 @@ export class PublicationRepository {
       prNumber: number;
       prUrl: string;
       verifiedAt: string;
+      previousReceiptId?: string | null;
     },
     queryable: Queryable = this.pool,
   ): Promise<PublicationReceiptRecord> {
@@ -772,8 +777,8 @@ export class PublicationRepository {
       `INSERT INTO publication_receipts
          (id, publication_request_id, run_id, repository_owner, repository_name, repository_id,
           base_ref, base_sha, branch, head_sha, candidate_hash, idempotency_key,
-          pr_number, pr_url, pr_state, verification_source, verified_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'open','github_api',$15::timestamptz)
+          pr_number, pr_url, pr_state, verification_source, verified_at, previous_receipt_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'open','github_api',$15::timestamptz,$16)
        RETURNING *`,
       [
         input.id ?? randomUUID(),
@@ -791,6 +796,7 @@ export class PublicationRepository {
         input.prNumber,
         input.prUrl,
         input.verifiedAt,
+        input.previousReceiptId ?? null,
       ],
     );
     const row = result.rows[0];
@@ -816,7 +822,7 @@ export class PublicationRepository {
   ): Promise<PublicationReceiptRecord | null> {
     const result = await queryable.query<ReceiptRow>(
       `SELECT * FROM publication_receipts WHERE run_id = $1
-       ORDER BY verified_at DESC, id DESC LIMIT 1`,
+       ORDER BY revision DESC, verified_at DESC, id DESC LIMIT 1`,
       [runId],
     );
     const row = result.rows[0];
@@ -829,12 +835,40 @@ export class PublicationRepository {
     queryable: Queryable = this.pool,
   ): Promise<PublicationReceiptRecord | null> {
     const result = await queryable.query<ReceiptRow>(
-      `SELECT * FROM publication_receipts
-       WHERE repository_id = $1 AND pr_number = $2`,
+      `SELECT p.* FROM publication_receipts p
+       JOIN github_feedback_prs f ON f.repository_id = p.repository_id AND f.pr_number = p.pr_number
+         AND f.latest_receipt_id = p.id
+       WHERE p.repository_id = $1 AND p.pr_number = $2
+       ORDER BY p.revision DESC LIMIT 1`,
       [repositoryId, prNumber],
     );
     const row = result.rows[0];
     return row ? mapReceiptRow(row) : null;
+  }
+
+  async strandedFollowups(): Promise<string[]> {
+    const { rows } = await this.pool.query<{ run_id: string }>(
+      `SELECT q.run_id FROM publication_requests q JOIN runs r ON r.id=q.run_id
+       WHERE r.parent_run_id IS NOT NULL AND r.ended_at IS NOT NULL
+         AND q.status IN ('requested','candidate_pending','awaiting_approval','approved','uploading')
+       ORDER BY q.updated_at LIMIT 50`,
+    );
+    return rows.map(({ run_id }) => run_id);
+  }
+
+  async feedbackInitiator(runId: string, db: Queryable = this.pool, publishing = false): Promise<string | null> {
+    const { rows } = await db.query<{ feedback_actor_id: string | null }>(
+      `SELECT feedback_actor_id FROM runs WHERE id = $1 AND parent_run_id IS NOT NULL
+         AND cancel_requested_at IS NULL AND ended_at IS NULL AND result IS NULL
+         AND status NOT IN ('failed','cancelled','checkpointed')
+         AND (status <> 'completed' OR $2)`,
+      [runId, publishing],
+    );
+    return rows[0]?.feedback_actor_id ?? null;
+  }
+
+  async lockApproval(client: PoolClient, id: string): Promise<void> {
+    await client.query("SELECT id FROM run_approval_records WHERE id = $1 FOR UPDATE", [id]);
   }
 
   async bindApprovalRecord(

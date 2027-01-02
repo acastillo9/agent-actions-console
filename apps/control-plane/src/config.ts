@@ -45,6 +45,22 @@ export interface GitHubAppConfig {
   apiBaseUrl: string;
 }
 
+export interface GitHubFeedbackConfig {
+  repositories: Array<AllowedRepository & { id: number }>;
+  webhookSecret: string;
+  mention: string;
+  ciRepositories: Array<AllowedRepository & { id: number }>;
+  ciAppId?: number;
+}
+
+interface GitHubFeedbackInput {
+  repositories?: Array<string | AllowedRepository>;
+  webhookSecret?: string;
+  mention?: string;
+  ciRepositories?: Array<string | AllowedRepository>;
+  ciAppId?: number;
+}
+
 export interface JiraSiteConfig {
   key: string;
   baseUrl: string;
@@ -216,6 +232,7 @@ export interface ControlPlaneConfig {
   githubOAuth?: GitHubOAuthConfig;
   githubOidc?: GitHubOidcConfig;
   githubApp?: GitHubAppConfig;
+  githubFeedback?: GitHubFeedbackConfig;
   /** Secure hosted publication is disabled by default. */
   publishingEnabled: boolean;
   /** Separate least-privilege Publisher App (contents/pull-requests write). */
@@ -276,6 +293,7 @@ export interface ControlPlaneConfigInput {
   githubOAuth?: Partial<GitHubOAuthConfig> | null;
   githubOidc?: Partial<GitHubOidcConfig> | null;
   githubApp?: Partial<GitHubAppConfig> | null;
+  githubFeedback?: GitHubFeedbackInput;
   publishingEnabled?: boolean;
   githubPublisher?: Partial<GitHubAppConfig> | null;
   publisherConcurrency?: number;
@@ -603,6 +621,52 @@ function normalizeAllowedRepositories(
     result.push(repo);
   }
   return result;
+}
+
+function normalizeGitHubFeedback(
+  input: GitHubFeedbackInput,
+  config: ControlPlaneConfig,
+): GitHubFeedbackConfig {
+  if (!config.publishingEnabled || !config.githubPublisher || !config.githubApp ||
+      !config.githubWorkflowRepository || !config.allowedWorkflowRefs.length) {
+    throw new ControlPlaneConfigError("PR follow-ups require publishing and GitHub workflow dispatch");
+  }
+  const subset = (entries: GitHubFeedbackInput["repositories"], allowed: AllowedRepository[]) => {
+    const ids = new Set<number>();
+    return normalizeAllowedRepositories(entries, true).map(({ owner, name, id }) => {
+      if (id === undefined || !Number.isSafeInteger(id) || ids.has(id) ||
+          [owner, name].some((part) => part === "." || part === "..") ||
+          !allowed.some((repo) => repo.owner === owner && repo.name === name && repo.id === id)) {
+        throw new ControlPlaneConfigError("PR repositories must be exact, unique allowlisted owner/name=id entries");
+      }
+      ids.add(id);
+      return { owner, name, id };
+    });
+  };
+  const repositories = subset(input.repositories, config.allowedRepositories);
+  if (!repositories.length) throw new ControlPlaneConfigError("GITHUB_PR_FOLLOWUP_REPOSITORIES is required");
+  const webhookSecret = requireToken("GITHUB_PR_WEBHOOK_SECRET", input.webhookSecret);
+  const otherSecrets = [
+    config.sessionSecret, config.operatorToken, config.runnerToken, config.githubOAuth?.clientSecret,
+    config.jira?.webhookSecret, config.jira?.serviceAccount.apiToken,
+  ];
+  // Compare decoded bytes so case and padding cannot disguise reuse of a rotation key.
+  const keyBytes = Buffer.from(webhookSecret, /^[0-9a-f]{64}$/i.test(webhookSecret) ? "hex" : "base64");
+  if (webhookSecret.length < 32 || otherSecrets.includes(webhookSecret) ||
+      config.artifactEncryptionKeys.some((key) => key.equals(keyBytes))) {
+    throw new ControlPlaneConfigError("GITHUB_PR_WEBHOOK_SECRET must be a dedicated secret of at least 32 characters");
+  }
+  const mention = input.mention ?? "@agent-actions-console";
+  if (!/^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(mention)) {
+    throw new ControlPlaneConfigError("GITHUB_PR_MENTION must be an exact @login");
+  }
+  const ciRepositories = subset(input.ciRepositories, repositories);
+  const { ciAppId } = input;
+  if ((ciAppId === undefined) !== (ciRepositories.length === 0) ||
+      (ciAppId !== undefined && (!Number.isSafeInteger(ciAppId) || ciAppId < 1))) {
+    throw new ControlPlaneConfigError("GITHUB_PR_CI_REPOSITORIES and a positive GITHUB_PR_CI_APP_ID must be configured together");
+  }
+  return { repositories, mention, webhookSecret, ciRepositories, ...(ciAppId !== undefined ? { ciAppId } : {}) };
 }
 
 function normalizeWorkflowRefs(refs: string[] | undefined, requireNonEmpty: boolean): string[] {
@@ -1668,6 +1732,9 @@ export function createControlPlaneConfig(
   if (input.artifactEncryptionKey !== undefined && input.artifactEncryptionKey.length > 0) {
     artifactEncryptionKeys.push(parseEncryptionKey("ARTIFACT_ENCRYPTION_KEY", input.artifactEncryptionKey));
   }
+  if (input.githubFeedback !== undefined && artifactEncryptionKeys.length === 0) {
+    throw new ControlPlaneConfigError("ARTIFACT_ENCRYPTION_KEY is required for PR follow-ups");
+  }
   for (const previous of input.artifactEncryptionPreviousKeys ?? []) {
     if (previous.trim().length > 0) {
       artifactEncryptionKeys.push(parseEncryptionKey("ARTIFACT_ENCRYPTION_PREVIOUS_KEYS", previous));
@@ -1857,6 +1924,9 @@ export function createControlPlaneConfig(
       10_000_000,
     ),
   };
+  if (input.githubFeedback !== undefined) {
+    config.githubFeedback = normalizeGitHubFeedback(input.githubFeedback, config);
+  }
   return config;
 }
 
@@ -1992,6 +2062,21 @@ export function loadControlPlaneConfigFromEnv(
         : env.GITHUB_API_BASE_URL !== undefined
           ? { apiBaseUrl: env.GITHUB_API_BASE_URL }
           : {}),
+    };
+  }
+  const repositories = parseListEnv(env.GITHUB_PR_FOLLOWUP_REPOSITORIES);
+  const ciRepositories = parseListEnv(env.GITHUB_PR_CI_REPOSITORIES);
+  const ciAppId = env.GITHUB_PR_CI_APP_ID;
+  if (repositories || ciRepositories || ciAppId || env.GITHUB_PR_WEBHOOK_SECRET || env.GITHUB_PR_MENTION) {
+    if (ciAppId && !/^[1-9]\d*$/.test(ciAppId)) {
+      throw new ControlPlaneConfigError("GITHUB_PR_CI_APP_ID must be a positive integer");
+    }
+    input.githubFeedback = {
+      repositories: repositories ?? [],
+      webhookSecret: env.GITHUB_PR_WEBHOOK_SECRET ?? "",
+      ...(env.GITHUB_PR_MENTION !== undefined ? { mention: env.GITHUB_PR_MENTION } : {}),
+      ciRepositories: ciRepositories ?? [],
+      ...(ciAppId ? { ciAppId: Number(ciAppId) } : {}),
     };
   }
   input.publisherConcurrency = parseIntegerEnv(

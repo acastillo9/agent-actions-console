@@ -243,6 +243,12 @@ control-plane publisher after an authorized human approves the exact committed c
 creates at most one verified open PR and never auto-merges. See
 [docs/verification/secure-publication.md](docs/verification/secure-publication.md).
 
+The [run workspace](docs/console/index.md#the-run-workspace) shows the next timeout and warns at
+five minutes. At the inactivity limit the runner tries to checkpoint safely settled work when
+encrypted storage is available. `INACTIVITY_TIMEOUT_MS=7200000` gives new jobs two hours of
+inactivity; pending dialogs have a separate timeout. See [checkpoints and resume](docs/console/checkpoints-and-resume.md)
+and [opt-in follow-ups for verified PRs](docs/operations.md#verified-pr-follow-ups-aac-17).
+
 ## Local Phase 1 bridge
 
 ```bash

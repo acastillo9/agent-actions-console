@@ -264,6 +264,60 @@ function minimalProjection(
   return projection;
 }
 
+describe("follow-up gates and binding", () => {
+  const policy = "factory_pr_followup_v1";
+  const gates = {
+    bootstrap: "satisfied", designApproval: "none", planApproval: "none",
+    execution: "completed", review: "completed", verification: "passed",
+    finish: "none", finishOption: null, publication: "not_required",
+  } as const;
+
+  it("skips only design and plan, never bootstrap or verification", () => {
+    expect(missingFactoryPrerequisites(gates, policy)).toEqual([]);
+    expect(missingFactoryPrerequisites(gates, "factory_v1")).toEqual(["design_approval", "plan_approval"]);
+    expect(missingFactoryPrerequisites(gates)).toEqual(["design_approval", "plan_approval"]);
+    for (const bootstrap of ["not_required", "skipped_resume", "pending", "failed"] as const) {
+      expect(missingFactoryPrerequisites({ ...gates, bootstrap }, policy)).toEqual(["bootstrap"]);
+    }
+    for (const verification of ["none", "failed", "exception"] as const) {
+      expect(missingFactoryPrerequisites({ ...gates, verification }, policy)).toEqual(["verification"]);
+    }
+    expect(missingFactoryPrerequisites({ ...gates, execution: "pending", review: "none" }, policy))
+      .toEqual(["execution", "review"]);
+  });
+
+  it("blocks unresolved follow-up failures at both finish readiness and completion", () => {
+    const evidence = deriveFactoryPolicyEvidence(successEvents({ keepBranch: true }), { startMode: "automatic" });
+    evidence.verification.unresolvedFailures.push("pnpm test");
+    const options = { supervisionPolicy: policy } as const;
+    const followupGates = factoryGatesFromEvidence(evidence, policy);
+    expect(missingFactoryPrerequisites(followupGates, policy)).toEqual(["verification"]);
+    const result = evaluateFactoryPolicy(evidence, options);
+    expect(result).toMatchObject({ allowed: false, verificationState: "failed", unmetGates: ["verification"] });
+    expect(evaluateFactoryGates(followupGates, options)).toEqual(result);
+
+    expect(factoryGatesFromEvidence(evidence).verification).toBe("passed");
+    expect(factoryGatesFromEvidence(evidence, "factory_v1").verification).toBe("passed");
+    expect(evaluateFactoryPolicy(evidence, { supervisionPolicy: "factory_v1" }).allowed).toBe(true);
+  });
+
+  it("requires a fresh decision and a verified publication for an update", () => {
+    const options = { supervisionPolicy: policy, requirePublicationForPushPr: true } as const;
+    expect(evaluateFactoryGates(gates, options).unmetGates).toEqual(["finish"]);
+    const push = { ...gates, finishOption: "push_pr", finish: "approved" } as const;
+    expect(evaluateFactoryGates(push, options).unmetGates).toEqual(["publication"]);
+    expect(evaluateFactoryGates(push, { supervisionPolicy: policy }).unmetGates).toEqual(["publication"]);
+    expect(evaluateFactoryGates(push, { ...options, requirePublicationForPushPr: false }).allowed).toBe(true);
+    expect(evaluateFactoryGates({ ...push, publication: "verified" }, options).allowed).toBe(true);
+    expect(evaluateFactoryGates({ ...push, finishOption: "merge_local" }, options).allowed).toBe(false);
+    const keep = { ...gates, finishOption: "keep_branch", finish: "selected" } as const;
+    expect(evaluateFactoryGates(keep, options).allowed).toBe(true);
+    expect(evaluateFactoryCompletion(successEvents({ keepBranch: true }), {
+      startMode: "automatic", verificationException: true,
+    }, options).unmetGates).toEqual(["verification"]);
+  });
+});
+
 describe("factory_v1 policy evaluation", () => {
   it("skips only bootstrap on automatic checkpoint restores, keeping all other gates closed", () => {
     const restored = deriveFactoryPolicyEvidence([], factoryBootstrapEvidence({

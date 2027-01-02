@@ -11,9 +11,11 @@ import {
   type BrowserCommand,
   type JiraSyncTarget,
   type JiraSyncCategory,
+  type ThinkingLevel,
 } from "@agent-actions-console/protocol";
 import {
   ControlPlaneServer,
+  JiraSyncService,
   createControlPlaneConfig,
   type ControlPlaneConfig,
   type ControlPlaneConfigInput,
@@ -26,7 +28,7 @@ import {
 } from "@agent-actions-console/runner-bridge";
 import { createTestDatabase, type TestDatabase } from "../../apps/control-plane/test/db-helper.js";
 import { generateTestRsaKeyPair } from "../../apps/control-plane/test/security/fixtures.js";
-import { FakeGitHubServer } from "../fixtures/fake-github.js";
+import { FakeGitHubServer, sendGitHubFeedback } from "../fixtures/fake-github.js";
 import {
   FakeJiraServer,
   sendJiraWebhook,
@@ -434,7 +436,7 @@ async function waitForIssueStatus(
 
 function createLifecycleRunner(
   harness: LifecycleHarness,
-  input: { runId: string; githubRunId: number; objective: string },
+  input: { runId: string; githubRunId: number; objective: string; pin?: string; thinkingLevel?: ThinkingLevel },
 ): RemoteRunner {
   const bridgeConfig = createBridgeConfig(
     {
@@ -460,8 +462,9 @@ function createLifecycleRunner(
       repositoryId: 42,
       githubRunId: input.githubRunId,
       githubRunAttempt: 1,
-      ref: "main",
-      sha: harness.baseSha,
+      ref: input.pin ?? "main",
+      sha: input.pin ?? harness.baseSha,
+      ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
       target: harness.targetDir,
       objective: input.objective,
       model: "kimi-k3.1-pro",
@@ -480,7 +483,8 @@ function createLifecycleRunner(
     { CONTROL_PLANE_RUNNER_TOKEN: DEV_RUNNER_TOKEN },
     ROOT,
   );
-  const runner = new RemoteRunner({ bridgeConfig, remoteConfig, env: {}, onLog: () => undefined });
+  const env = input.pin ? { FAKE_PI_FOLLOWUP_CWD: harness.targetDir } : {};
+  const runner = new RemoteRunner({ bridgeConfig, remoteConfig, env, onLog: () => undefined });
   cleanups.push(async () => {
     await Promise.race([
       runner.cancel("test cleanup").catch(() => undefined),
@@ -766,10 +770,300 @@ describe("Jira lifecycle synchronization and rollout", () => {
     });
   }, 60_000);
 
+  it("leaves two pool clients available while a full batch of Jira mutations is delayed", async () => {
+    const harness = await createLifecycleHarness({ jiraOverrides: { syncConcurrency: 10, syncLeaseMs: 30_000 } });
+    const { db, server, jira } = harness;
+    // Drive one worker by hand: no timers should consume the ten test operations.
+    await server.jiraService!.close();
+    await server.jiraSyncService!.close();
+    const deps = server.jiraSyncService!["deps"];
+    const sync = new JiraSyncService(deps);
+    for (let index = 0; index < 10; index++) {
+      const issue = addIssue(harness, { key: `PROJ-${900 + index}` });
+      await db.pool.query(
+        `INSERT INTO work_items (id,site_key,site_url,issue_id,issue_key,project_key,repository_owner,repository_name,
+           repository_id,issue_revision,objective_hash,snapshot_hash,mapping_snapshot,state,active)
+         VALUES (gen_random_uuid(),'primary',$1,$2,$3,'PROJ','acme','target',42,'1','','','{}','completed',false)`,
+        [jira.url, issue.issueId, issue.key],
+      );
+    }
+    let batchSize = 0;
+    const claim = deps.outbox.claimDue.bind(deps.outbox);
+    vi.spyOn(deps.outbox, "claimDue").mockImplementationOnce(async (...args) => {
+      const rows = await claim(...args);
+      batchSize = rows.length;
+      return rows;
+    });
+    let inFlight = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const post = deps.client.transitionIssue.bind(deps.client);
+    vi.spyOn(deps.client, "transitionIssue").mockImplementation(async (...args) => {
+      inFlight++;
+      try {
+        await barrier;
+        await post(...args);
+      } finally {
+        inFlight--;
+      }
+    });
+    const tick = sync.tick();
+    try {
+      await waitForCondition(() => batchSize > 0 && inFlight === batchSize, 5_000, "all leased mutations in flight");
+      expect(inFlight).toBeLessThanOrEqual(8);
+      const first = await db.pool.connect();
+      try {
+        await first.query("SELECT 1");
+        expect((await db.pool.query("SELECT 1 AS ok")).rows).toEqual([{ ok: 1 }]);
+      } finally {
+        first.release();
+      }
+    } finally {
+      release();
+      await tick;
+    }
+    await sync.tick();
+    expect(jira.transitionPosts).toHaveLength(10);
+    expect((await db.pool.query("SELECT 1 FROM jira_outbox_operations WHERE state='completed'")).rowCount).toBe(10);
+  }, 60_000);
+
+  it.each(["transition", "comment"])("fences parent Jira %s after child admission during a remote read", async (stage) => {
+    const harness = await createLifecycleHarness({
+      configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret: randomBytes(32).toString("hex") },
+        dispatchTimeoutMs: 60_000,
+      },
+      jiraOverrides: { syncLeaseMs: 30_000 },
+    });
+    const { server, db, jira, github, baseSha, headSha } = harness;
+    const issue = addIssue(harness);
+    expect((await sendReadyWebhook(harness, issue)).status).toBe(202);
+    const item = await waitForWorkItem(harness, issue.issueId, (row) => row.state === "dispatched");
+    await waitForSyncState(harness, String(item.id), (row) => row.applied_state === "in_progress");
+    await server.jiraService!.close();
+    const runId = String(item.run_id);
+    const base = {
+      repository: { owner: "acme", name: "target", id: 42 }, runId, branch: "feature/demo", baseRef: "refs/heads/main",
+      baseSha, headSha, candidateHash: "a".repeat(64), idempotencyKey: "b".repeat(64),
+    };
+    const request = await server.publications.repo.create({ ...base, state: "verified", publishable: true });
+    git(harness.bareRemote, ["fetch", "-q", harness.targetDir, `${base.branch}:refs/heads/${base.branch}`]);
+    const pr = github.addPullRequest({ owner: "acme", name: "target", headRef: base.branch, headSha, baseRef: "main", baseSha });
+    const client = server.jiraSyncService!["deps"].client;
+    let child: string | undefined;
+    const admit = async () => {
+      child = await server.feedbackService!.iterate(runId, { type: "operator", id: "77", login: "alice" }, randomUUID());
+    };
+    if (stage === "transition") {
+      const get = client.getTransitions.bind(client);
+      vi.spyOn(client, "getTransitions").mockImplementationOnce(async (id) => {
+        const transitions = await get(id);
+        await admit();
+        return transitions;
+      });
+    } else {
+      const list = client.listIssueComments.bind(client);
+      vi.spyOn(client, "listIssueComments").mockImplementationOnce(async (id, limit) => {
+        const comments = await list(id, limit);
+        await admit();
+        return comments;
+      });
+    }
+    const tx = await db.pool.connect();
+    try {
+      await tx.query("BEGIN");
+      await tx.query("UPDATE runs SET status='completed', ended_at=now() WHERE id=$1", [runId]);
+      await server.publications.repo.insertReceipt({
+        ...base, requestId: request.id, prNumber: pr.number, prUrl: pr.html_url, verifiedAt: new Date().toISOString(),
+      }, tx);
+      await tx.query("COMMIT");
+    } finally {
+      await tx.query("ROLLBACK");
+      tx.release();
+    }
+    await waitForCondition(async () => !!child && (await db.pool.query(
+      `SELECT 1 FROM jira_outbox_operations WHERE run_id=$1 AND desired_state='in_review' AND state='superseded'`, [runId],
+    )).rowCount === 1, 10_000, "superseded parent sync");
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(stage === "comment" ? 1 : 0);
+    expect(JSON.stringify(jira.issueComments(issue.issueId))).not.toContain(pr.html_url);
+    expect(await server.jiraOutbox.findSyncState(String(item.id))).toMatchObject({
+      desiredState: "in_progress", desiredSnapshot: { runId: child, publication: null }, appliedState: "in_progress",
+    });
+  }, 60_000);
+
+  it("takes a signed review through a pinned child, fresh finish and the same verified Jira PR", async () => {
+    const webhookSecret = "dedicated-review-webhook-secret-for-jira";
+    const harness = await createLifecycleHarness({
+      configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret },
+        dispatchTimeoutMs: 60_000,
+      },
+      jiraOverrides: { effortFieldId: "customfield_10043" },
+    });
+    const { server, github, jira, bareRemote, tempDir } = harness;
+    // Drive the worker explicitly so the negative identity case cannot race the next delivery.
+    const feedback = server.feedbackService!;
+    await feedback.close();
+    const issue = addIssue(harness, { summary: "factory:push supervised revision" });
+    jira.setExtraField(issue.issueId, "customfield_10043", "high");
+    expect((await sendReadyWebhook(harness, issue)).status).toBe(202);
+    const item = await waitForWorkItem(harness, issue.issueId, (row) => row.state === "dispatched");
+    const parentId = String(item.run_id);
+    const parentOperator = await connectOperator(harness, parentId);
+    await attachApprovalResponder(harness, parentOperator, parentId, issue.issueId, { finishChoice: "push_pr" });
+    const transport = {
+      model: "kimi-k3.1-pro", thinking_level: "high", execution_mode: "inline",
+      start_mode: "automatic", supervision_policy: "factory_v1",
+    };
+    const initial = github.dispatchRequests[0]!.inputs;
+    expect(initial).toMatchObject({ ...transport, control_plane_run_id: parentId });
+    const parent = createLifecycleRunner(harness, {
+      runId: parentId, githubRunId: 9401, objective: initial.objective!, thinkingLevel: "high",
+    });
+    parent.start();
+    await waitForPublicationState(harness, parentId, "verified");
+    parentOperator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    await parentOperator.waitFor((event) => event.type === "run_finalized");
+    expect((await parent.stopped).exitCode).toBe(0);
+    const prior = (await server.publications.receiptForRun(parentId))!;
+    const states: string[] = [];
+    const observe = async (state: JiraSyncCategory, status: string) => {
+      await waitForIssueStatus(harness, issue.issueId, status);
+      const sync = await waitForSyncState(harness, String(item.id), (row) => row.applied_state === state);
+      states.push(String(sync.applied_state));
+    };
+    await observe("in_review", "In Review");
+
+    const user = { id: 77, login: "reviewer", type: "User" };
+    const review = {
+      id: 91, user, commit_id: prior.headSha, state: "CHANGES_REQUESTED",
+      body: `@agent-actions-console private-review-fix ${webhookSecret}`,
+      pull_request_url: `https://api.github.com/repos/acme/target/pulls/${prior.prNumber}`,
+    };
+    const payload = {
+      repository: { id: 42, full_name: "acme/target" }, sender: user,
+      pull_request: { number: prior.prNumber, head: { sha: prior.headSha } },
+    };
+    github.setFeedbackResponse("acme", "target", "collaborators/reviewer/permission", { user, permission: "write" });
+    // A signed inline request whose live author differs is not authorization.
+    github.setFeedbackResponse("acme", "target", "pulls/comments/91", { ...review, user: { ...user, id: 78 } });
+    expect((await sendGitHubFeedback(server.url, webhookSecret, "pull_request_review_comment", {
+      ...payload, action: "created", comment: review,
+    })).status).toBe(202);
+    await feedback.tick();
+    expect(github.dispatchRequests).toHaveLength(1);
+    const ignored = await harness.db.pool.query("SELECT state, result_code FROM github_feedback_deliveries");
+    expect(ignored.rows).toEqual([{ state: "ignored", result_code: "unverified" }]);
+    github.setFeedbackResponse("acme", "target", `pulls/${prior.prNumber}/reviews/91`, review);
+    expect((await sendGitHubFeedback(server.url, webhookSecret, "pull_request_review", {
+      ...payload, action: "submitted", review,
+    })).status).toBe(202);
+    await feedback.tick();
+    expect(github.dispatchRequests).toHaveLength(2);
+    const inputs = github.dispatchRequests[1]!.inputs;
+    const childId = inputs.control_plane_run_id!;
+    expect(childId).not.toBe(parentId);
+    expect(inputs).toMatchObject({
+      ...transport, target_ref: prior.headSha, objective: "Address verified pull request feedback",
+    });
+    const child = await harness.db.pool.query(
+      `SELECT objective, feedback_actor_id, feedback_trigger, parent_run_id, publication_receipt_id, work_item_id
+       FROM runs WHERE id=$1`, [childId],
+    );
+    expect(child.rows[0]).toMatchObject({
+      feedback_actor_id: "77", feedback_trigger: "mention", parent_run_id: parentId,
+      publication_receipt_id: prior.receiptId, work_item_id: item.id,
+      objective: expect.stringContaining("private-review-fix"),
+    });
+    expect(child.rows[0].objective).not.toContain(webhookSecret);
+    expect(JSON.stringify([inputs, await server.audit.listRecent()])).not.toContain("private-review-fix");
+    await observe("in_progress", "In Progress");
+
+    const targetDir = join(tempDir, "followup");
+    git(tempDir, ["clone", "--quiet", "--no-checkout", bareRemote, targetDir]);
+    git(targetDir, ["checkout", "--quiet", "--detach", inputs.target_ref!]);
+    git(targetDir, ["remote", "set-url", "origin", "https://github.com/acme/target.git"]);
+    const operator = await connectOperator(harness, childId);
+    const runner = createLifecycleRunner({
+      ...harness, targetDir, sessionDir: join(tempDir, "child-sessions"), artifactDir: join(tempDir, "child-artifacts"),
+    }, {
+      runId: childId, githubRunId: 9402, objective: inputs.objective!, pin: inputs.target_ref!, thinkingLevel: "high",
+    });
+    runner.start();
+    const dialog = await operator.waitFor((event) => event.type === "extension_ui_request" && event.payload.method === "select");
+    if (dialog.type !== "extension_ui_request") throw new Error("Expected a finish dialog");
+    const choice = "Update existing pull request";
+    expect(dialog.payload).toMatchObject({ title: expect.stringMatching(/^Finish approval/), options: [choice, "Keep branch (no push)"] });
+    const prompts = await harness.db.pool.query(
+      "SELECT request->>'message' AS message FROM commands WHERE run_id=$1 AND command_type='prompt' AND sender='bootstrap'",
+      [childId],
+    );
+    expect(prompts.rows).toEqual([{ message: child.rows[0].objective }]);
+    await waitForPublicationState(harness, childId, "awaiting_approval");
+    const pending = (await server.publications.snapshotForRun(childId))!;
+    expect(pending.candidate?.followup).toMatchObject({ publicationReceiptId: prior.receiptId, priorHeadSha: prior.headSha });
+    expect(pending.candidate?.diff.files.map((file) => file.path)).toEqual(["review-fix.txt"]);
+    expect(git(targetDir, ["branch", "--show-current"])).toBe(prior.branch);
+    expect(git(targetDir, ["rev-parse", "HEAD^"])).toBe(prior.headSha);
+    const remoteHead = () => git(bareRemote, ["rev-parse", `refs/heads/${prior.branch}`]);
+    expect(remoteHead()).toBe(prior.headSha);
+    expect(await server.publications.receiptForRun(childId)).toBeNull();
+    const waiting = await waitForSyncState(harness, String(item.id), (row) =>
+      row.desired_state === "waiting_for_human" && row.applied_version === row.desired_version);
+    expect(waiting).toMatchObject({
+      applied_state: "waiting_for_human", desired_snapshot: { runId: childId, publication: null },
+    });
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(1);
+    operator.send({
+      type: "dialog_response", requestId: dialog.payload.requestId, response: { value: choice },
+      publicationRequestId: pending.requestId, candidateHash: pending.candidateHash!,
+    }, nextCommandId("update"));
+    await operator.waitFor((event) => event.type === "workflow_report" && event.payload.reportType === "approval" &&
+      event.payload.approvalKind === "finish" && event.payload.approved === true && event.payload.selectedChoice === choice);
+    // Stop while waiting for publication, not after observing a receipt.
+    operator.send({ type: "shutdown" }, nextCommandId("shutdown"));
+    expect(await operator.waitFor((event) => event.type === "run_finalized")).toMatchObject({
+      payload: { status: "completed", finishOption: "push_pr", publicationReceipt: { runId: childId, prNumber: prior.prNumber } },
+    });
+    expect((await runner.stopped).exitCode).toBe(0);
+    expect(await server.runs.findById(childId)).toMatchObject({ githubRunId: 9402, ref: prior.headSha, sha: prior.headSha });
+    const orchestration = await server.orchestrationRepo.snapshot(childId);
+    expect(orchestration).toMatchObject({
+      supervisionPolicy: "factory_pr_followup_v1", factoryState: "completed", verificationException: null,
+      gates: { bootstrap: "satisfied", execution: "completed", review: "completed", verification: "passed", publication: "verified" },
+      approvals: [{
+        kind: "finish", approved: true, selectedChoice: choice, actorId: "dev", dialogRequestId: dialog.payload.requestId,
+        publicationRequestId: pending.requestId, candidateHash: pending.candidateHash, approvalConsumedAt: expect.any(String),
+      }],
+    });
+    const originalDecision = await server.orchestrationRepo.findLatestFinishApproval(parentId);
+    expect(originalDecision?.approved).toBe(true);
+    expect(orchestration!.approvals[0]!.id).not.toBe(originalDecision!.id);
+    expect(await server.publications.receiptForRun(parentId)).toEqual(prior);
+    const updated = (await server.publications.receiptForRun(childId))!;
+    expect(updated).toMatchObject({
+      revision: 2, previousReceiptId: prior.receiptId, prNumber: prior.prNumber, prUrl: prior.prUrl,
+      headSha: git(targetDir, ["rev-parse", "HEAD"]), baseSha: prior.baseSha, verificationSource: "github_api",
+    });
+    expect(remoteHead()).toBe(updated.headSha);
+    expect(github.pullCreateRequests).toHaveLength(1);
+    expect(github.pulls).toMatchObject([{ number: prior.prNumber, merged: false, state: "open" }]);
+    await observe("in_review", "In Review");
+    expect(states).toEqual(['in_review','in_progress','in_review']);
+    await waitForWorkItem(harness, issue.issueId, (row) => row.run_id === childId && row.active === false);
+    expect(await server.jiraOutbox.syncSnapshotForWorkItem(String(item.id))).toMatchObject({
+      verifiedPublication: { receiptId: updated.receiptId, prUrl: prior.prUrl },
+    });
+    expect(jira.transitionPosts.filter((post) => post.targetStatus?.name === "In Review")).toHaveLength(2);
+  }, 180_000);
+
   it(
     "runs To Do -> Ready -> supervised factory -> verified PR -> Jira In Review with no auto-merge or Done",
     async () => {
-      const harness = await createLifecycleHarness();
+      const harness = await createLifecycleHarness({ configOverrides: {
+        githubFeedback: { repositories: ["acme/target=42"], webhookSecret: "dedicated-feedback-secret-for-jira-test" },
+        dispatchTimeoutMs: 60_000,
+      } });
       const issue = addIssue(harness, {
         key: "PROJ-301",
         summary: "factory:push lifecycle delivery",
@@ -972,6 +1266,46 @@ describe("Jira lifecycle synchronization and rollout", () => {
         [issue.issueId],
       );
       expect(afterConflict.rows[0]).toEqual({ work_items: "1", runs: "1" });
+
+      // Queue the stale closure behind the admission's row lock. Both readers
+      // see the finished parent until admission commits the child pointer.
+      const { server, db } = harness;
+      await server.jiraService!.close();
+      await db.pool.query("UPDATE work_items SET active=true, state='dispatched' WHERE id=$1", [workItem.id]);
+      const blocker = await db.pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT id FROM work_items WHERE id=$1 FOR UPDATE", [workItem.id]);
+        const iterate = () => fetch(`${server.url}/api/runs/${runId}/iterate`, {
+          method: "POST", headers: { authorization: `Bearer ${DEV_OPERATOR_TOKEN}`, "idempotency-key": randomUUID() },
+        });
+        const waiting = (count: number) => waitForCondition(async () => {
+          const blocked = await db.pool.query(`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+            AND wait_event_type='Lock' AND query LIKE '%work_items%'`);
+          return blocked.rows.length >= count;
+        }, 5_000, "work item lock wait");
+        const iteration = iterate();
+        await waiting(1);
+        const staleClosure = server.jiraRepo.closeEndedWorkItems();
+        await waiting(2);
+        await blocker.query("COMMIT");
+        const response = await iteration;
+        expect(response.status).toBe(202);
+        const { runId: child } = await response.json() as { runId: string };
+        expect(await staleClosure).toBe(0);
+        const linked = await server.jiraRepo.findWorkItemById(String(workItem.id));
+        expect(linked).toMatchObject({ runId: child, active: true, publicationRef: null,
+          priorPublicationRef: { receiptId: receipt!.receiptId } });
+        expect((await server.runs.findById(child))?.workItemId).toBe(workItem.id);
+        const { desiredState } = (await server.jiraOutbox.syncSnapshotForWorkItem(String(workItem.id)))!;
+        expect(desiredState).toBe('in_progress');
+        await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [child]);
+        await server.jiraRepo.closeEndedWorkItems();
+        expect((await iterate()).status).toBe(202);
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+      }
 
       // No secrets, raw issue content, or credentials in DB/audit/outbox/comments.
       const scans = await Promise.all([

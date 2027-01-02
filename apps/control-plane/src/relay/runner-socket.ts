@@ -9,9 +9,11 @@ import {
   type BridgeEvent,
   type CheckpointResumeDescriptor,
   type ControlToRunnerFrame,
+  type PublicationPolicy,
   type RelayErrorCode,
   type RunnerRegistration,
   type RunnerToControlFrame,
+  type RunTimerSupport,
 } from "@agent-actions-console/protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import type { AuditRepository } from "../audit.js";
@@ -122,6 +124,7 @@ class RunnerRecord implements RunnerConnection {
   cleaned = false;
   invalidFrames = 0;
   lastSeenAt = Date.now();
+  timer?: RunnerConnection["timer"];
   isAlive = true;
   eventChain: Promise<void> = Promise.resolve();
   pendingEvents = 0;
@@ -131,7 +134,7 @@ class RunnerRecord implements RunnerConnection {
   finalReplayOnly = false;
   replayFinalSequence: number | null = null;
 
-  constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext) {
+  constructor(connectionId: string, socket: WebSocket, auth: RunnerAuthContext, readonly runTimer?: RunTimerSupport) {
     this.connectionId = connectionId;
     this.socket = socket;
     this.auth = auth;
@@ -186,8 +189,8 @@ export class RunnerSocketManager {
     this.now = deps.now ?? Date.now;
   }
 
-  handleConnection(socket: WebSocket, auth: RunnerAuthContext = { kind: "dev-token" }): void {
-    const record = new RunnerRecord(randomUUID(), socket, auth);
+  handleConnection(socket: WebSocket, auth: RunnerAuthContext = { kind: "dev-token" }, runTimer?: RunTimerSupport): void {
+    const record = new RunnerRecord(randomUUID(), socket, auth, runTimer);
     this.records.add(record);
     this.deps.metrics.inc("runner_connections_total");
     this.deps.metrics.set("runner_connections_active", this.records.size);
@@ -350,6 +353,9 @@ export class RunnerSocketManager {
       case "runner_heartbeat": {
         record.isAlive = true;
         if (record.registered && record.runId) {
+          record.timer = record.runTimer && frame.timer
+            ? { reason: frame.timer.reason, expiresAt: this.now() + frame.timer.remainingMs }
+            : undefined;
           sendFrame(
             record.socket,
             {
@@ -389,6 +395,9 @@ export class RunnerSocketManager {
           return;
         }
         const event = this.deps.redactor.redactEvent(frame.event);
+        if (event.type === "run_state" || event.type === "agent_start" || event.type === "run_finalized") {
+          record.timer = undefined;
+        }
         record.pendingEvents += 1;
         this.updatePendingEventsGauge();
         record.eventChain = record.eventChain
@@ -417,6 +426,27 @@ export class RunnerSocketManager {
     if (!consumed) {
       throw new RegistrationRejection("INVALID_REGISTRATION", "OIDC token replay detected");
     }
+  }
+
+  private async followupRegistrationPolicy(
+    run: RunRecord,
+    registration: RunnerRegistration,
+    auth: RunnerAuthContext,
+  ): Promise<PublicationPolicy> {
+    const policy = await this.deps.publications?.policyForRun(run.id).catch(() => null);
+    const pin = policy?.followup?.priorHeadSha;
+    if (
+      !policy || !pin ||
+      (registration.controlPlaneRunId !== run.id && auth.kind !== "session") ||
+      run.dispatchRequestId === null || (run.dispatchState !== "pending" && run.dispatchState !== "dispatched") ||
+      registration.startMode !== "automatic" || registration.supervisionPolicy !== "factory_v1" ||
+      registration.sha !== pin || registration.ref !== pin ||
+      !run.model || !this.deps.config.allowedModels.includes(run.model) || registration.model !== run.model ||
+      (registration.thinkingLevel ?? null) !== run.thinkingLevel || registration.executionMode !== run.executionMode
+    ) {
+      throw new RegistrationRejection("INVALID_REGISTRATION", "Registration does not match the pinned follow-up");
+    }
+    return policy;
   }
 
   private async handleRegister(record: RunnerRecord, registration: RunnerRegistration): Promise<void> {
@@ -490,6 +520,7 @@ export class RunnerSocketManager {
 
     let run: RunRecord | null = null;
     let wasExisting = false;
+    let publicationPolicy: PublicationPolicy | undefined;
     const controlPlaneRunId = registration.controlPlaneRunId;
     const oidcWorkflowRepository =
       record.auth.kind === "oidc"
@@ -580,6 +611,11 @@ export class RunnerSocketManager {
           "Registration workflowRef does not match pending run",
         );
       }
+      // Validate before a first registration can bind or rewrite the target identity.
+      const followup = run.orchestration?.supervisionPolicy === "factory_pr_followup_v1";
+      if (followup) {
+        publicationPolicy = await this.followupRegistrationPolicy(run, registration, record.auth);
+      }
       const workflowRepository =
         oidcWorkflowRepository ??
         run.workflowRepository ??
@@ -587,9 +623,17 @@ export class RunnerSocketManager {
         registration.repository;
       if (
         record.auth.kind === "oidc" &&
-        (claimRepository(record.auth) !== registrationRepository(registration) ||
+        (followup || claimRepository(record.auth) !== registrationRepository(registration) ||
           record.auth.claims.repositoryId !== registration.repository.id)
       ) {
+        // OIDC was freshly verified against registration above. The original
+        // checkout credential may expire before the runner session is renewed;
+        // never waive its TTL for the first connection or grant another checkout.
+        const renewal = followup && run.runnerConnectedAt !== null && run.checkoutBindingHash !== null &&
+          run.resumeFromCheckpointId === null && run.resumeFromRunId === null &&
+          run.githubRunId === record.auth.claims.runId && run.githubRunAttempt === record.auth.claims.runAttempt &&
+          run.workflowRef === record.auth.claims.ref && run.workflowSha === record.auth.claims.sha &&
+          run.ref === registration.ref && run.sha === registration.sha;
         const grant = await this.deps.pool.query<{ ok: number }>(
           `SELECT 1 AS ok
              FROM runner_checkout_grants
@@ -599,7 +643,7 @@ export class RunnerSocketManager {
               AND github_run_attempt = $4
               AND repository_id = $5
               AND ref = $6
-              AND expires_at > $7
+              AND (expires_at > $7 OR ($8 AND repository_owner=$9 AND repository_name=$10))
             LIMIT 1`,
           [
             run.id,
@@ -609,12 +653,15 @@ export class RunnerSocketManager {
             registration.repository.id,
             registration.ref,
             new Date(this.now()).toISOString(),
+            renewal,
+            registration.repository.owner,
+            registration.repository.name,
           ],
         );
         if ((grant.rowCount ?? 0) !== 1) {
           throw new RegistrationRejection(
             "INVALID_REGISTRATION",
-            "Cross-repository runner registration requires an issued checkout grant",
+            "Runner registration requires an issued checkout grant",
           );
         }
       }
@@ -808,7 +855,9 @@ export class RunnerSocketManager {
         "Registration startMode does not match the stored run policy",
       );
     }
-    if (
+    if (orchestrationRecord.supervisionPolicy === "factory_pr_followup_v1") {
+      publicationPolicy ??= await this.followupRegistrationPolicy(run, registration, record.auth);
+    } else if (
       registration.supervisionPolicy !== undefined &&
       registration.supervisionPolicy !== orchestrationRecord.supervisionPolicy
     ) {
@@ -893,6 +942,9 @@ export class RunnerSocketManager {
       };
     }
 
+    if (!finalReplayOnly) {
+      publicationPolicy ??= await this.deps.publications?.policyForRun(run.id);
+    }
     record.setRunId(run.id);
     record.registered = true;
     const registered = this.deps.registry.registerRunner(record);
@@ -987,7 +1039,7 @@ export class RunnerSocketManager {
       ttlMs: config.runnerSessionTtlMs,
       oidcJtiHash:
         record.auth.kind === "oidc" ? sha256Hex(`jti:${record.auth.claims.jti}`) : null,
-    });
+    }, undefined, this.now());
     // Rotate away the previous session before acknowledging the reconnect so
     // the old token cannot race a fresh handshake.
     if (record.auth.kind === "session" && record.auth.session.id !== session.id) {
@@ -996,7 +1048,6 @@ export class RunnerSocketManager {
         .catch(() => undefined);
     }
 
-    const publicationPolicy = await this.deps.publications?.policyForRun(run.id);
     const sent = sendFrame(
       record.socket,
       {
@@ -1005,6 +1056,7 @@ export class RunnerSocketManager {
         runId: run.id,
         lastPersistedSequence: connected.latestSequence,
         heartbeatIntervalMs: config.heartbeatIntervalMs,
+        ...(record.runTimer ? { runTimer: record.runTimer } : {}),
         sessionToken: session.token,
         ...(resume !== undefined ? { resume } : {}),
         ...(publicationPolicy !== undefined ? { publicationPolicy } : {}),
@@ -1349,6 +1401,7 @@ export class RunnerSocketManager {
             details: { status: finalized.event.payload.status, reason: finalized.event.payload.reason },
           });
         }
+        await this.deps.publications?.onRunnerOffline(runId).catch(() => undefined);
         this.deps.registry.broadcast(runId, finalized.event);
         await this.deps.orchestration.refreshRun(runId).catch(() => undefined);
         return true;

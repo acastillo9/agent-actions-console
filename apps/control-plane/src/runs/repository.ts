@@ -11,6 +11,7 @@ import {
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type PublicationSnapshot,
+  type PrFeedbackSnapshot,
   type RunSourceRef,
   type StartMode,
   type SupervisionPolicy,
@@ -119,6 +120,7 @@ export interface RunSummary {
   finishOption?: FinishOptionId | null;
   source?: RunSourceRef;
   jiraSync?: JiraSyncRunSnapshot;
+  prFeedback?: PrFeedbackSnapshot;
 }
 
 export interface RunDetail extends RunSummary {
@@ -623,13 +625,13 @@ export class RunsRepository {
 
   /** The original branch is pinned in each resume dispatch so a second checkpoint
    * remains publishable even after retention removes its earliest ancestor. */
-  async publicationBaseRef(run: RunRecord): Promise<string | null> {
+  async publicationBaseRef(run: RunRecord, db: Queryable = this.pool): Promise<string | null> {
     if (run.resumeFromCheckpointId === null && run.resumeFromRunId === null) {
       const ref = normalizePublicationBaseRef(run.ref);
       return ref && ref.length <= PUBLICATION_LIMITS.maxBaseRefChars ? ref : null;
     }
     if (run.ref !== run.sha || run.dispatchRequestId === null) return null;
-    const result = await this.pool.query<{ base_ref: string | null }>(
+    const result = await db.query<{ base_ref: string | null }>(
       `SELECT request->>'publicationBaseRef' AS base_ref FROM dispatch_requests
        WHERE id = $1 AND run_id = $2 AND repository_id = $3
          AND request->>'targetRef' = $4 AND request->>'checkpointId' = $5
@@ -777,6 +779,7 @@ export class RunsRepository {
          updated_at = now()
        WHERE id = $1
          AND workflow_repository_id = $8
+         AND ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
          AND (github_run_id IS NULL OR github_run_id = $2)
          AND (github_run_attempt IS NULL OR github_run_attempt = $3)
        RETURNING ${runColumns}`,
@@ -903,7 +906,10 @@ export class RunsRepository {
       `SELECT ${runColumns} FROM runs
        WHERE status = 'queued'
          AND ended_at IS NULL
-         AND github_run_id IS NULL
+         -- A checkout grant binds the Actions attempt before the child has
+         -- connected. Checkout or initial registration can still fail.
+         AND (github_run_id IS NULL OR (parent_run_id IS NOT NULL AND runner_connected_at IS NULL))
+         AND runner_connection_id IS NULL
          AND dispatch_state IN ('pending','dispatched')
          AND COALESCE(dispatched_at, created_at) < $1
        ORDER BY created_at ASC
@@ -947,7 +953,7 @@ export class RunsRepository {
          runner_last_seen_at = now(),
          runner_disconnected_at = NULL,
          updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND ended_at IS NULL AND result IS NULL
        RETURNING ${runColumns}`,
       [runId, connectionId],
     );

@@ -55,6 +55,13 @@ request a new finish decision. **Waiting for approval** indicates a pending appr
 **Waiting for input** indicates an ordinary dialog. Jira can show **Waiting for Human** for all
 three cases.
 
+For a blocked `factory_v1` run, repository approvers and admins can select **Verification exception**.
+Review the unresolved checks, explain why the exception is justified in up to 500 characters and
+choose **Record exception**. This waives verification for the rest of this run, including later
+checks. The dashboard keeps the failed results and displays the exception and its author. Ask the
+agent to request a fresh finish decision when the other requirements are met. The exception grants
+no permission to publish and does not carry over to a resume. PR follow-ups require passing checks.
+
 ### Approvals
 
 The **ApprovalCard** renders pending approvals backed by their live dialog. See

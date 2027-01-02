@@ -270,15 +270,15 @@ export class JiraSyncService {
           this.deps.metrics.inc("jira_sync_dead_letters_total");
         }
       }
-      // One operation uses at most one connection at a time. Leave room for
-      // runner events and operator commands even at maximum sync concurrency.
-      const syncCapacity = Math.max(1, this.deps.pool.options.max - 2);
+      // A fenced Jira POST holds a client. Leave two slots for other work in
+      // the shared pool and don't start leases for items waiting on a slot.
+      const capacity = Math.max(1, this.deps.pool.options.max - 2);
       const claimed = await this.outbox
         .claimDue(
           this.ownerId,
           nowIso,
           this.deps.jira.syncLeaseMs,
-          Math.min(this.deps.jira.syncConcurrency, syncCapacity),
+          Math.min(this.deps.jira.syncConcurrency, capacity),
           this.deps.jira.syncMaxAttempts,
         )
         .catch(() => [] as JiraOutboxOperationRecord[]);
@@ -492,7 +492,12 @@ export class JiraSyncService {
         throw new JiraSyncPermanentError("transition", "transition_not_available");
       }
       try {
-        await this.deps.client.transitionIssue(workItem.issueId, selected.id);
+        const transitionId = selected.id;
+        const written = await this.outbox.withCurrentOperation(operation, this.ownerId, async () => {
+          await this.deps.client.transitionIssue(workItem.issueId, transitionId);
+          return true;
+        });
+        if (!written) return;
       } catch (error) {
         if (error instanceof JiraApiError && error.status === 409) {
           const refreshed = await this.deps.client.getIssue(workItem.issueId);
@@ -575,7 +580,10 @@ export class JiraSyncService {
         }
         let reused = commentId !== null;
         if (commentId === null) {
-          const created = await this.deps.client.addIssueComment(workItem.issueId, toAdf(text));
+          const created = await this.outbox.withCurrentOperation(operation, this.ownerId, () =>
+            this.deps.client.addIssueComment(workItem.issueId, toAdf(text)),
+          );
+          if (!created) return;
           commentId = created.id;
           reused = false;
         }

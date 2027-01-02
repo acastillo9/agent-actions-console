@@ -263,18 +263,20 @@ See [runner configuration](operations.md#github-actions-workflow) and the
    commands, bounded safe repo-relative paths (rejecting traversal/absolute/backslash/NUL/symlink/
    `.git`), bounded untracked/committed/working/session data, and explicit limit failures. The
    control plane encrypts/stores artifacts in the local AES-256-GCM artifact store (session JSONL,
-   Git bundle/working patch/untracked archive, metadata hashes/sizes) with 30-day retention; old
-   runs finalize `checkpointed`, not `completed`. Resume is a fresh fixed workflow dispatch from an
+   Git bundle/working patch/untracked archive, metadata hashes/sizes) with 30-day retention.
+   Each upload has its own storage prefix. The control plane rechecks the run and commits checkpoint
+   and artifact records together before the runner finalizes `checkpointed`. Resume is a fresh fixed workflow dispatch from an
    available, unexpired checkpoint (admin authorized, idempotency-cleared, active-resume guarded):
    restore Git first (base SHA must match, branch/untracked conflicts fail closed, no
    reset/clean/stash/delete/overwrite), verify repository identity, protocol/bridge/Pi/Superpowers
    versions, model/execution mode, artifact hashes/sizes, and session JSONL syntax; start Pi with
    the restored session file (`--session`), verify session id, leaf and message count via supported
-   state/entries/messages RPC APIs before prompts, deliver the optional settled plain-text answer
+   state/entries RPC APIs before prompts, deliver the optional settled plain-text answer
    at most once and record the result in `checkpoint_restored`. In-flight tools/subagents/commands/dialogs are
    never restored; finish/push/PR side effects are never replayed; prior history stays immutable
    and lineage records ancestor run ids. A live runner process cannot be resumed.
-   Resume inherits the finalized source's supervision policy. The control plane checks availability
+   Resumes preserve `legacy` or `factory_v1` supervision. A PR follow-up resumes with all
+   `factory_v1` gates and no publishing rights. The control plane checks availability
    and competing resumes under the repository dispatch lock. The checkout ref and SHA both identify
    the checkpoint base commit. For factory runs the host also saves the normalized original target
    branch as `publicationBaseRef` in the hashed dispatch request, including across repeated resumes.
@@ -288,7 +290,11 @@ See [runner configuration](operations.md#github-actions-workflow) and the
    the runner stops new work, waits for a safe boundary, captures/finalizes `checkpointed` when
    safe or fails closed (`checkpoint_unsafe_boundary`) otherwise before GitHub termination. A
    deadline timer still bounds a job that never starts; a run mid-Pi-spawn defers inactivity only
-   to the startup timeout.
+   to the startup timeout. At inactivity expiry a settled or safely restored idle session uses
+   the normal encrypted checkpoint path (`checkpoint_inactivity`) with storage configured and no
+   publication in progress. Active work is ineligible. Pending dialogs retain their separate timeout. The runner
+   sends its next timer and remaining duration in heartbeat frames. The current connection owns
+   that estimate, and run detail exposes it to the dashboard with a five-minute warning.
 9. **Limits/redaction/retention/audit:** Central control-plane redaction (configured secret values
    and common token/JWT/bearer/cookie/key patterns) is applied to every incoming event payload
    before persistence/broadcast/ack (deterministic so idempotent retries hash equally), and to
@@ -447,7 +453,7 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
   lifecycle options, and checkpointed finalization. Runner-session-authenticated HTTP calls
   (publication candidate/bundle/failure and checkpoints) retry once after HTTP 401 by refreshing
   the session token via forced auth reconnect; failures surface instead of being log-only. `checkpoint.ts` implements bounded read-only
-  capture (session JSONL inside configured session dir, Git bundle for committed changes using
+  capture (session JSONL up to 16 MiB inside the configured session dir, Git bundle for committed changes using
   HEAD prerequisite, binary working patch, base64 JSON untracked archive with safe path/symlink/
   size limits) and restore (repository remote/identity/HEAD/clean-workspace checks, branch/conflict
   rejection, Git bundle verify/fetch/checkout into new branch, `git apply --binary`, no-overwrite
@@ -455,7 +461,7 @@ quadratic, so a separate scan budget sends high-cardinality histories to the bou
   compatibility). `pi/process.ts`/`pi/session.ts` support deferred args/`--session` restored file,
   pending request counts; `run.ts` adds active tool/command tracking, safe-boundary checks
   (including checkpoint abort path bypassing command guard), checkpoint command/event/upload,
-  restored session verification (`get_state`/`get_entries`/`get_messages`, session file path),
+  restored session verification (`get_state`, `get_entries` from the saved cursor, session file path),
   once-only pending answer delivery, resume failure classification, and `checkpoint_restored`;
   `lifecycle.ts` adds deadline safe-boundary checkpoint/finalization, awaiting-human timeout
   without auto-approval, checkpointed outcome (no finish metadata synthesis), and resume failure
@@ -622,7 +628,7 @@ flowchart LR
   policy/config and distinct dispatch/publisher app IDs (`describeConfig` omits secrets).
   `PublisherGitHubClient` requests repository-scoped installation tokens with only
   `contents: write` + `pull_requests: write`; `FixedPublisher` uses isolated temp Git config/home/
-  empty hooks, fixed argv `shell:false`, remote fetch/verify of base/bundle/ancestry/tree/diff/
+  empty hooks for initial publication, fixed argv `shell:false`, remote fetch/verify of base/bundle/ancestry/tree/diff/
   candidate hash, no candidate code execution, exact feature ref push only (no force/tags/delete/
   base/arbitrary remote), same-head retry, `remote_conflict` on different head, fixed redacted PR
   template, exact PR reuse/create conflict handling, uncertain create/query recovery, independent
@@ -641,6 +647,48 @@ flowchart LR
   unverified/PR-less results fail visibly (`publication_failed`/`workflow_incomplete`). Run detail
   exposes bounded `publication`; `RunResult` distinguishes reported vs verified receipts; checkpoint/
   resume never creates/replays publication.
+
+## Iterating on a verified PR (AAC-17)
+
+A follow-up is a new run, not a reopened session. With [explicit opt-in](./operations.md#verified-pr-follow-ups-aac-17),
+`POST /api/runs/:id/iterate` and the leased GitHub webhook worker share one admission path.
+`github_feedback_deliveries` deduplicates delivery IDs and source identities. `github_feedback_prs`
+tracks the latest receipt, cached current-head checks and automatic repair heads per repository ID
+and PR number. Status refresh and signed event resolution use the selected receipt's unique
+publication request, not the most recent PR from the same run. Refreshing the cache never
+requests work. Run list and detail show the revision,
+CI freshness, budget and active child or eligible action; a historical receipt cannot become current
+just because the newest run expires.
+
+1. Re-read GitHub and require the current verified PR. Serialize admission under the existing
+   dispatch limits and PR lock. Link the initiating actor, trigger, `parent_run_id` and
+   `publication_receipt_id` in the pending transaction. Wait for the publisher's run to end;
+   only one attempt may be live, including checkpoints and resumes. A concurrent manual request
+   can return the active child. Mentions use a server-derived quota namespace separate from the
+   operator's manual dispatch quota, without changing the initiating identity used for approval.
+   Admitted CI work spends a round even if dispatch or execution fails.
+2. Reuse protocol v1 and the trusted workflow. Inherit model, thinking level and execution mode;
+   send `automatic`, `factory_v1`, the verified head SHA as target ref, and only the placeholder
+   `Address verified pull request feedback`. Production requires matching OIDC, checkout grant
+   and correlated registration including exact ref **and** SHA. Only the host supplies
+   `factory_pr_followup_v1`, the immutable PR target and the redacted feedback objective. The
+   runner attaches the clean pinned checkout to the exact feature branch before Pi starts.
+   Binding a checkout attempt is not a runner connection: an overdue child that never connects
+   is finalized once, preserving any cancellation and releasing the PR for a fresh request.
+3. Reuse automatic bootstrap, skipping only design and plan. Require fresh execution, review,
+   passing verification with no unresolved failures or exception, and a structured finish.
+   `keep_branch` does not publish. Updating binds a new independent human decision to the exact
+   request and candidate, including previous receipt, PR, prior head and original base ref/SHA.
+   Preview, bundle and verify the delta from the prior head. Only the fixed publisher can advance
+   that feature ref. It verifies the same open PR at the new SHA before appending the next
+   `publication_receipts` revision. No PR creation on this path.
+4. Admission also transfers the existing Jira work item to the child under the issue lock.
+   Preserve earlier evidence separately for Ready re-entry protection. The monotonic outbox
+   moves **In Review → In Progress** and can return to **In Review** only on this child's own
+   verified receipt. Waiting, failed, cancelled, checkpointed and non-publishing outcomes still
+   follow the ordinary mappings. Stale closure checks the owner and cannot close the new run.
+   After remote reads, the outbox locks just the work item, desired state and processing lease
+   to fence each Jira mutation and applied-state commit against a concurrent handoff.
 
 ## Jira Cloud intake and dispatch scheduling (Plan 3)
 

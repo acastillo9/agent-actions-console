@@ -28,6 +28,7 @@ import {
   Ticket,
   XCircle,
 } from "../components/Icons";
+import { PrFeedback } from "../components/PrFeedback";
 import { NewRun } from "../components/NewRun";
 import { safeHttpsUrl } from "../components/publicationEvidence";
 
@@ -690,7 +691,8 @@ export function RunList({
                 const timestamp = run.endedAt ?? run.updatedAt;
                 const timestampLabel = run.endedAt ? "Ended" : "Updated";
                 const hasFooter = Boolean(
-                  run.source ||
+                  run.prFeedback ||
+                    run.source ||
                     run.jiraSync?.verifiedPublication ||
                     run.bootstrapError ||
                     run.dispatchError,
@@ -819,6 +821,7 @@ export function RunList({
 
                     {hasFooter ? (
                       <div className="run-item-footer">
+                        {run.prFeedback ? <PrFeedback run={run} session={session} onOpen={onOpen} /> : null}
                         {run.source || run.jiraSync?.verifiedPublication ? (
                           <div className="run-footer-links">
                             {run.source ? (

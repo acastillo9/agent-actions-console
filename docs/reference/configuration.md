@@ -45,7 +45,7 @@ required security control is missing or unsafe.
 | `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication. Production fails closed when enabled without complete Publisher App/allowlist/encrypted artifact config. |
 | `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | Required when `PUBLISHING_ENABLED=true` | Separate least-privilege Publisher App (must differ from dispatch App) installed only on exact allowlisted repositories; installation tokens request only `contents: write` + `pull_requests: write`. |
 | `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher GitHub API base URL override. |
-| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` / `PUBLISHER_TEMP_DIR` | `1` / `60000` / `60000` / `5` / OS temp | Bounded single-node worker concurrency, DB lease, Git/API timeout, attempt bound, and isolated temporary workdir root. |
+| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` / `PUBLISHER_TEMP_DIR` | `1` / `60000` / `60000` / `5` / OS temp | Worker concurrency, DB lease, timeout, attempt bound and isolated workdir. Publisher API requests including bodies have an additional 15-second ceiling and a 2 MiB response limit. |
 | `GITHUB_OIDC_AUDIENCE` | Required in production | Must match repository variable `CONTROL_PLANE_OIDC_AUDIENCE`. |
 | `GITHUB_OIDC_ISSUER` / `GITHUB_OIDC_JWKS_URL` | GitHub Actions issuer/JWKS | HTTPS or loopback override. |
 | `GITHUB_WORKFLOW_REPOSITORY` | Required in production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source. Non-production defaults to the first allowlisted target with an ID. |
@@ -152,7 +152,7 @@ Central `GITHUB_WORKFLOW_REPOSITORY` secret and variables:
 | `CONTROL_PLANE_URL` | Variable | Yes | Control-plane HTTPS `PUBLIC_URL`. The sandbox can read only public health endpoints. |
 | `SANDBOX_REGISTRY_HOSTS` | Variable | No | Up to eight exact public registry DNS names, comma-separated. Empty disables registry access. HTTPS GET/HEAD only, e.g. `registry.npmjs.org`. |
 | `CONTROL_PLANE_OIDC_AUDIENCE` | Variable | Yes | Must equal control-plane `GITHUB_OIDC_AUDIENCE`. |
-| `INACTIVITY_TIMEOUT_MS` | Variable | No | Default 30 minutes. |
+| `INACTIVITY_TIMEOUT_MS` | Variable | No | Workflow fallback: 30 minutes. Set `7200000` for a two-hour inactivity window on new jobs. An explicit dispatch timeout override takes precedence. |
 | `RUN_AWAITING_HUMAN_TIMEOUT_MS` | Variable | No | Default 30 minutes; never auto-approves. |
 | `RUN_DEADLINE_MS` | Variable | No | Default 325 minutes, below the 330-minute job timeout. |
 | `checkout_nonce` | Workflow dispatch input | Control-plane dispatch | Deterministic one-time dispatch binding; required for the pre-agent broker call and never passed to Pi. |

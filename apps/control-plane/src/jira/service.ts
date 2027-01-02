@@ -1162,7 +1162,7 @@ export class JiraService
             return { kind: "existing", workItem: latest };
           }
         }
-        if (latest.publicationRef !== null) {
+        if (latest.publicationRef !== null || latest.priorPublicationRef !== null) {
           return {
             kind: "rejected",
             state: "rejected",

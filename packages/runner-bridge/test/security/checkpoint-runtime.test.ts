@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
   type BridgeEvent,
@@ -334,6 +334,176 @@ describe("LocalRun safe-boundary checkpoint behavior", () => {
 });
 
 describe("deadline, awaiting-human timeout, and resume safety", () => {
+  it("pauses a settled idle run exactly once and restores the committed branch without a bulk history RPC", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const workspace = freshWorkspace(repoDir, baseSha, root);
+    git(repoDir, ["checkout", "-q", "-b", "feature/idle"]);
+    writeFileSync(join(repoDir, "README.md"), "committed changes\n");
+    git(repoDir, ["commit", "-qam", "preserve on timeout"]);
+    const saved: Array<{ summary: CheckpointSummary; files: Record<string, Buffer> }> = [];
+    const { run, lifecycle, waitForFinalized, finalized } = createLifecycleHarness(root, repoDir, {
+      baseSha, inactivityTimeoutMs: 550, deadlineMs: 20_000,
+      uploader: async (summary, artifacts) => {
+        saved.push({ summary, files: Object.fromEntries(artifacts.map(({ name, data }) => [name, data])) });
+      },
+    });
+    await run.start();
+    expect(lifecycle.timerSnapshot()?.reason).toBe("inactivity_timeout");
+    await run.prompt("hello before the idle timeout");
+    await waitForEvent(run, (event) => event.type === "agent_settled");
+    expect(lifecycle.timerSnapshot()?.reason).toBe("checkpoint_inactivity");
+    // A long transcript can exceed the per-record RPC limit. The checkpoint
+    // stores the complete session and asks Pi only for the count and leaf.
+    const sessionFile = run.getStateSnapshot().sessionFile!;
+    const lines = readFileSync(sessionFile, "utf8").trimEnd().split("\n");
+    const lastEntry = JSON.parse(lines.at(-1)!) as { id: string; message: { content: string } };
+    lastEntry.message.content = "p".repeat(8 * 1024 * 1024);
+    lines[lines.length - 1] = JSON.stringify(lastEntry);
+    writeFileSync(sessionFile, `${lines.join("\n")}\n`);
+    run["session"].getMessages = async () => { throw new Error("unexpected bulk RPC"); };
+    const entries = run["session"].getEntries.bind(run["session"]);
+    const cursors: Array<string | undefined> = [];
+    run["session"].getEntries = async (since) => { cursors.push(since); return entries(since); };
+    const result = await waitForFinalized(8_000);
+    expect(result.payload).toMatchObject({
+      status: "checkpointed", reason: "checkpoint_inactivity", branch: null, pullRequest: null, finishOption: null,
+    });
+    expect(lastEntry.id).toBeTruthy();
+    expect(cursors).toEqual([lastEntry.id]);
+    expect(finalized).toHaveLength(1);
+    expect(lifecycle.timerSnapshot()).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    const { summary, files } = saved[0]!;
+    expect(files["session.jsonl"]!.length).toBeGreaterThan(8 * 1024 * 1024);
+    expect(summary.messageCount).toBe(2);
+    expect(summary.sessionLeafId).toBe(lastEntry.id);
+    const restored = createLifecycleHarness(root, workspace, {
+      baseSha, sessionName: "restored", resume: { checkpoint: summary, pendingAnswer: null }, downloader: async () => files,
+      uploader: async () => undefined, inactivityTimeoutMs: 20_000,
+    });
+    restored.run["session"].getMessages = async () => { throw new Error("unexpected bulk RPC"); };
+    expect(await restored.run.start()).toMatchObject({ restored: true, pendingAnswerDelivered: false });
+    expect(restored.lifecycle.timerSnapshot()?.reason).toBe("checkpoint_inactivity");
+    expect(git(workspace, ["rev-parse", "HEAD"])).toBe(summary.headSha);
+    expect(git(workspace, ["branch", "--show-current"])).toBe("feature/idle");
+  });
+
+  it("counts down to the earlier limit without resetting from reads or extending a dialog", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const now = vi.spyOn(Date, "now");
+    try {
+      const start = Date.now();
+      now.mockReturnValue(start);
+      const { lifecycle, run } = createLifecycleHarness(root, repoDir, {
+        baseSha, inactivityTimeoutMs: 60_000, awaitingHumanTimeoutMs: 20_000, deadlineMs: 90_000,
+      });
+      await run.start();
+      now.mockReturnValue(start + 40_000);
+      expect(lifecycle.timerSnapshot()).toEqual({ reason: "inactivity_timeout", remainingMs: 20_000 });
+      lifecycle.recordActivity();
+      expect(lifecycle.timerSnapshot()).toEqual({ reason: "checkpoint_deadline", remainingMs: 50_000 });
+      await run.prompt("dialog:confirm");
+      await waitForEvent(run, (event) => event.type === "extension_ui_request");
+      expect(lifecycle.timerSnapshot()).toEqual({ reason: "awaiting_human_timeout", remainingMs: 20_000 });
+      now.mockReturnValue(start + 55_000);
+      lifecycle.recordActivity();
+      expect(lifecycle.timerSnapshot()).toEqual({ reason: "awaiting_human_timeout", remainingMs: 5_000 });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("never starts an idle checkpoint during publication", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const uploader = vi.fn(async () => undefined);
+    const { run, lifecycle, waitForFinalized } = createLifecycleHarness(root, repoDir, {
+      baseSha, inactivityTimeoutMs: 550, uploader,
+    });
+    await run.start();
+    await run.prompt("hello");
+    await waitForEvent(run, (event) => event.type === "agent_settled");
+    lifecycle.updatePublication({ state: "publishing", action: "none", requestId: null, candidateHash: null,
+      failure: null, receipt: null });
+    expect(lifecycle.timerSnapshot()?.reason).toBe("inactivity_timeout");
+    expect((await waitForFinalized(8_000)).payload).toMatchObject({ status: "failed", reason: "inactivity_timeout" });
+    expect(uploader).not.toHaveBeenCalled();
+  });
+
+  it("fails explicitly when an idle checkpoint cannot be stored", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const h = createLifecycleHarness(root, repoDir, {
+      baseSha, inactivityTimeoutMs: 350, uploader: async () => { throw new Error("Upload failed"); },
+    });
+    await h.run.start();
+    await h.run.prompt("hello");
+    await waitForEvent(h.run, (event) => event.type === "agent_settled");
+    const result = await h.waitForFinalized(8_000);
+    expect(result.payload).toMatchObject({ status: "failed", reason: "checkpoint_failed" });
+    expect(h.run.eventsSnapshot().some((event) => event.type === "checkpoint_created")).toBe(false);
+  });
+
+  it("rejects a competing shutdown while the idle checkpoint is uploading", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const h = createLifecycleHarness(root, repoDir, {
+      baseSha, inactivityTimeoutMs: 550,
+      uploader: async () => {
+        await h.run.handleClientMessage(JSON.stringify({ protocolVersion: 1, type: "shutdown", commandId: "too-late" }));
+      },
+    });
+    await h.run.start();
+    await h.run.prompt("hello");
+    expect((await h.waitForFinalized(8_000)).payload).toMatchObject({ status: "checkpointed", reason: "checkpoint_inactivity" });
+    expect(h.run.eventsSnapshot().find((event) => event.type === "command_error")).toMatchObject({
+      payload: { commandId: "too-late", code: "RUN_STOPPING" },
+    });
+    expect(h.finalized).toHaveLength(1);
+  });
+
+  it("keeps the run deadline if a manual checkpoint spanning that deadline fails", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    const h = createLifecycleHarness(root, repoDir, {
+      baseSha, deadlineMs: 20_000,
+      uploader: async () => {
+        vi.advanceTimersByTime(20_001);
+        throw new Error("Storage unavailable");
+      },
+    });
+    await h.run.start();
+    await h.run.prompt("hello");
+    await waitForEvent(h.run, (event) => event.type === "agent_settled");
+    h.lifecycle.dispose();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      h.lifecycle.start();
+      await h.run.handleClientMessage(commandEnvelope("manual", "checkpoint"));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await h.waitForFinalized(3_000)).payload).toMatchObject({ status: "failed", reason: "checkpoint_failed" });
+    expect(h.finalized).toHaveLength(1);
+  });
+
+  it("keeps active tools out of inactivity checkpoints", async () => {
+    const root = tempDir();
+    const { repoDir, baseSha } = createRepo(root);
+    let uploads = 0;
+    const h = createLifecycleHarness(root, repoDir, {
+      baseSha, inactivityTimeoutMs: 400, uploader: async () => { uploads++; },
+    });
+    await h.run.start();
+    await h.run.prompt("open-tool please");
+    await waitForEvent(h.run, (event) => event.type === "tool_start");
+    const terminal = await h.waitForFinalized(6_000);
+    expect(terminal.payload).toMatchObject({ status: "failed", reason: "inactivity_timeout" });
+    expect(uploads).toBe(0);
+  });
+
   it("checkpoints at the deadline while idle or streaming and finalizes checkpointed before termination", async () => {
     const root = tempDir();
     const { repoDir, baseSha } = createRepo(root);

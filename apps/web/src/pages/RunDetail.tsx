@@ -14,6 +14,8 @@ import {
   dispatchRun,
   getRun,
   hydrateRun,
+  recordVerificationException,
+  repositoryRole,
   retryJiraSync,
   type OperatorSessionInfo,
   type RunDetail as RunDetailRecord,
@@ -21,7 +23,9 @@ import {
 import { CheckpointCard } from "../components/CheckpointCard";
 import { ArrowLeft, BrandMark, Pause, Ticket } from "../components/Icons";
 import { JiraSyncCard } from "../components/JiraSyncCard";
+import { PrFeedback } from "../components/PrFeedback";
 import { RolloutBadge } from "../components/RolloutBadge";
+import { RunCountdown } from "../components/RunCountdown";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -63,7 +67,7 @@ function finalDetailReady(detail: RunDetailRecord, status: RunFinalStatus): bool
   const policy = detail.orchestration?.supervisionPolicy ?? detail.supervisionPolicy;
   return (
     detail.result?.status === status &&
-    (policy !== "factory_v1" || detail.orchestration?.factoryState === status) &&
+    ((policy !== "factory_v1" && policy !== "factory_pr_followup_v1") || detail.orchestration?.factoryState === status) &&
     (!detail.publication || !isActivePublicationState(detail.publication.state))
   );
 }
@@ -190,18 +194,23 @@ export function RunDetail({
     if (socketTerminal) socketRef.current?.markTerminal();
   }, [socketTerminal]);
 
+  // A verified PR can outlive its event stream. Refresh only HTTP metadata
+  // after finalization; ordinary terminal runs stay completely idle.
+  const pollFeedback = terminalStatus && !!runRecord?.prFeedback;
   useEffect(() => {
-    if (!hydrated || terminalStatus || pollingStopped) return;
+    if (!hydrated || (terminalStatus && !pollFeedback) || pollingStopped) return;
+    let inFlight = false;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
 
     const pollOnce = (): void => {
-      if (cancelled || document.visibilityState === "hidden") return;
+      if (cancelled || inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       void getRun(runId)
         .then((detail) => {
           if (cancelled) return;
           setRunRecord(detail);
-          if (isTerminalRunStatus(detail.status) && timer !== null) {
+          if (!pollFeedback && isTerminalRunStatus(detail.status) && timer !== null) {
             clearInterval(timer);
             timer = null;
           }
@@ -217,12 +226,13 @@ export function RunDetail({
             socketRef.current?.close();
             setLoadError("You are not authorized to view this run.");
           }
-        });
+        })
+        .finally(() => { inFlight = false; });
     };
 
     const startPolling = (): void => {
       if (timer !== null || cancelled || document.visibilityState === "hidden") return;
-      timer = setInterval(pollOnce, 1_000);
+      timer = setInterval(pollOnce, pollFeedback ? 30_000 : 1_000);
     };
 
     const stopPolling = (): void => {
@@ -249,7 +259,7 @@ export function RunDetail({
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [runId, hydrated, terminalStatus, pollingStopped, onUnauthorized]);
+  }, [runId, hydrated, terminalStatus, pollFeedback, pollingStopped, onUnauthorized]);
 
   useEffect(() => {
     const final = state.runFinalized;
@@ -326,11 +336,12 @@ export function RunDetail({
   const handleResume = useCallback(
     async (pendingAnswer?: string): Promise<void> => {
       if (!runRecord) return;
+      const sourcePolicy = runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy;
       const response = await dispatchRun(
         {
           repository: `${runRecord.repository.owner}/${runRecord.repository.name}`,
           resumeFromRunId: runRecord.id,
-          supervisionPolicy: runRecord.orchestration?.supervisionPolicy ?? runRecord.supervisionPolicy,
+          supervisionPolicy: sourcePolicy === "factory_pr_followup_v1" ? "factory_v1" : sourcePolicy,
           ...(pendingAnswer !== undefined ? { pendingAnswer } : {}),
         },
         newIdempotencyKey("ui-resume"),
@@ -344,6 +355,15 @@ export function RunDetail({
   const result = state.runFinalized ?? runRecord?.result ?? null;
   const errorSummary = runRecord?.errorSummary ?? null;
   const canAdmin = session?.canDispatch === true;
+  const role = runRecord && !pollingStopped ? repositoryRole(session, runRecord.repository) : null;
+  const canApprove = role === "approver" || role === "admin";
+  const recordException = useCallback(async (reason: string) => {
+    const { run } = await recordVerificationException(runId, reason);
+    if (run.id !== runId || !run.orchestration?.verificationException) throw new Error("Unconfirmed exception");
+    // The action response contains the new gate state. Keep live timer, Jira and publication metadata.
+    setRunRecord((current) => current?.id === runId && !current.endedAt
+      ? { ...current, orchestration: run.orchestration } : current);
+  }, [runId]);
 
   const commandBarLeft = (
     <div className="run-detail-header" data-testid="run-detail-header">
@@ -369,6 +389,10 @@ export function RunDetail({
           >
             {displayStatus}
           </span>
+          {runRecord.id === runId && runRecord.timer && runRecord.runnerConnected && !terminalStatus &&
+            !runRecord.endedAt && !runRecord.cancelRequestedAt && !pollingStopped ? (
+              <RunCountdown timer={runRecord.timer} />
+            ) : null}
           {runRecord.resumeFromRunId ? (
             <span className="workspace-meta-chip" data-testid="resumed-from">
               resumed from {runRecord.resumeFromRunId}
@@ -494,6 +518,9 @@ export function RunDetail({
       }}
       orchestration={runRecord?.orchestration ?? null}
       supervisionPolicy={runRecord?.supervisionPolicy}
+      canApproveUpdate={canApprove}
+      onRecordException={canApprove && runRecord?.id === runId && runRecord.runnerConnected && !runRecord.cancelRequestedAt
+        ? recordException : undefined}
       publication={runRecord?.publication ?? null}
       jiraSyncPanel={
         runRecord?.jiraSync ? (
@@ -510,6 +537,11 @@ export function RunDetail({
       shutdownLabel="Finish run"
       resultPanel={
         <>
+          {runRecord?.prFeedback ? (
+            <section className="panel" aria-label="Pull request feedback">
+              <PrFeedback run={runRecord} session={pollingStopped ? null : session} onOpen={onOpenRun} />
+            </section>
+          ) : null}
           {runRecord?.checkpoint ? (
             <CheckpointCard
               checkpoint={runRecord.checkpoint}

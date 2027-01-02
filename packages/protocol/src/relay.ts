@@ -8,9 +8,11 @@ import {
   type AcceptedFinalOutcome,
 } from "./finalized.js";
 import {
+  DispatchSupervisionPolicySchema,
   FactoryVerificationExceptionSchema,
   START_MODES,
-  SUPERVISION_POLICIES,
+  SupervisionPolicySchema,
+  type DispatchSupervisionPolicy,
   type StartMode,
   type SupervisionPolicy,
 } from "./factory.js";
@@ -86,7 +88,7 @@ export interface RunnerRegistration {
   thinkingLevel?: ThinkingLevel;
   executionMode?: ExecutionMode;
   startMode?: StartMode;
-  supervisionPolicy?: SupervisionPolicy;
+  supervisionPolicy?: DispatchSupervisionPolicy;
   lastAckedSequence?: number;
 }
 
@@ -117,6 +119,19 @@ export type RelayErrorCode =
   | "OVERLOADED"
   | "INTERNAL_ERROR";
 
+// Both older peers reject unknown frame fields. Negotiate this extension during the upgrade.
+export const RUN_TIMER_HEADER = "x-aac-run-timer";
+export const MAX_RUN_TIMER_MS = 6 * 60 * 60 * 1_000;
+const runTimerSupportSchema = z.object({ checkpointStorage: z.boolean() }).strict();
+export type RunTimerSupport = z.infer<typeof runTimerSupportSchema>;
+
+/** Live estimate only. Timer updates never enter run history or authorize a checkpoint. */
+export const RunTimerSchema = z.object({
+  reason: z.enum(["checkpoint_inactivity", "inactivity_timeout", "awaiting_human_timeout", "checkpoint_deadline"]),
+  remainingMs: z.number().int().min(0).max(MAX_RUN_TIMER_MS),
+}).strict();
+export type RunTimer = z.infer<typeof RunTimerSchema>;
+
 export type RunnerToControlFrame =
   | {
       protocolVersion: typeof PROTOCOL_VERSION;
@@ -124,7 +139,7 @@ export type RunnerToControlFrame =
       registration: RunnerRegistration;
     }
   | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_event"; event: BridgeEvent }
-  | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_heartbeat" };
+  | { protocolVersion: typeof PROTOCOL_VERSION; type: "runner_heartbeat"; timer?: RunTimer };
 
 export type ControlToRunnerFrame =
   | {
@@ -133,6 +148,7 @@ export type ControlToRunnerFrame =
       runId: string;
       lastPersistedSequence: number;
       heartbeatIntervalMs: number;
+      runTimer?: RunTimerSupport;
       sessionToken?: string;
       resume?: CheckpointResumeDescriptor;
       publicationPolicy?: PublicationPolicy;
@@ -210,7 +226,7 @@ const runnerRegistrationSchema = z
     thinkingLevel: ThinkingLevelSchema.optional(),
     executionMode: z.enum(EXECUTION_MODES).optional(),
     startMode: z.enum(START_MODES).optional(),
-    supervisionPolicy: z.enum(SUPERVISION_POLICIES).optional(),
+    supervisionPolicy: DispatchSupervisionPolicySchema.optional(),
     lastAckedSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })
   .strict();
@@ -235,6 +251,7 @@ const runnerHeartbeatFrameSchema = z
   .object({
     protocolVersion: z.literal(PROTOCOL_VERSION),
     type: z.literal("runner_heartbeat"),
+    timer: RunTimerSchema.optional(),
   })
   .strict();
 
@@ -265,6 +282,7 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       runId: z.string().uuid(),
       lastPersistedSequence: z.number().int().min(0),
       heartbeatIntervalMs: z.number().int().min(10).max(600_000),
+      runTimer: runTimerSupportSchema.optional(),
       sessionToken: z
         .string()
         .regex(/^aac_rs_[A-Za-z0-9_-]{32,128}$/, "runner session token has an invalid format")
@@ -294,7 +312,7 @@ export const ControlToRunnerFrameSchema = z.discriminatedUnion("type", [
       type: z.literal("runner_policy"),
       policy: z
         .object({
-          supervisionPolicy: z.enum(SUPERVISION_POLICIES),
+          supervisionPolicy: SupervisionPolicySchema,
           policyVersion: z.number().int().min(1).max(1_000),
           verificationException: FactoryVerificationExceptionSchema.nullable(),
           publicationPolicy: PublicationPolicySchema.optional(),

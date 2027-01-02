@@ -38,6 +38,8 @@ export interface FinishCardProps {
   onSendPrompt: (message: string) => boolean;
   publication?: PublicationSnapshot | null;
   publicationBindingRequired?: boolean;
+  followup?: boolean;
+  canApproveUpdate?: boolean;
   finishBlockedReason?: string;
 }
 
@@ -115,6 +117,8 @@ export function FinishCard({
   onSendPrompt,
   publication: suppliedPublication,
   publicationBindingRequired,
+  followup = false,
+  canApproveUpdate = false,
   finishBlockedReason,
 }: FinishCardProps) {
   const [sentRequestId, setSentRequestId] = useState<string | null>(null);
@@ -142,9 +146,15 @@ export function FinishCard({
   // hosted publication candidate binding. When rendered standalone, a supplied
   // publication prop opts into the hosted binding check.
   const publicationCheckApplies =
-    publicationBindingRequired ?? suppliedPublication !== undefined;
+    followup || (publicationBindingRequired ?? suppliedPublication !== undefined);
   const publication = publicationCheckApplies ? suppliedPublication ?? null : undefined;
+  const target = publication?.candidate?.followup;
+  const update = followup || !!target;
+  const optionLabel = (id: string | null, label: string) => update && id === "push_pr"
+    ? `Update existing pull request${target ? ` · PR #${target.prNumber}` : ""}`
+    : label;
   const publicationReady =
+    (!update || (canApproveUpdate && !!target)) &&
     publication !== undefined &&
     publication !== null &&
     publication.state === "awaiting_approval" &&
@@ -152,7 +162,7 @@ export function FinishCard({
     publication.candidateHash !== null &&
     publication.candidate !== null;
   const optionAvailable = (id: string): boolean => {
-    if (finishBlockedReason) return false;
+    if (finishBlockedReason || (update && id === "merge_local")) return false;
     const meta = optionMeta(id);
     if (meta && !meta.available) return false;
     if (id === "push_pr" && publication !== undefined) return publicationReady;
@@ -160,6 +170,9 @@ export function FinishCard({
   };
   const optionReason = (id: string): string | undefined => {
     if (finishBlockedReason) return finishBlockedReason;
+    if (update && id === "merge_local") return "PR iterations cannot merge.";
+    if (update && id === "push_pr" && !target) return "Waiting for a host-observed PR update candidate.";
+    if (update && id === "push_pr" && !canApproveUpdate) return "Requires repository approver or admin access.";
     const meta = optionMeta(id);
     if (meta && !meta.available) return meta.reason;
     if (id === "push_pr" && publication !== undefined && !publicationReady) {
@@ -248,7 +261,7 @@ export function FinishCard({
               data-available={available ? "true" : "false"}
             >
               <div className="finish-option-row">
-                <span className="finish-option-label">{option.label}</span>
+                <span className="finish-option-label">{optionLabel(option.id, option.label)}</span>
                 <span
                   className={
                     available
@@ -337,6 +350,14 @@ export function FinishCard({
 
               {candidate ? (
                 <div className="publication-candidate" data-testid="publication-preview-candidate">
+                  {target ? (
+                    <p className="publication-meta-value">
+                      Incremental changes to PR #{target.prNumber} from prior head{" "}
+                      <code className="publication-mono">{target.priorHeadSha}</code>.
+                      An independent approver or admin must approve this exact candidate.
+                      The person who requested the iteration cannot approve it.
+                    </p>
+                  ) : null}
                   <dl className="publication-meta-grid">
                     <div className="publication-meta-cell" data-testid="publication-preview-base">
                       <dt className="publication-meta-label">
@@ -588,10 +609,16 @@ export function FinishCard({
           <div className="finish-actions">
             {pendingDialog.method === "select" ? (
               (pendingDialog.options ?? []).map((option, index) => {
-                const optionId = inferFinishOptionId(option);
-                const unavailable = optionId !== null
+                const matches = pendingApproval.choices.filter((choice) => choice.label === option);
+                const approved = matches.length === 1 ? matches[0]?.approved : undefined;
+                const inferred = inferFinishOptionId(option);
+                // A decline may mention the PR. Only a unique affirmative choice
+                // can use the update label and carry the candidate binding.
+                const optionId = update && inferred === "push_pr" && approved !== true ? null : inferred;
+                const invalidChoice = update && (approved === undefined || (approved && optionId === null));
+                const unavailable = invalidChoice || (optionId !== null
                   ? !optionAvailable(optionId)
-                  : !!finishBlockedReason && pendingApproval.choices.some((choice) => choice.label === option && choice.approved);
+                  : !!finishBlockedReason && matches.some((choice) => choice.approved));
                 const buttonClass =
                   optionId === "push_pr" && !unavailable ? "primary-button" : "btn-secondary";
                 return (
@@ -626,7 +653,7 @@ export function FinishCard({
                       }
                     }}
                   >
-                    {option}
+                    {optionLabel(optionId, option)}
                     {unavailable ? " (unavailable)" : ""}
                   </button>
                 );
@@ -637,7 +664,7 @@ export function FinishCard({
                   type="button"
                   className="primary-button"
                   data-testid="finish-confirm-approve"
-                  disabled={!connected || !!finishBlockedReason || sentRequestId === pendingDialog.requestId}
+                  disabled={update || !connected || !!finishBlockedReason || sentRequestId === pendingDialog.requestId}
                   title={finishBlockedReason}
                   onClick={() =>
                     respondDialog(pendingDialog.requestId, { confirmed: true })
@@ -682,7 +709,7 @@ export function FinishCard({
         </div>
       ) : null}
 
-      {pendingApproval === null &&
+      {!update && pendingApproval === null &&
       projection.finish.selectedChoice === null &&
       projection.currentPhase === "finishing" ? (
         <div className="finish-fallback-panel" data-testid="finish-fallback">

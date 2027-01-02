@@ -108,6 +108,32 @@ function startFakeServer(handlers: {
 }
 
 describe("remote runner client", () => {
+  it("keeps heartbeats compatible with a control plane that has not negotiated timers", async () => {
+    const heartbeats: RunnerToControlFrame[] = [];
+    const server = await startFakeServer({
+      onConnection: (socket) => {
+        socket.on("message", (data) => {
+          const frame = JSON.parse(data.toString()) as RunnerToControlFrame;
+          if (frame.type === "runner_register") {
+            socket.send(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, type: "runner_registered",
+              runId: randomUUID(), lastPersistedSequence: 0, heartbeatIntervalMs: 100 }));
+          } else if (frame.type === "runner_heartbeat") {
+            heartbeats.push(frame);
+          }
+        });
+      },
+    });
+    const client = new RemoteClient({
+      url: server.url, token: TOKEN, registration, outbox: new Outbox(),
+      timerSnapshot: () => ({ reason: "inactivity_timeout", remainingMs: 60_000 }),
+      onCommand: () => undefined, onRegistered: () => undefined,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => heartbeats.length > 0);
+    expect(heartbeats[0]).toEqual({ protocolVersion: 1, type: "runner_heartbeat" });
+  });
+
   it("reconnects, resyncs to durable high-water mark, and redelivers only unpersisted events", async () => {
     const runId = randomUUID();
     const framesByConnection: RunnerToControlFrame[][] = [];

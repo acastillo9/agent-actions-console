@@ -96,7 +96,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
   it("migrates an empty database and is idempotent", async () => {
     const db = await setup({ migrate: false });
     const applied = await runMigrations(db.pool);
-    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(await runMigrations(db.pool)).toEqual([]);
     const tables = await db.pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -108,6 +108,8 @@ describe("control plane PostgreSQL schema and repositories", () => {
       "checkpoints",
       "commands",
       "dispatch_requests",
+      "github_feedback_deliveries",
+      "github_feedback_prs",
       "jira_outbox_operations",
       "jira_webhook_receipts",
       "jira_work_item_sync_states",
@@ -128,6 +130,41 @@ describe("control plane PostgreSQL schema and repositories", () => {
       "schema_migrations",
       "work_items",
     ]);
+  });
+
+  it("backfills existing verified PRs as revision one with zero repairs used", async () => {
+    const db = await setup({ migrate: false });
+    for (const migration of MIGRATIONS.filter(({ id }) => id <= 10)) {
+      await db.pool.query(migration.sql);
+      await db.pool.query("INSERT INTO schema_migrations (id, name) VALUES ($1, $2)", [
+        migration.id, migration.name,
+      ]);
+    }
+    const run = await new RunsRepository(db.pool).create(runInput());
+    const id = randomUUID();
+    await db.pool.query(
+      `WITH request AS (
+         INSERT INTO publication_requests
+           (id,run_id,repository_owner,repository_name,repository_id,idempotency_key,status)
+         VALUES (gen_random_uuid(),$1,'acme','target',42,repeat('a',64),'verified') RETURNING *
+       )
+       INSERT INTO publication_receipts
+         (id,publication_request_id,run_id,repository_owner,repository_name,repository_id,
+          base_ref,base_sha,branch,head_sha,candidate_hash,idempotency_key,
+          pr_number,pr_url,pr_state,verification_source,verified_at)
+       SELECT $2,id,run_id,repository_owner,repository_name,repository_id,
+              'main',repeat('a',40),'feature/demo',repeat('b',40),repeat('c',64),idempotency_key,
+              7,'https://github.com/acme/target/pull/7','open','github_api',now() FROM request`,
+      [run.id, id],
+    );
+    expect(await runMigrations(db.pool)).toEqual([11]);
+    const result = await db.pool.query(
+      `SELECT latest_receipt_id, revision, previous_receipt_id, ci_repair_rounds, ci_status
+       FROM github_feedback_prs JOIN publication_receipts USING (repository_id, pr_number)`,
+    );
+    expect(result.rows).toEqual([{
+      latest_receipt_id: id, revision: 1, previous_receipt_id: null, ci_repair_rounds: 0, ci_status: "unknown",
+    }]);
   });
 
   it("backfills the latest projection and tracks full inserts by pre-migration writers", async () => {
@@ -151,7 +188,7 @@ describe("control plane PostgreSQL schema and repositories", () => {
     };
     await insertLegacy(1);
     const second = await insertLegacy(2);
-    expect(await runMigrations(db.pool)).toEqual([10]);
+    expect(await runMigrations(db.pool)).toEqual([10, 11]);
     const current = async () => (await db.pool.query(
       "SELECT latest_workflow_projection FROM runs WHERE id = $1", [run.id],
     )).rows[0].latest_workflow_projection;

@@ -58,7 +58,7 @@ Default capture limits include:
 | Untracked files | 1,000 |
 | Single untracked file | 4 MiB |
 | Untracked total stored | 8 MiB |
-| Session JSONL | 8 MiB |
+| Session JSONL | 16 MiB |
 | Git bundle | 16 MiB |
 | Tracked patch | 8 MiB |
 | Lineage length | 50 run IDs |
@@ -74,14 +74,24 @@ An admin can select **Checkpoint run** in the run header. The control plane send
 command to the runner. The deadline timer can also request an automatic checkpoint before GitHub's
 job timeout terminates the runner.
 
+The live header shows the runner's countdown and warns at five minutes. **Idle checkpoint** means
+the runner will try to save the session and workspace when the inactivity window ends. The runner
+checks again that work has settled and there are no active tools, commands, pending dialogs, queued
+messages or publication in progress. Viewing the page does not reset the timer.
+
+**Dialog timeout** means a human response is pending. Answer the dialog before it expires. AAC
+cannot save a pending dialog. If you need to pause, settle the decision first, then use
+**Checkpoint run**. A checkpoint is usable only after the run ends as `checkpointed` and the
+checkpoint card says `available`.
+
 On success:
 
-1. The runner uploads the encrypted artifacts and manifest with its bound runner session.
+1. The runner uploads artifacts and a manifest over TLS using its bound runner session.
 2. The control plane validates the manifest, hashes, sizes, repository, run, and safe-boundary
-   state.
+   state. It encrypts the files and saves the checkpoint and all artifact references in one database transaction.
 3. A `checkpoint_created` event is persisted with the bounded summary.
-4. The old run is finalized with status `checkpointed` and a reason such as the operator request or
-   `checkpoint_deadline`.
+4. The old run is finalized with status `checkpointed` and the operator reason,
+   `checkpoint_inactivity`, or `checkpoint_deadline`.
 5. A checkpoint is **not** `completed`, and no finish/push metadata is synthesized.
 
 If the deadline checkpoint fails because the boundary is unsafe, the run finalizes as
@@ -99,8 +109,9 @@ then dispatches the fixed workflow with `control_plane_run_id`, `resume_from_run
 `target_ref` set to the checkpoint's base SHA. The fresh runner registers and waits for `start`
 before downloading and restoring the encrypted artifacts with its bound session.
 
-Select **Start run** when the new runner connects. The run keeps the source supervision policy
-and skips automatic bootstrap. For a factory run, obtain fresh design and plan approvals, report
+Select **Start run** when the new runner connects. The run skips automatic bootstrap. Legacy runs
+remain legacy. A PR follow-up resumes under `factory_v1` with publication disabled. For a factory
+run, obtain fresh design and plan approvals, report
 execution and review, rerun verification, and request a new finish decision. Check that the PR
 preview shows the original target branch and the checkpoint base commit. If the source used a
 tag or a raw commit without a known target branch, you can restore the work but hosted PR
@@ -114,8 +125,8 @@ publication stays disabled.
 2. **Restore Git first.** The workspace must be clean, on the expected base, and free of branch or
    untracked-file conflicts. The runner never runs reset, clean, stash, delete, or overwrite.
 3. **Verify session state.** Pi starts with the restored session file (`--session`). The runner
-   verifies the session ID, leaf ID, file path, and message count through supported state/entries/
-   messages RPC APIs before sending any prompt.
+   verifies the session ID, leaf ID, file path, and message count through `get_state` and
+   `get_entries` before sending any prompt.
 4. **Deliver the optional answer once.** Duplicate start or reconnect does not resend it.
 5. **Emit `checkpoint_restored`.** The event records checkpoint/source run IDs, restored session and
    leaf, message count, artifact count, and whether the pending answer was delivered.

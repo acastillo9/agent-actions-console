@@ -25,6 +25,7 @@ export type PermissionAction =
   | "shutdown"
   | "checkpoint"
   | "dispatch"
+  | "iterate"
   | "cancel"
   | "resume_run"
   | "audit"
@@ -48,6 +49,7 @@ const ACTION_ROLE: Record<PermissionAction, Role> = {
   shutdown: "operator",
   checkpoint: "admin",
   dispatch: "admin",
+  iterate: "operator",
   cancel: "admin",
   resume_run: "admin",
   audit: "admin",

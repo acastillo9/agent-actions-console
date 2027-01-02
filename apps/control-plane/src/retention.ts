@@ -105,6 +105,23 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
       const result = await client.query("DELETE FROM runs WHERE id = $1", [runId]);
       deletedRuns += result.rowCount ?? 0;
     }
+    await client.query(
+      `DELETE FROM github_feedback_deliveries WHERE delivery_id IN (
+         SELECT delivery_id FROM github_feedback_deliveries
+         WHERE updated_at < $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
+         ORDER BY updated_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+       )`,
+      [runCutoff, nowIso],
+    );
+    // Repair usage belongs to the PR, not to the individual attempts being purged.
+    await client.query(
+      `DELETE FROM github_feedback_prs WHERE (repository_id, pr_number) IN (
+         SELECT f.repository_id, f.pr_number FROM github_feedback_prs f
+         WHERE NOT EXISTS (SELECT 1 FROM publication_receipts p
+                           WHERE p.repository_id = f.repository_id AND p.pr_number = f.pr_number)
+         LIMIT 1000 FOR UPDATE SKIP LOCKED
+       )`,
+    );
     const receipts = await client.query(
       `DELETE FROM jira_webhook_receipts
        WHERE state IN ('completed','ignored','rejected','superseded')
@@ -125,7 +142,7 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     const oldWorkItems = await client.query<{ id: string }>(
       `SELECT id FROM work_items
        WHERE active = false
-         AND COALESCE(closed_at, updated_at) < $1`,
+         AND COALESCE(closed_at, updated_at) < $1 FOR UPDATE SKIP LOCKED`,
       [workItemCutoff],
     );
     const oldWorkItemIds = oldWorkItems.rows.map((row) => row.id);
@@ -152,10 +169,8 @@ export async function runRetentionCleanup(deps: RetentionDeps): Promise<Retentio
     );
     deletedJiraSyncStates += orphanedSyncStates.rowCount ?? 0;
     const workItems = await client.query(
-      `DELETE FROM work_items
-       WHERE active = false
-         AND COALESCE(closed_at, updated_at) < $1`,
-      [workItemCutoff],
+      "DELETE FROM work_items WHERE id = ANY($1::uuid[])",
+      [oldWorkItemIds],
     );
     deletedWorkItems = workItems.rowCount ?? 0;
     const dispatches = await client.query(

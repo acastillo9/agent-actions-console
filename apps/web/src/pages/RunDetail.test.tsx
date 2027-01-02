@@ -98,6 +98,19 @@ function createMockMatchMedia(): MediaQueryList {
   } as unknown as MediaQueryList;
 }
 
+function blockedRun(): RunDetailRecord {
+  const host = terminalFactoryDetail("active").orchestration!;
+  return makeRunDetail({
+    status: "ready", latestSequence: 1, supervisionPolicy: "factory_v1",
+    timer: { reason: "checkpoint_inactivity", remainingMs: 301_000 },
+    orchestration: {
+      ...host, factoryState: "waiting_for_human_input", factoryStateReason: "workflow_incomplete: verification, finish",
+      verificationFailures: ["pnpm exec playwright install chromium"],
+      gates: { ...host.gates, verification: "failed", finish: "none", finishOption: null },
+    },
+  });
+}
+
 async function advancePolling(ms: number): Promise<void> {
   // Let React commit state updates from the async poll before reading the DOM.
   await act(async () => {
@@ -143,6 +156,153 @@ describe("RunDetail polling lifecycle", () => {
     }
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  function readySnapshot(run: RunDetailRecord) {
+    const store = new RunStore();
+    store.applyEvent({
+      protocolVersion: 1, runId: run.id, sequence: 1, type: "run_state", timestamp: run.updatedAt,
+      payload: { status: "ready", agentActive: false, cwd: "/work", model: null, sessionId: null,
+        sessionFile: null, queue: { steering: [], followUp: [] }, pendingDialogIds: [], lastError: null },
+    });
+    initialState = store.getSnapshot();
+    return { run, state: initialState, atSequence: 1 };
+  }
+
+  it("counts down a live idle checkpoint, warns at five minutes, and clears on disconnect", async () => {
+    const run = blockedRun();
+    readySnapshot(run);
+    mocks.getRun.mockResolvedValue(run);
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()} />);
+    await advancePolling(0);
+    expect(screen.getByRole("timer").textContent).toContain("05:01");
+    expect(screen.getByTestId("run-timer").textContent).toContain("Idle checkpoint");
+    expect(screen.queryByTestId("timer-warning")).toBeNull();
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advancePolling(2_000);
+    expect(screen.getByRole("timer").textContent).toContain("04:59");
+    expect(screen.getByTestId("timer-warning")).toBeTruthy();
+    mocks.getRun.mockResolvedValue({ ...run, timer: { reason: "awaiting_human_timeout", remainingMs: 12_000 } });
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advancePolling(0);
+    expect(screen.getByTestId("run-timer").textContent).toContain("Dialog timeout");
+    mocks.getRun.mockResolvedValue({ ...run, runnerConnected: false });
+    await advancePolling(1_000);
+    expect(screen.queryByRole("timer")).toBeNull();
+  });
+
+  it.each(["approver", "admin"] as const)("requires explicit confirmation and a bounded reason from an authorized %s", async (role) => {
+    const run = blockedRun();
+    const exception = { reason: "Verified using system Chromium", actorLogin: "maintainer", actorRole: role };
+    const approved = { ...run, orchestration: {
+      ...run.orchestration, verificationException: exception, factoryState: "ready_for_finish",
+      gates: { ...run.orchestration!.gates, verification: "exception" },
+    } };
+    const request = vi.fn(async (url: string, _init?: RequestInit) =>
+      url.endsWith("/snapshot") ? Response.json(readySnapshot(run)) : Response.json({ run: approved, exception }));
+    vi.stubGlobal("fetch", request);
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()}
+      session={{ authenticated: true, repositories: [{ owner: "acme", name: "target", role }] }} />);
+    await advancePolling(0);
+    const open = screen.getByRole("button", { name: "Verification exception" });
+    fireEvent.click(open);
+    expect(screen.getByRole("form", { name: "Verification exception" }).textContent).toContain("playwright install chromium");
+    const input = screen.getByLabelText("Reason for exception");
+    expect(input.getAttribute("maxlength")).toBe("500");
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(screen.getByRole("button", { name: "Record exception" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(open);
+    fireEvent.change(screen.getByLabelText("Reason for exception"), { target: { value: ` ${exception.reason} ` } });
+    fireEvent.click(screen.getByRole("button", { name: "Record exception" }));
+    await advancePolling(0);
+    const post = request.mock.calls[1];
+    expect(post?.[0]).toBe(`/api/runs/${run.id}/verification-exception`);
+    expect(post?.[1]).toMatchObject({ method: "POST", body: JSON.stringify({ reason: exception.reason }) });
+    expect(screen.getByTestId("orchestration-verification-exception").textContent).toContain(exception.reason);
+    expect(screen.queryByRole("button", { name: "Verification exception" })).toBeNull();
+    expect(screen.queryByTestId("finish-card")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the reason and shows the denial if authorization changed during confirmation", async () => {
+    const run = blockedRun();
+    const request = vi.fn(async (url: string) => url.endsWith("/snapshot")
+      ? Response.json(readySnapshot(run)) : Response.json({ error: "FORBIDDEN" }, { status: 403 }));
+    vi.stubGlobal("fetch", request);
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()}
+      session={{ authenticated: true, repositories: [{ owner: "acme", name: "target", role: "approver" }] }} />);
+    await advancePolling(0);
+    fireEvent.click(screen.getByRole("button", { name: "Verification exception" }));
+    const input = screen.getByLabelText("Reason for exception") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Reviewed the alternate runner" } });
+    const submit = screen.getByRole("button", { name: "Record exception" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await advancePolling(0);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(input.value).toBe("Reviewed the alternate runner");
+    expect(screen.getByRole("form", { name: "Verification exception" }).textContent).toContain("permission");
+    expect(screen.queryByTestId("orchestration-verification-exception")).toBeNull();
+  });
+
+  it.each(["operator", "viewer", "other-repo", "followup", "closed", "cancelling", "disconnected", "legacy"] as const)(
+    "does not offer an exception for %s", async (scenario) => {
+      const run = blockedRun();
+      if (scenario === "closed") run.status = "failed";
+      if (scenario === "cancelling") run.cancelRequestedAt = run.updatedAt;
+      if (scenario === "disconnected") run.runnerConnected = false;
+      if (scenario === "followup") run.orchestration!.supervisionPolicy = "factory_pr_followup_v1";
+      if (scenario === "legacy") run.orchestration!.supervisionPolicy = "legacy";
+      readySnapshot(run);
+      mocks.getRun.mockResolvedValue(run);
+      render(<RunDetail runId={run.id} onBack={vi.fn()} onUnauthorized={vi.fn()}
+        session={{ authenticated: true, canDispatch: true, repositories: [{ owner: "acme",
+          name: scenario === "other-repo" ? "other" : "target",
+          role: scenario === "operator" || scenario === "viewer" ? scenario : "admin" }] }} />);
+      await advancePolling(0);
+      expect(screen.getByTestId("orchestration-card")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Verification exception" })).toBeNull();
+      if (["closed", "cancelling", "disconnected"].includes(scenario)) expect(screen.queryByRole("timer")).toBeNull();
+    },
+  );
+
+  it("refreshes only visible terminal PR metadata, including active or paused work, without reopening history", async () => {
+    const child = "33333333-3333-4333-8333-333333333333";
+    const prFeedback = {
+      receiptId: "22222222-2222-4222-8222-222222222222", revision: 1, headSha: "a".repeat(40),
+      prNumber: 42, prUrl: "https://github.com/acme/target/pull/42", isCurrentRevision: true,
+      ciStatus: "unknown", checkedAt: null, ciRepairEnabled: false, ciRepairRounds: 0,
+      canIterate: true, parentRunId: null, trigger: null, activeChild: null,
+    } as const;
+    const run = makeRunDetail({ status: "completed", endedAt: finalEvent.timestamp, prFeedback });
+    mocks.getRun.mockResolvedValueOnce(run).mockResolvedValue({ ...run, prFeedback: {
+      ...prFeedback, ciStatus: "passing", checkedAt: finalEvent.timestamp, activeChild: { runId: child, trigger: "ci" },
+    } });
+    render(<RunDetail runId={run.id} onBack={vi.fn()} onOpenRun={vi.fn()} onUnauthorized={vi.fn()}
+      session={{ authenticated: true, repositories: [{ owner: "acme", name: "target", role: "approver" }] }} />);
+    await advancePolling(0);
+    expect(screen.getByText("CI unknown")).toBeTruthy();
+    expect(screen.getByText("Iterate on PR")).toBeTruthy();
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advancePolling(60_000);
+    expect(mocks.getRun).toHaveBeenCalledTimes(1);
+    visibility = "visible";
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(screen.getByText("CI passing")).toBeTruthy();
+    expect(screen.getByRole("link", { name: /active or paused/i }).getAttribute("href")).toBe(`/runs/${child}`);
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+    mocks.getRun.mockResolvedValue({ ...run, prFeedback: { ...prFeedback, isCurrentRevision: false } });
+    await advancePolling(30_000);
+    expect(screen.queryByText("Iterate on PR")).toBeNull();
+    expect(mocks.getRun.mock.calls.map(([url]) => url)).toEqual([
+      `/api/runs/${run.id}/snapshot`, `/api/runs/${run.id}`, `/api/runs/${run.id}`,
+    ]);
+    expect(mocks.socketConnect).toHaveBeenCalledTimes(1);
   });
 
   it("resumes a factory checkpoint with its policy and no browser-specified branch or objective", async () => {

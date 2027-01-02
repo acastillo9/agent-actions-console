@@ -17,7 +17,33 @@ const registration = {
   executionMode: "inline",
 };
 
+describe("follow-up gates and binding", () => {
+  it("accepts the internal policy from the host but never from a registering runner", () => {
+    const supervisionPolicy = "factory_pr_followup_v1";
+    expect(parseRunnerToControlFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_register",
+      registration: { ...registration, startMode: "automatic", supervisionPolicy },
+    }).ok).toBe(false);
+    expect(parseControlToRunnerFrame({
+      protocolVersion: PROTOCOL_VERSION,
+      type: "runner_policy",
+      policy: { supervisionPolicy, policyVersion: 1, verificationException: null },
+    }).ok).toBe(true);
+  });
+});
+
 describe("relay frame contracts", () => {
+  it("accepts only bounded, content-free timer estimates on heartbeats", () => {
+    const frame = { protocolVersion: PROTOCOL_VERSION, type: "runner_heartbeat" };
+    const timer = { reason: "checkpoint_inactivity", remainingMs: 7_200_000 };
+    expect(parseRunnerToControlFrame({ ...frame, timer }).ok).toBe(true);
+    for (const patch of [{ remainingMs: -1 }, { remainingMs: 21_600_001 }, { remainingMs: 1.5 },
+      { reason: "auto_approve" }, { message: "unexpected" }]) {
+      expect(parseRunnerToControlFrame({ ...frame, timer: { ...timer, ...patch } }).ok).toBe(false);
+    }
+  });
+
   it("validates runner registration, event, and heartbeat frames", () => {
     const register = parseRunnerToControlFrame({
       protocolVersion: PROTOCOL_VERSION,
@@ -105,6 +131,10 @@ describe("relay frame contracts", () => {
       heartbeatIntervalMs: 15_000,
     });
     expect(registered.ok).toBe(true);
+    if (registered.ok) {
+      expect(parseControlToRunnerFrame({ ...registered.frame, runTimer: { checkpointStorage: false } }).ok).toBe(true);
+      expect(parseControlToRunnerFrame({ ...registered.frame, runTimer: { checkpointStorage: "false" } }).ok).toBe(false);
+    }
     expect(
       parseControlToRunnerFrame({
         protocolVersion: PROTOCOL_VERSION,

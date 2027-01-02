@@ -1,3 +1,4 @@
+import { createApprovalState } from "../src/approvals.ts";
 import { describe, expect, it } from "vitest";
 import {
   COMPANION_INSTRUCTIONS,
@@ -79,4 +80,20 @@ describe("companion context injection", () => {
       "never end a turn asking the operator to approve in plain chat text without calling request_superpowers_approval",
     );
   });
+});
+
+it("injects host-selected iteration instructions after compaction and enforces finish checks", () => {
+  const env = { RUN_SUPERVISION_POLICY: "factory_pr_followup_v1", RUN_FINISH_PUBLISH_POLICY: "hosted" };
+  expect(createApprovalState(env).factorySupervised).toBe(true);
+  const event = { messages: [message("prior work", "compactionSummary"), message(COMPANION_INSTRUCTIONS)] };
+  const result = applyCompanionContext(event, env);
+  const injected = result!.messages[1] as { content: Array<{ text: string }> };
+  const text = injected.content[0]?.text;
+  expect(text).toContain("factory_pr_followup_v1");
+  expect(text).toContain("Skip design and plan");
+  expect(text).toContain("no verification exception");
+  expect(text).toContain("independent human");
+  expect(text).not.toContain("Push branch and create pull request");
+  expect(applyCompanionContext(result!, env)).toBeUndefined();
+  expect(COMPANION_INSTRUCTIONS).toContain("explicit structured design approval; explicit structured plan approval");
 });

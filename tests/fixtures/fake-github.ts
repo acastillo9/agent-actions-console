@@ -1,7 +1,25 @@
-import { createVerify } from "node:crypto";
+import { createHmac, createVerify, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+
+export function sendGitHubFeedback(
+  controlPlaneUrl: string,
+  secret: string,
+  event: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const body = JSON.stringify(payload);
+  return fetch(`${controlPlaneUrl}/api/integrations/github/webhook`, {
+    method: "POST", body,
+    headers: {
+      "content-type": "application/json",
+      "x-github-delivery": randomUUID(),
+      "x-github-event": event,
+      "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+    },
+  });
+}
 
 export interface FakeOAuthUser {
   id: number;
@@ -31,12 +49,12 @@ export interface FakePullRequest {
   base: {
     ref: string;
     sha: string;
-    repo: { id: number; full_name: string };
+    repo: { id: number; full_name: string; fork: boolean };
   };
   head: {
     ref: string;
     sha: string;
-    repo: { id: number; full_name: string };
+    repo: { id: number; full_name: string; fork: boolean };
   };
   owner: string;
   name: string;
@@ -58,6 +76,7 @@ type PermissionResolver = (
 ) => FakeRepositoryPermission | Promise<FakeRepositoryPermission>;
 
 interface InstallationTokenRecord {
+  repositories: string[];
   appId: string | null;
   permissions: Record<string, unknown> | null;
 }
@@ -122,6 +141,7 @@ export class FakeGitHubServer {
     repositoryId: 12345,
     permission: "read",
   });
+  private feedbackResponses = new Map<string, { status: number; body: unknown }>();
   private repositoryInfo = new Map<string, { id: number; owner: string; name: string; fork: boolean }>();
   private branchHeads = new Map<string, string>();
   private gitRepos = new Map<string, string>();
@@ -143,6 +163,7 @@ export class FakeGitHubServer {
   private createThenFailStatus = 500;
   private pullGetFailuresRemaining = 0;
   private pullGetFailureStatus = 500;
+  private nextPullBodyDelayMs = 0;
 
   constructor(options: FakeGitHubOptions = {}) {
     this.jwks = options.jwks;
@@ -247,6 +268,10 @@ export class FakeGitHubServer {
     });
   }
 
+  setFeedbackResponse(owner: string, name: string, path: string, body: unknown, status = 200): void {
+    this.feedbackResponses.set(`/repos/${owner}/${name}/${path}`, { status, body });
+  }
+
   setBranchHead(owner: string, name: string, branch: string, sha: string): void {
     this.branchHeads.set(`${owner}/${name}:${branch}`, sha);
   }
@@ -276,6 +301,10 @@ export class FakeGitHubServer {
   createThenFailNextPullCreates(count: number, status = 500): void {
     this.createThenFailPullCreates = count;
     this.createThenFailStatus = status;
+  }
+
+  delayNextPullBody(delayMs: number): void {
+    this.nextPullBodyDelayMs = delayMs;
   }
 
   failNextPullGets(count: number, status = 500): void {
@@ -312,7 +341,7 @@ export class FakeGitHubServer {
       base: {
         ref: input.baseRef,
         sha: input.baseSha,
-        repo: { id: repositoryId, full_name: fullName },
+        repo: { id: repositoryId, full_name: fullName, fork: info?.fork ?? false },
       },
       head: {
         ref: input.headRef,
@@ -320,6 +349,7 @@ export class FakeGitHubServer {
         repo: {
           id: repositoryId,
           full_name: input.headRepoFullName ?? fullName,
+          fork: info?.fork ?? false,
         },
       },
       owner: input.owner,
@@ -403,7 +433,7 @@ export class FakeGitHubServer {
     const token = this.bearer(request);
     if (token === undefined) return false;
     const record = this.installationTokens.get(token);
-    if (!record) return false;
+    if (!record || record.permissions?.pull_requests === "read") return false;
     if (this.publisherAppId !== undefined) return record.appId === this.publisherAppId;
     return token.startsWith("inst-token-");
   }
@@ -412,7 +442,7 @@ export class FakeGitHubServer {
     const token = this.bearer(request);
     if (token === undefined) return false;
     const record = this.installationTokens.get(token);
-    if (!record) return false;
+    if (!record || record.permissions?.pull_requests === "read") return false;
     if (this.publisherAppId !== undefined && record.appId === this.publisherAppId) return false;
     return true;
   }
@@ -535,7 +565,7 @@ export class FakeGitHubServer {
         ...(repositories !== undefined ? { repositories } : {}),
         token,
       });
-      this.installationTokens.set(token, { appId: appJwt.appId, permissions });
+      this.installationTokens.set(token, { appId: appJwt.appId, permissions, repositories: repositories ?? [] });
       this.send(response, 201, {
         token,
         expires_at: new Date(Date.now() + 50 * 60 * 1000).toISOString(),
@@ -603,6 +633,35 @@ export class FakeGitHubServer {
       });
       this.send(response, this.cancelStatus, this.cancelStatus === 202 ? undefined : { message: "cancel failed" });
       return;
+    }
+    const tokenRecord = this.tokenRecord(request);
+    const feedback = tokenRecord?.permissions?.pull_requests === "read";
+    if (tokenRecord && feedback) {
+      const target = /^\/repos\/([^/]+)\/([^/]+)\/(.+)$/.exec(path);
+      if (method !== "GET" || !target || tokenRecord.appId === this.publisherAppId ||
+          tokenRecord.repositories.length !== 1 || tokenRecord.repositories[0] !== target[2] ||
+          tokenRecord.permissions?.checks !== "read" || tokenRecord.permissions.actions !== "read" ||
+          tokenRecord.permissions.metadata !== "read" || Object.values(tokenRecord.permissions).some((v) => v !== "read")) {
+        this.send(response, 403);
+        return;
+      }
+      const fixture = this.feedbackResponses.get(path);
+      if (fixture) {
+        this.send(response, fixture.status, fixture.body);
+        return;
+      }
+      if (target[3]?.endsWith("/check-runs")) {
+        this.send(response, 200, { total_count: 0, check_runs: [] });
+        return;
+      }
+      if (/^(pulls|issues)\/\d+\/(comments|reviews)$/.test(target[3] ?? "")) {
+        this.send(response, 200, []);
+        return;
+      }
+      if (!/^pulls\/\d+$/.test(target[3] ?? "")) {
+        this.send(response, 404);
+        return;
+      }
     }
     match = /^\/repos\/([^/]+)\/([^/]+)\/pulls$/.exec(path);
     if (match && method === "GET") {
@@ -704,8 +763,8 @@ export class FakeGitHubServer {
         merged: false,
         html_url: `https://github.com/${fullName}/pull/${number}`,
         repository: { id: repoId, full_name: fullName },
-        base: { ref: base, sha: baseSha, repo: { id: repoId, full_name: fullName } },
-        head: { ref: head, sha: headSha, repo: { id: repoId, full_name: fullName } },
+        base: { ref: base, sha: baseSha, repo: { id: repoId, full_name: fullName, fork: info?.fork ?? false } },
+        head: { ref: head, sha: headSha, repo: { id: repoId, full_name: fullName, fork: info?.fork ?? false } },
         owner,
         name,
       };
@@ -723,7 +782,7 @@ export class FakeGitHubServer {
       const owner = decodeURIComponent(match[1] ?? "");
       const name = decodeURIComponent(match[2] ?? "");
       const number = Number(match[3] ?? "0");
-      if (!this.publisherTokenOk(request)) {
+      if (!feedback && !this.publisherTokenOk(request)) {
         this.send(response, 401, { message: "Bad publisher token" });
         return;
       }
@@ -740,6 +799,23 @@ export class FakeGitHubServer {
       );
       if (!pr) {
         this.send(response, 404, { message: "Not Found" });
+        return;
+      }
+      if (pr.state === "open" && pr.head.repo.full_name === pr.base.repo.full_name) {
+        const live = this.resolveBranchSha(owner, name, pr.head.ref);
+        if (live !== null) pr.head.sha = live;
+        else if (this.gitRepos.has(`${owner}/${name}`.toLowerCase())) {
+          this.send(response, 404, { message: "Missing head" });
+          return;
+        }
+      }
+      if (!feedback && this.nextPullBodyDelayMs > 0) {
+        const delay = this.nextPullBodyDelayMs;
+        this.nextPullBodyDelayMs = 0;
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write(" "); // Flush headers before stalling the valid JSON body.
+        const timer = setTimeout(() => response.end(JSON.stringify(pr)), delay);
+        response.once("close", () => clearTimeout(timer));
         return;
       }
       this.send(response, 200, pr);

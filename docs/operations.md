@@ -47,8 +47,10 @@ The owner decisions and threat model are in [threat-model.md](threat-model.md).
   multi-stage Node 22.23.1 slim Alpine runtime image `< 300 MB` with prod-only dependencies, and
   pinned Caddy 2.10.2-alpine proxy). Production also needs a GitHub OAuth/App configuration and
   GitHub Actions repository variables.
-- Playwright Chromium once for e2e:
+- Install Playwright Chromium once for browser tests with
   `pnpm --filter @agent-actions-console/web exec playwright install chromium`.
+  On Linux, set `AAC_TEST_SYSTEM_CHROMIUM=1` to run the docs and web tests with an existing
+  `/usr/bin/chromium` instead. Leave it unset for Playwright's default browser in CI.
 
 ## Install and automated gate
 
@@ -197,7 +199,7 @@ tokens, keys, and database URLs.
 | `PUBLISHING_ENABLED` | `false` | Feature-disabled-by-default secure hosted PR publication; production fails closed when enabled without complete Publisher App/allowlist/artifact config |
 | `GITHUB_PUBLISHER_APP_ID` / `GITHUB_PUBLISHER_APP_PRIVATE_KEY` | required when publishing enabled | Separate least-privilege Publisher App (distinct from dispatch App) installed only on exact allowlisted repositories; repository-scoped tokens request only `contents: write` + `pull_requests: write`; PEM `\n` escapes accepted |
 | `GITHUB_PUBLISHER_API_BASE_URL` | `GITHUB_API_BASE_URL`/GitHub default | Optional publisher API endpoint override (HTTPS except loopback fixtures) |
-| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Bounded single-node publisher worker concurrency, DB lease, Git/API timeout, attempt retry bound |
+| `PUBLISHER_CONCURRENCY` / `PUBLISHER_LEASE_MS` / `PUBLISHER_TIMEOUT_MS` / `PUBLISHER_MAX_ATTEMPTS` | `1` / `60000` / `60000` / `5` | Worker concurrency, DB lease, timeout and write attempts. GitHub API requests including response bodies are also capped at 15 seconds and 2 MiB each. |
 | `PUBLISHER_TEMP_DIR` | OS temp dir | Isolated per-attempt publisher Git workdirs (bounded/cleaned; crash orphans require operator cleanup) |
 | `JIRA_ENABLED` | `false` | Feature-disabled-by-default signed Jira Cloud intake; production fails closed when enabled with incomplete/insecure config |
 | `JIRA_SITE_KEY` / `JIRA_SITE_URL` | required when enabled | Site identifier and base URL (HTTPS required for non-loopback) |
@@ -530,7 +532,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
 
 ## Durable data, audit, and recovery behavior
 
-- PostgreSQL migrations 1–10 are applied automatically under an advisory lock and are idempotent:
+- PostgreSQL migrations 1–11 are applied automatically under an advisory lock and are idempotent:
   migration 1 creates baseline run/event/command tables; migration 2 adds Phase 4 auth/dispatch/
   checkpoint/audit tables (`operator_sessions`, `oauth_states`, `runner_sessions`, `oidc_replays`,
   `dispatch_requests`, `checkpoints`/`checkpoint_artifacts`, append-only `audit_log`), workflow/run
@@ -543,6 +545,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   migration 7 adds central workflow repository identity (`runs.workflow_repository_*`),
   `runs.checkout_binding_hash`, central-repo workflow-run uniqueness, and
   `runner_checkout_grants`. Migrations 8–9 add thinking level and OAuth refresh columns.
+  Migration 11 adds revision-linked receipts, child ownership, the feedback queue and PR ledger.
   Publication bundle bytes/session/checkpoint artifacts live only in the encrypted artifact store
   with metadata/references in PostgreSQL.
 - **History rollout:** migration 10 indexes previews and projection anchors, backfills the latest
@@ -570,6 +573,10 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   cancellation was requested, in which case it finalizes `cancelled/cancelled` after a short 5s
   post-cancel grace window (and stale disconnected runs are swept across restarts); browser dispatch
   timeout finalizes `failed/dispatch_timeout`; late registrations for finished runs are rejected.
+  Offline-finalized PR iterations release unstarted publication requests. Once an update push has
+  started, recovery is read-only, even if the process died before recording an error. If the exact
+  approved head is observed after offline failure, inspect the publication diagnostic and reconcile
+  the GitHub PR manually: no late receipt, successful run or Jira In Review transition is issued.
 - The browser requests `/api/runs/:id/snapshot` first. A snapshot over 100,000 events, 32 MiB of
   expanded event JSON, 8 million estimated reducer scan units (list entries and message block
   sorting), or 16 MiB of response JSON returns 413, not truncated evidence. The browser can fall
@@ -587,7 +594,7 @@ is in [docs/verification/phase-4.md](verification/phase-4.md).
   `completed`, `failed`, `cancelled`, and `checkpointed` with reasons (`normal_completion`,
   `provider_error`, `pi_exit`, `inactivity_timeout`, `awaiting_human_timeout`,
   `runner_unreachable`, `dispatch_timeout`, `dispatch_failed`, `cancelled_before_dispatch`,
-  `checkpoint_deadline`, operator checkpoint reason, `resume_failed`, `checkpoint_unsafe_boundary`,
+  `checkpoint_deadline`, `checkpoint_inactivity`, operator checkpoint reason, `resume_failed`, `checkpoint_unsafe_boundary`,
   etc.).
 - Audit records contain actor type/id/login (when applicable), run id, action/target, result,
   correlation id, and redacted bounded details (no prompts/tokens/secrets/content). Use admin-only
@@ -731,10 +738,12 @@ endpoints; restore/download follow the same boundary.
   of `pnpm test` with a leading `TEST_DATABASE_URL` assignment can resolve the earlier failure;
   `pnpm test:integration` or a filtered subset leaves it open. Keep connection strings out of reports.
   A later CI run does not change a finalized console run.
-- **Authorized exception:** approver/admin `POST /api/runs/:id/verification-exception` with a
-  bounded reason records an audited exception and sends `runner_policy` to the active runner. The
+- **Authorized exception:** repository approvers and admins can select **Verification exception**
+  on a blocked initial factory run and confirm with **Record exception**. The existing
+  `POST /api/runs/:id/verification-exception` endpoint accepts a reason of 1–500 characters,
+  records an audited run-wide exception and sends `runner_policy` to the active runner. The
   orchestration snapshot/UI labels it `verification.exception` distinctly from reported/observed
-  passing tests; it never fabricates a green test result.
+  passing tests. Follow-up runs reject exceptions. Approval and publication remain separate actions.
 - **Troubleshooting:** inspect `GET /api/runs/:id` `orchestration.bootstrapState/bootstrapError`,
   `factoryState/factoryStateReason`, gates, approvals, and verification failures; `GET
   /api/runs/:id/events` shows the durable command/event trail; `GET /api/audit?runId=...` shows
@@ -744,7 +753,7 @@ endpoints; restore/download follow the same boundary.
 
 ## Secure GitHub PR publication (Plan 2)
 
-- **Enable/policy:** `PUBLISHING_ENABLED` defaults false; hosted `push_pr` is available only for
+- **Enable/policy:** `PUBLISHING_ENABLED` defaults false; initial hosted `push_pr` is available only for
   `factory_v1` runs when a complete separate Publisher App + encrypted artifact store are configured.
   Without it, `push_pr` is unavailable in both UI and companion guard, and generic confirm/design/
   plan/free text/keep choices never unlock publication. Legacy/manual runs remain unchanged.
@@ -762,7 +771,7 @@ endpoints; restore/download follow the same boundary.
   failure reports. Bundle bytes live only in the encrypted artifact store under
   `publications/<requestId>/candidate.bundle`; browser/API/event/audit/artifact metadata never
   include bundle bytes, storage keys, or tokens. Artifacts are removed by run/artifact retention.
-- **Fixed publisher:** the control-plane image includes `git` and a static executable
+- **Fixed publisher (initial publication):** the control-plane image includes `git` and a static executable
   `apps/control-plane/scripts/publisher-askpass.sh` helper; `/tmp` remains `noexec` in production
   and no askpass script is written to temp storage. The
   publisher validates the bundle without executing repository code/hooks (isolated temp Git
@@ -804,6 +813,82 @@ endpoints; restore/download follow the same boundary.
   PR number/HTTPS URL/open state, `github_api` source and `verifiedAt`) is authoritative for a
   successful publication and later Jira In Review sync. Agent-reported PR URLs in workflow
   projections are explicitly `reported`/unverified and never sufficient.
+
+## Verified PR follow-ups (AAC-17)
+
+**Off by default in production and development.** Leave all `GITHUB_PR_*` variables unset.
+Partial configuration fails startup. Before enabling, back up the database and artifact store,
+deploy the matching control plane and runner code, check that the image includes the executable
+`apps/control-plane/scripts/publisher-hooks/pre-push` guard, and confirm that ordinary
+secure publication works. No workflow changes, agent write permissions or extra runner secrets.
+
+**Apply each settings change, including rollback, by recreating only the `control-plane` container.**
+A restart does not reload Compose's `env_file` (`.env.production`). On the
+[selected production topology](#selected-production-topology), use the deployed image and both Compose files:
+
+```bash
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.proxy.yml \
+  up -d --no-deps --no-build --force-recreate control-plane
+```
+
+For the dedicated direct-TLS variant only, omit `-f docker-compose.proxy.yml`. Check `/healthz`
+and `/readyz` after each recreation. Never run an unqualified `up`.
+
+1. Start with one test repository. Set `GITHUB_PR_FOLLOWUP_REPOSITORIES` to a comma-separated
+   exact subset of `ALLOWED_REPOSITORIES` (`owner/name=immutable_id`). Require `PUBLISHING_ENABLED=true`,
+   the separate Publisher App, a current `ARTIFACT_ENCRYPTION_KEY` (also in development),
+   and existing dispatch configuration. On target
+   installations the **dispatch App** also needs Pull requests, Checks, Actions and Metadata read
+   for PRs/comments, checks, workflow runs and collaborator permissions. Feedback tokens request
+   only these reads for one target. Keep central dispatch/cancel and checkout tokens separate.
+2. Set a dedicated random `GITHUB_PR_WEBHOOK_SECRET` (32–512 characters); never reuse Jira,
+   session, OAuth or artifact secrets. Optionally set `GITHUB_PR_MENTION` (default
+   `@agent-actions-console`). Recreate `control-plane` as above, then try **Iterate on PR**
+   on a completed, verified run.
+   Repository operator or higher may POST `/api/runs/:id/iterate` with normal session/Origin,
+   `Idempotency-Key` and no overrides. Reuse the key for transport retries; 202 returns `runId`,
+   possibly an already active child. General dispatch remains admin-only.
+3. Configure a GitHub JSON webhook at `https://<console-host>/api/integrations/github/webhook`
+   with the same secret. Preserve raw bytes, `X-Hub-Signature-256`, `X-GitHub-Delivery` and
+   `X-GitHub-Event` through TLS ingress. Subscribe to `pull_request_review` (submitted),
+   `pull_request_review_comment` and PR `issue_comment` (created). Test a leading mention by a
+   human with write, maintain or admin access. Inspect the incremental diff and passing checks;
+   a **different** human approver/admin must select **Update existing pull request**. Verify
+   one PR, next receipt revision and, if linked, the Jira round trip. Keep branch never updates.
+4. Subscribe to completed `check_suite` and `workflow_run` notifications first for status only.
+   Current-head checks are also refreshed periodically (due after five minutes, one due PR per
+   worker tick); unknown or stale data is not evidence. Only then opt into repairs by setting
+   **both** `GITHUB_PR_CI_REPOSITORIES` (exact subset of follow-up repositories) and
+   `GITHUB_PR_CI_APP_ID` (positive numeric ID of the trusted CI App, not its installation ID).
+   Recreate `control-plane` as above. Repair requires a live completed failure and a still-failing
+   latest check from that App. One attempt is admitted per head, with a limit of
+   **`MAX_CI_REPAIR_ROUNDS = 2` per PR across revisions**, including failed attempts.
+   Manual work does not reset this. Normal dispatch quotas and concurrency still apply.
+
+**Triage and recovery.** Webhooks are limited to 256 KiB. HTTP 202 may mean ignored or duplicate;
+inspect delivery state/result codes, audit correlation and run status, not raw bodies. The worker
+checks every two seconds, claims one event with a three-minute lease and allows five claims within
+five minutes, deferring pending publication/finalization and transient reads. Never retry uncertain
+Actions dispatch blindly: reconcile by run ID, allow registration/timeout, then reassess the live
+PR before a fresh request. The registration deadline applies even if the child obtained a checkout
+grant but never connected. A successful rerun, ambiguous association, stale or edited-away mention,
+closed/forked PR, missing predecessor, live checkpoint or superseded Jira item cannot authorize work.
+Resuming a checkpoint confers no publication rights. For `remote_head_advanced` or verification
+failure, inspect the remote and receipt; never reset, recreate or force the branch. Only recovery
+of an approved in-flight push may reconcile its exact new head; no duplicate PR or approval reuse.
+An interrupted inspection can reacquire an expired lease without consuming another write attempt,
+even at the attempt ceiling. A failed inspection ends the request. If an upload exhausts its
+write budget without an in-flight push, it fails closed and requires a fresh decision.
+
+**Retention and rollback.** Receipts follow run retention (default 30 days); old deliveries expire
+on that window outside live leases. The per-PR repair ledger survives individual run purges while
+any PR receipt remains. Audit follows its separate 365-day policy. To stop automatic repairs, remove
+both CI settings, recreate `control-plane` as above and verify the dashboard shows automatic repairs
+are off. To roll back fully, stop webhook delivery and new requests, drain or explicitly cancel active
+work and reconcile in-flight publication first. Unset all five settings, recreate `control-plane`
+as above and verify the action and ingress are disabled. This does not undo a push or cancel a run.
+Keep the migrated database and a revision-aware image; do not downgrade onto pending updates,
+truncate the ledger or replay old events. Check queued deliveries before re-enabling.
 
 ## Jira intake and lifecycle synchronization (Plans 3–4)
 
@@ -1058,6 +1143,15 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   never captures/restores in-flight state. A successful checkpoint emits `checkpoint_created`, ends
   the old run `run_finalized` with status `checkpointed`/reason (not `completed`), preserves
   untracked files in the workspace, and writes no finish/PR metadata for the checkpoint itself.
+- **Inactivity:** the runner automatically tries to save an idle, settled or restored run at the
+  inactivity limit. The header warns with five minutes left. `INACTIVITY_TIMEOUT_MS=7200000`
+  in the workflow repository sets two hours for later jobs unless the request overrides it.
+  Preserve `X-AAC-Run-Timer` on runner WebSocket upgrades through the ingress. Both peers must
+  [negotiate timer support](/reference/relay#relay-frames) for automatic idle checkpoints.
+  An open blocking dialog uses `RUN_AWAITING_HUMAN_TIMEOUT_MS` instead. To preserve a long
+  session, capture and restore use the message count in `get_state` and the leaf from `get_entries`
+  with a saved entry cursor. The 16 MiB session limit and 32 MiB total remain strict; an oversized
+  or failed upload cannot produce a resumable success.
 - **Resuming:** admin-only `Resume from checkpoint` in `CheckpointCard` (or `POST /api/runs` with
   `resumeFromRunId` and optional `pendingAnswer`) validates the source repository/allowlist/
   checkpoint availability/active-resume guard, creates a new pending run with lineage/resume
@@ -1067,10 +1161,11 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   downloads the artifacts with its bound session, verifies versions/model/mode/session JSONL and
   restores Git first (fails closed on base mismatch, dirty workspace, branch conflict, wrong remote
   identity, corrupt bundle/patch or unsafe untracked path). It starts Pi with `--session <restored file>`
-  and verifies session id, leaf, file path and message count via supported state/entries/messages
+  and verifies session id, leaf, file path and message count via supported state/entries
   RPC APIs. An optional plain-text answer is delivered once and `checkpoint_restored` records
   whether it was sent. For `factory_v1`, review the design and plan again, rerun checks and request
   a fresh finish decision. The PR preview pairs the original target branch with the saved base SHA.
+  PR follow-ups resume as `factory_v1` and cannot publish or update a PR.
   The old run remains immutable/read-only and its checkpoint metadata becomes `restored`;
   `resume_failed` finalizes a failed new run without auto-approval.
 - **Never automatic:** restore never resumes in-flight tools/subagents/commands/dialogs, never
@@ -1158,7 +1253,8 @@ dispatch, registration OIDC, and cancellation bind the persisted central workflo
   work, waits for safe boundary, stores encrypted checkpoint, and marks the run `checkpointed`;
   `Finish run` sends shutdown lifecycle completion. None auto-approves or auto-pushes/merges.
 - **Deadlines/timeouts:** deadline triggers safe-boundary checkpoint/finalization before GitHub
-  termination; inactivity timeout finalizes `failed/inactivity_timeout`; pending dialogs use
+  termination; idle checkpoint success finalizes `checkpointed/checkpoint_inactivity`. Ineligible
+  inactive runs finalize `failed/inactivity_timeout`; pending dialogs use
   `failed/awaiting_human_timeout` without auto-approval; deadline with unresolved blocking dialog/
   tool finalizes `failed/checkpoint_unsafe_boundary`. Startup failure cleans up the child.
 - **Shutdown:** browser shutdown/CLI signals reject new prompts, close Pi stdin, wait grace/escalate

@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildPiArgs, createBridgeConfig } from "../../src/config.js";
-import { bridgeConfigWithRegistrationModel } from "../../src/remote/runner.js";
+import { createRemoteConfig } from "../../src/remote/registration.js";
+import { bridgeConfigWithRegistrationModel, RemoteRunner } from "../../src/remote/runner.js";
 
 const tempDirs: string[] = [];
 
@@ -77,4 +79,27 @@ describe("remote runner model propagation", () => {
     expect(args[args.indexOf("--model") + 1]).toBe("github-copilot/gemini-4-neon");
     expect(args[args.indexOf("--thinking") + 1]).toBe("xhigh");
   });
+});
+
+// The runner_policy frame arrives after PiSession has captured its launch environment.
+it("initializes Pi with factory_v1 on hosted registration without a transport policy", async () => {
+  const cwd = tempDir();
+  const bridgeConfig = createBridgeConfig({ cwd, piBin: "pi", sessionDir: join(cwd, "sessions"), port: 0 }, cwd);
+  const remoteConfig = createRemoteConfig({
+    controlPlaneUrl: "http://127.0.0.1:4318",
+    repositoryOwner: "acme", repositoryName: "target", repositoryId: 42,
+    githubRunId: 1000, githubRunAttempt: 1, ref: "main", sha: "a".repeat(40),
+  }, { CONTROL_PLANE_RUNNER_TOKEN: "fixture-runner-token" }, cwd);
+  expect(remoteConfig.registration.supervisionPolicy).toBeUndefined();
+  const runner = new RemoteRunner({ bridgeConfig, remoteConfig });
+  try {
+    await runner["handleRegistered"]({
+      runId: randomUUID(), firstRegistration: true, lastPersistedSequence: 0, heartbeatIntervalMs: 1000,
+      publicationPolicy: { hosted: true, publishAvailable: false, completionRequiresPublication: true, reason: null },
+    });
+    const pi = runner["localRun"]?.["session"].client.process;
+    expect(pi?.["options"].env?.RUN_SUPERVISION_POLICY).toBe("factory_v1");
+  } finally {
+    runner["lifecycle"]?.dispose();
+  }
 });

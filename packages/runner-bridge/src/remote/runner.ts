@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   CHECKPOINT_LIMITS,
   PUBLICATION_LIMITS,
@@ -26,6 +27,8 @@ import {
   capturePublicationCandidate,
   createPublicationBundle,
   publicationCandidateHash,
+  prepareFollowupBranch,
+  type PublicationCaptureInput,
 } from "../publication.js";
 import { redactError } from "../redact.js";
 import { LocalRun, type CheckpointContext } from "../run.js";
@@ -173,9 +176,25 @@ export class RemoteRunner {
       reconnectBaseDelayMs: this.remoteConfig.reconnectBaseDelayMs,
       reconnectMaxDelayMs: this.remoteConfig.reconnectMaxDelayMs,
       initialHeartbeatIntervalMs: this.remoteConfig.heartbeatIntervalMs,
-      onRegistered: (info) => this.handleRegistered(info),
+      timerSnapshot: () => this.lifecycle?.timerSnapshot(),
+      onRegistered: async (info) => {
+        try {
+          await this.handleRegistered(info);
+        } catch {
+          this.log("Runner registration or pinned checkout preparation failed");
+          this.finish({ exitCode: 1, runId: info.runId });
+        }
+      },
       onCommand: (command) => this.handleCommand(command),
       onPolicy: (policy) => {
+        const followup = this.publicationPolicy?.followup;
+        if (
+          (policy.supervisionPolicy === "factory_pr_followup_v1") !== (followup !== undefined) ||
+          (policy.publicationPolicy && !isDeepStrictEqual(policy.publicationPolicy.followup, followup))
+        ) {
+          this.finish({ exitCode: 1 });
+          return;
+        }
         this.supervisionPolicy = policy.supervisionPolicy;
         this.verificationException = policy.verificationException;
         if (policy.publicationPolicy !== undefined) {
@@ -254,17 +273,39 @@ export class RemoteRunner {
     };
   }
 
-  private handleRegistered(info: RemoteClientRegistrationInfo): void {
+  private async handleRegistered(info: RemoteClientRegistrationInfo): Promise<void> {
     if (this.runId !== undefined && this.runId !== info.runId) {
       this.finish({ exitCode: 1, runId: this.runId });
       return;
     }
     this.runId = info.runId;
+    if (this.localRun) {
+      // Reconnects (including final replay) must not touch a live or modified worktree.
+      if (info.publicationPolicy && !isDeepStrictEqual(info.publicationPolicy.followup, this.publicationPolicy?.followup)) {
+        throw new Error("Follow-up target changed on reconnect");
+      }
+      return;
+    }
     if (info.publicationPolicy !== undefined) {
       this.publicationPolicy = info.publicationPolicy;
     }
-    if (!info.firstRegistration && this.localRun) return;
-    if (this.localRun) return;
+    const followup = info.publicationPolicy?.followup;
+    if (followup) {
+      const registration = this.remoteConfig.registration;
+      if (
+        !info.publicationPolicy?.hosted || info.resume || registration.controlPlaneRunId !== info.runId ||
+        registration.startMode !== "automatic" || registration.supervisionPolicy !== "factory_v1" ||
+        registration.ref !== followup.priorHeadSha || registration.sha !== followup.priorHeadSha
+      ) {
+        throw new Error("Invalid follow-up registration");
+      }
+      await prepareFollowupBranch(this.bridgeConfig.cwd, followup);
+      if (this.finishedResult) return;
+      this.supervisionPolicy = "factory_pr_followup_v1";
+    } else if (info.publicationPolicy?.hosted && this.remoteConfig.registration.supervisionPolicy === undefined) {
+      // Pi captures this environment before the subsequent runner_policy frame.
+      this.supervisionPolicy = "factory_v1";
+    }
 
     const resume = info.firstRegistration ? info.resume : undefined;
     // The checkpoint supplies the session. No automatic start/prompt pair is expected on restore.
@@ -284,8 +325,9 @@ export class RemoteRunner {
       config: effectiveBridgeConfig,
       runId: info.runId,
       env: piEnv,
-      ...(publishSettings.hosted || this.supervisionPolicy === "factory_v1" ? {
+      ...(publishSettings.hosted || this.supervisionPolicy !== "legacy" ? {
         factoryPolicy: () => ({
+          supervisionPolicy: this.supervisionPolicy,
           startMode,
           verificationException: this.verificationException !== null,
         }),
@@ -322,6 +364,7 @@ export class RemoteRunner {
       run,
       artifactDir: this.remoteConfig.artifactDir,
       inactivityTimeoutMs: this.remoteConfig.inactivityTimeoutMs,
+      checkpointStorageAvailable: () => this.client.checkpointStorageAvailable,
       awaitingHumanTimeoutMs: this.remoteConfig.awaitingHumanTimeoutMs,
       deadlineMs: this.remoteConfig.deadlineMs,
       settleTimeoutMs: this.remoteConfig.settleTimeoutMs,
@@ -338,6 +381,9 @@ export class RemoteRunner {
     run.subscribe((event) => {
       this.outbox.enqueue(event);
       this.client.flushOutbox();
+      if (event.type === "run_state" || event.type === "checkpoint_restored") {
+        this.client.queueTimerUpdate();
+      }
     });
     lifecycle.start();
 
@@ -351,7 +397,7 @@ export class RemoteRunner {
 
   private handleCommand(command: BrowserCommand): void {
     const run = this.localRun;
-    if (!run) return;
+    if (!run || this.finishedResult) return;
     this.lifecycle?.recordActivity();
     // LocalRun serializes command lanes internally; do not await long-running
     // commands such as a prompt whose response waits on a dialog.
@@ -383,6 +429,7 @@ export class RemoteRunner {
   private handlePublicationUpdate(update: RunnerPublicationUpdate): void {
     this.publicationUpdate = update;
     this.lifecycle?.updatePublication(update);
+    this.client.queueTimerUpdate();
     if (
       update.action === "upload_bundle" &&
       update.requestId !== null &&
@@ -394,20 +441,16 @@ export class RemoteRunner {
     }
   }
 
-  private publicationCaptureInput(): {
-    cwd: string;
-    runId: string;
-    repository: { owner: string; name: string; id: number };
-    baseRef: string;
-    baseSha: string;
-  } {
+  private publicationCaptureInput(): PublicationCaptureInput {
     const registration = this.remoteConfig.registration;
+    const followup = this.publicationPolicy?.followup;
     return {
       cwd: this.bridgeConfig.cwd,
       runId: this.runId ?? "",
       repository: registration.repository,
-      baseRef: this.publicationPolicy?.resumeBaseRef ?? registration.ref,
-      baseSha: registration.sha,
+      baseRef: followup?.baseRef ?? this.publicationPolicy?.resumeBaseRef ?? registration.ref,
+      baseSha: followup?.baseSha ?? registration.sha,
+      ...(followup ? { followup } : {}),
     };
   }
 

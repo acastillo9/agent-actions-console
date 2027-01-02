@@ -27,6 +27,7 @@ export type FinishPublishPolicy = "hosted" | "local_enabled" | "local_disabled";
 
 export interface ApprovalState {
   factorySupervised: boolean;
+  prFollowup: boolean;
   finishApproved: boolean;
   finishSelection: string | null;
   finishPushPrApproved: boolean;
@@ -52,7 +53,9 @@ export function parseFinishPublishEnabled(
 export function createApprovalState(env: NodeJS.ProcessEnv = process.env): ApprovalState {
   const publicationPolicy = parseFinishPublishPolicy(env);
   return {
-    factorySupervised: env.RUN_SUPERVISION_POLICY === "factory_v1",
+    prFollowup: env.RUN_SUPERVISION_POLICY === "factory_pr_followup_v1",
+    factorySupervised: env.RUN_SUPERVISION_POLICY === "factory_v1" ||
+      env.RUN_SUPERVISION_POLICY === "factory_pr_followup_v1",
     finishApproved: false,
     finishSelection: null,
     finishPushPrApproved: false,
@@ -200,13 +203,15 @@ const FINISH_GUIDANCE: Record<string, string> = {
   verification: "Resolve failed checks and use report_verification for the actual results, or obtain an authorized host exception.",
 };
 
-function finishBlockedMessage(reply: string | undefined): string {
+function finishBlockedMessage(reply: string | undefined, prFollowup: boolean): string {
   const missing = typeof reply === "string" && reply.length <= 128 && reply.startsWith("missing:")
     ? reply.slice(8).split(",") : [];
   if (!missing.length || missing.some((key) => !Object.hasOwn(FINISH_GUIDANCE, key))) {
     return "Finish approval blocked: the host could not confirm workflow readiness. Ask the operator to check the run.";
   }
-  const guidance = missing.map((key) => FINISH_GUIDANCE[key]).join(" ");
+  const guidance = missing.map((key) => prFollowup && key === "verification"
+    ? "Resolve failed checks and use report_verification for the passing results."
+    : FINISH_GUIDANCE[key]).join(" ");
   return `Finish approval blocked. Missing: ${missing.join(", ")}. ${guidance} Request finish again only after resolving these requirements.`;
 }
 
@@ -234,7 +239,7 @@ export async function executeApprovalTool(
     if (reply !== "ready" || callerSignal?.aborted) {
       const result = cancelledResult(args, "error", { cancelled: false, timedOut: false });
       updateFinishState(state, args.kind, result);
-      return approvalResult(result, finishBlockedMessage(reply));
+      return approvalResult(result, finishBlockedMessage(reply, state.prFollowup));
     }
   }
 
