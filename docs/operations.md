@@ -221,7 +221,7 @@ tokens, keys, and database URLs.
 | `JIRA_DRY_RUN` | `false` | Validation-only intake dry-run (no work item, GitHub dispatch, publication, or Jira write); forces sync mode `dry_run` |
 | `JIRA_SYNC_MODE` | `disabled` | Staged outbox delivery: `disabled` (no writes; metadata retained), `dry_run` (simulate, no Jira calls), `enabled` (write transitions/comments) |
 | `JIRA_SYNC_TARGETS` | required when sync enabled | `category=StatusName[#statusId][@transitionId]` for all eight categories (`queued,in_progress,waiting_for_human,checkpointed,cancelled,failed,completed,in_review`); exact transition ids recommended, unique transition resolution allowed; production fails closed when incomplete |
-| `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Bounded outbox worker concurrency, DB lease, poll interval |
+| `JIRA_SYNC_CONCURRENCY` / `JIRA_SYNC_LEASE_MS` / `JIRA_SYNC_INTERVAL_MS` | `2` / `30000` / `500` | Outbox concurrency, DB lease and poll interval. The worker leases at most eight items per batch in the ten-connection pool, leaving two slots for non-Jira work. |
 | `JIRA_SYNC_MAX_ATTEMPTS` / `JIRA_SYNC_RETRY_BASE_DELAY_MS` / `JIRA_SYNC_RETRY_MAX_DELAY_MS` | `8` / `1000` / `300000` | Backoff+jitter and retry ceiling; honors Jira `Retry-After` (hard one-hour bound); permanent/error-exhausted operations become visible dead letters |
 | `WORK_ITEM_RETENTION_DAYS` | `365` | Inactive Jira work-item/closed dispatch-request retention after raw run history may be purged; active work preserved |
 | `GITHUB_WORKFLOW_REPOSITORY` | required production | Exact `owner/name=immutable_numeric_id` central repository hosting `.github/workflows/superpowers-agent.yml` and runner source; non-production falls back to the first allowlisted repository with an id |
@@ -860,6 +860,9 @@ closed/forked PR, missing predecessor, live checkpoint or superseded Jira item c
 Resuming a checkpoint confers no publication rights. For `remote_head_advanced` or verification
 failure, inspect the remote and receipt; never reset, recreate or force the branch. Only recovery
 of an approved in-flight push may reconcile its exact new head; no duplicate PR or approval reuse.
+An interrupted inspection can reacquire an expired lease without consuming another write attempt,
+even at the attempt ceiling. A failed inspection ends the request. If an upload exhausts its
+write budget without an in-flight push, it fails closed and requires a fresh decision.
 
 **Retention and rollback.** Receipts follow run retention (default 30 days); old deliveries expire
 on that window outside live leases. The per-PR repair ledger survives individual run purges while

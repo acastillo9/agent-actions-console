@@ -270,12 +270,15 @@ export class JiraSyncService {
           this.deps.metrics.inc("jira_sync_dead_letters_total");
         }
       }
+      // A fenced Jira POST holds a client. Leave two slots for other work in
+      // the shared pool and don't start leases for items waiting on a slot.
+      const capacity = Math.max(1, this.deps.pool.options.max - 2);
       const claimed = await this.outbox
         .claimDue(
           this.ownerId,
           nowIso,
           this.deps.jira.syncLeaseMs,
-          this.deps.jira.syncConcurrency,
+          Math.min(this.deps.jira.syncConcurrency, capacity),
           this.deps.jira.syncMaxAttempts,
         )
         .catch(() => [] as JiraOutboxOperationRecord[]);
