@@ -1449,6 +1449,7 @@ describe("verified PR updates", () => {
   });
 
   it.each([
+    { state: "publishing", extra: -1, remote: "approved" },
     { state: "publishing", extra: 0, remote: "approved" },
     { state: "pushed", extra: 1, remote: "approved" },
     { state: "publishing", extra: 1, remote: "rewound" },
@@ -1499,6 +1500,61 @@ describe("verified PR updates", () => {
       expect(receipt).toBeNull();
       expect(git(h.bareRemote, ["for-each-ref", "--format=%(objectname)", ref])).toBe(remote === "missing" ? "" : h.prior.headSha);
     }
+  });
+
+  it.each(["uploading", "pushed"] as const)("ends a failed recovery inspection without retry or write: %s", async (state) => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    const attempts = state === "uploading" ? h.server.config.publisherMaxAttempts : 1;
+    if (state === "pushed") {
+      git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:refs/heads/${h.prior.branch}`]);
+      h.github.failNextPullGets(1, 503);
+    }
+    await service.repo.update(h.snapshot.requestId, {
+      state, publisherAttempts: attempts, leaseOwner: "lost", leaseExpiresAt: new Date(0).toISOString(),
+    });
+    paused.mockRestore();
+    await service.drain();
+    await service.drain();
+    expect(await service.repo.findById(h.snapshot.requestId)).toMatchObject({
+      state: "failed", publisherAttempts: attempts, leaseOwner: null, failure: { retryable: false },
+    });
+    expect(await service.receiptForRun(h.runId)).toBeNull();
+    expect(git(h.bareRemote, ["rev-parse", `refs/heads/${h.prior.branch}`])).toBe(
+      state === "uploading" ? h.prior.headSha : h.candidate.headSha,
+    );
+    expect(h.github.pullCreateRequests).toHaveLength(0);
+  });
+
+  it("does not reclaim a still-running local inspection when another publisher slot opens", async () => {
+    const h = await iterationHarness();
+    const service = h.server.publications;
+    const paused = vi.spyOn(service, "drain").mockResolvedValue(undefined);
+    await h.approve();
+    await uploadBundle(h, h.snapshot);
+    git(h.bareRemote, ["fetch", "-q", h.targetDir, `${h.prior.branch}:refs/heads/${h.prior.branch}`]);
+    await service.repo.update(h.snapshot.requestId, { state: "pushed", publisherAttempts: 1 });
+    h.server.config.publisherConcurrency = 2;
+    const next = service.repo.claimNext.bind(service.repo);
+    const owners: string[] = [];
+    vi.spyOn(service.repo, "claimNext").mockImplementation(async (owner, options, client) => {
+      const claim = await next(owner, options, client);
+      if (claim) {
+        owners.push(owner);
+        // Expire the first lease before looking for work for the second slot.
+        if (owners.length === 1) await service.repo.update(claim.id, {
+          leaseOwner: owner, leaseExpiresAt: new Date(0).toISOString(),
+        }, client);
+      }
+      return claim;
+    });
+    paused.mockRestore();
+    await service.drain();
+    expect(owners).toHaveLength(1);
+    expect(await service.receiptForRun(h.runId)).toMatchObject({ revision: 2 });
   });
 
   it("allows only the exact single advertised tuple in the executable trusted hook", () => {
@@ -1663,8 +1719,13 @@ describe("verified PR updates", () => {
     }
   });
 
-  it.each(["approved", "rewound"])("reconciles a lost push acknowledgement without a second write: %s head", async (head) => {
+  it.each([
+    { head: "approved", maxAttempts: 3 },
+    { head: "approved", maxAttempts: 1 },
+    { head: "rewound", maxAttempts: 3 },
+  ])("reconciles a lost push acknowledgement without a second write: $head head, $maxAttempts attempt(s)", async ({ head, maxAttempts }) => {
     const h = await iterationHarness();
+    h.server.config.publisherMaxAttempts = maxAttempts;
     const service = h.server.publications;
     const publisher = service["publisher"]!;
     const ref = `refs/heads/${h.prior.branch}`;
@@ -1693,6 +1754,7 @@ describe("verified PR updates", () => {
     await service.drain();
     expect(recovering).toBe(true);
     expect(pushes).toBe(1);
+    expect((await service.repo.findById(h.snapshot.requestId))?.publisherAttempts).toBe(1);
     const result = await service.snapshotForRun(h.runId);
     if (head === "approved") {
       expect(result).toMatchObject({

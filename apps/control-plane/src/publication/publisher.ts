@@ -818,7 +818,7 @@ export class FixedPublisher {
   /**
    * Validates the stored bundle without executing repository code and pushes
    * only the exact deterministic feature ref (no force/tags/delete/base push).
-   * Updates accept the approved new head only while recovering an in-flight push.
+   * Updates may write only before the first push. Recovery uses read-only verification.
    */
   async validateAndPush(
     record: PublicationRequestRecord,
@@ -831,16 +831,11 @@ export class FixedPublisher {
     try {
       const target = record.candidate?.followup;
       if (target) {
+        if (record.state !== "uploading" || !options.priorPrUrl) {
+          throw publicationError("approval_mismatch", "PR update is not authorized for a new push");
+        }
         const existing = await this.queryRemoteBranch(ctx, remoteUrl, target.branch, token);
-        // The durable transition precedes Git. A crash can leave no failure
-        // recorded even after receive-pack committed and a human rewound it.
-        const recovering = record.state === "publishing";
-        if (recovering && existing === target.priorHeadSha && !record.failure) {
-          throw publicationError("push_failed", "Prior head observed after interrupted push; fresh approval required");
-        }
-        if (!existing || existing !== (recovering ? record.headSha : target.priorHeadSha)) {
-          throw remoteHeadAdvanced();
-        }
+        if (existing !== target.priorHeadSha) throw remoteHeadAdvanced();
         let candidate: PublicationCandidate;
         try {
           candidate = await this.validateBundleContents(ctx, record, artifact, token);
@@ -855,7 +850,6 @@ export class FixedPublisher {
         if (await this.queryRemoteBranch(ctx, remoteUrl, candidate.branch, token) !== existing) {
           throw remoteHeadAdvanced();
         }
-        if (recovering) return;
         await this.guardedFastForward(ctx, remoteUrl, candidate, target.priorHeadSha, options.onBeforePush);
         return;
       }

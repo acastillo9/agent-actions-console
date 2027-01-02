@@ -62,6 +62,11 @@ export interface PublicationRequestRecord {
   updatedAt: string;
 }
 
+export interface PublicationClaim extends PublicationRequestRecord {
+  /** Lease for inspection only; it does not consume or grant a write attempt. */
+  readOnly: boolean;
+}
+
 export interface PublicationArtifactRecord {
   publicationRequestId: string;
   name: "candidate.bundle";
@@ -672,52 +677,35 @@ export class PublicationRepository {
       now: string;
       leaseExpiresAt: string;
       maxAttempts: number;
+      inProgressIds?: string[];
       states?: readonly PublicationState[];
     },
     queryable: Queryable = this.pool,
-  ): Promise<PublicationRequestRecord | null> {
+  ): Promise<PublicationClaim | null> {
     const states = options.states ?? ["uploading", "publishing", "pushed", "pr_created"];
-    const result = await queryable.query<PublicationRow>(
-      `SELECT * FROM publication_requests
-       WHERE status = ANY($1::text[])
-         -- A crash on the final attempt still needs one read-only reconciliation.
-         AND (publisher_attempts < $2 OR (
-           publisher_attempts = $2 AND lease_owner IS NOT NULL
-           AND status IN ('publishing','pushed','pr_created') AND candidate ? 'followup'
-           AND EXISTS (SELECT 1 FROM runs r WHERE r.id=publication_requests.run_id AND r.parent_run_id IS NOT NULL)
-         ))
-         AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
-       ORDER BY updated_at ASC, created_at ASC
-       LIMIT 1
-       FOR UPDATE SKIP LOCKED`,
-      [[...states], options.maxAttempts, options.now],
+    // Only the pre-push upload stage can start a child write. A crashed inspection
+    // must remain claimable even if an older worker already exceeded the cap.
+    // Read lineage without locking the run: this statement locks only the request.
+    const result = await queryable.query<PublicationRow & { read_only: boolean }>(
+      `WITH due AS (
+         SELECT p.id, r.parent_run_id IS NOT NULL AND
+                (p.status <> 'uploading' OR p.publisher_attempts >= $2) AS read_only
+         FROM publication_requests p JOIN runs r ON r.id = p.run_id
+         WHERE p.status = ANY($1::text[])
+           AND (p.publisher_attempts < $2 OR r.parent_run_id IS NOT NULL)
+           AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= $3::timestamptz)
+           AND p.id <> ALL($4::uuid[])
+         ORDER BY p.updated_at, p.created_at, p.id
+         LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+       )
+       UPDATE publication_requests p SET lease_owner = $5, lease_expires_at = $6::timestamptz,
+         publisher_attempts = p.publisher_attempts + CASE WHEN due.read_only THEN 0 ELSE 1 END,
+         updated_at = now()
+       FROM due WHERE p.id = due.id RETURNING p.*, due.read_only`,
+      [[...states], options.maxAttempts, options.now, options.inProgressIds ?? [], owner, options.leaseExpiresAt],
     );
     const row = result.rows[0];
-    if (!row) return null;
-    const updated = await queryable.query<PublicationRow>(
-      `UPDATE publication_requests SET
-         lease_owner = $2,
-         lease_expires_at = $3::timestamptz,
-         publisher_attempts = publisher_attempts + 1,
-         updated_at = now()
-       WHERE id = $1
-       RETURNING *`,
-      [row.id, owner, options.leaseExpiresAt],
-    );
-    const next = updated.rows[0];
-    return next ? mapRow(next) : null;
-  }
-
-  async releaseLease(
-    id: string,
-    owner: string,
-    queryable: Queryable = this.pool,
-  ): Promise<void> {
-    await queryable.query(
-      `UPDATE publication_requests SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
-       WHERE id = $1 AND lease_owner = $2`,
-      [id, owner],
-    );
+    return row ? { ...mapRow(row), readOnly: row.read_only } : null;
   }
 
   async insertArtifact(

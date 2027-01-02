@@ -49,6 +49,7 @@ import {
   PublicationRepository,
   toPublicationSnapshot,
   type PublicationArtifactRecord,
+  type PublicationClaim,
   type PublicationReceiptRecord,
   type PublicationRequestRecord,
 } from "./repository.js";
@@ -109,7 +110,7 @@ export class PublicationService {
   private drainPromise: Promise<void> | null = null;
   private closing = false;
   private onRunChanged: ((runId: string) => void | Promise<void>) | null = null;
-  private readonly activeJobs = new Set<Promise<void>>();
+  private readonly activeJobs = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: PublicationServiceDeps) {
     this.now = deps.now ?? Date.now;
@@ -1354,6 +1355,7 @@ export class PublicationService {
                 now: isoNow(this.now),
                 leaseExpiresAt: new Date(this.now() + this.deps.config.publisherLeaseMs).toISOString(),
                 maxAttempts: this.deps.config.publisherMaxAttempts,
+                inProgressIds: [...this.activeJobs.keys()],
               },
               client,
             ),
@@ -1362,14 +1364,14 @@ export class PublicationService {
           const job = this.processClaimed(claimed)
             .catch(() => undefined)
             .finally(() => {
-              this.activeJobs.delete(job);
+              this.activeJobs.delete(claimed.id);
             });
-          this.activeJobs.add(job);
+          this.activeJobs.set(claimed.id, job);
         }
         if (this.activeJobs.size === 0) break;
-        await Promise.race([...this.activeJobs]);
+        await Promise.race(this.activeJobs.values());
         if (this.closing) {
-          await Promise.allSettled([...this.activeJobs]);
+          await Promise.allSettled(this.activeJobs.values());
           break;
         }
       }
@@ -1447,7 +1449,7 @@ export class PublicationService {
     };
   }
 
-  private async processClaimed(claimed: PublicationRequestRecord): Promise<void> {
+  private async processClaimed(claimed: PublicationClaim): Promise<void> {
     const startedAt = this.now();
     const publisher = this.publisher;
     const store = this.deps.artifactStore;
@@ -1459,6 +1461,9 @@ export class PublicationService {
         await this.repo.lockRun(client, claimed.runId);
         return this.checkUpdateClaim(claimed, client);
       });
+      if (claimed.readOnly && (!prior || claimed.state === "uploading")) {
+        throw publicationError("lease_expired", "No approved in-flight PR update to reconcile");
+      }
       // Recheck a queued bundle before first access. An uncertain push or PR
       // creation must still be reconciled against GitHub during recovery.
       if (!prior && claimed.state === "uploading") {
@@ -1466,8 +1471,8 @@ export class PublicationService {
         if (failure) throw publicationError(failure.code, failure.message, false);
       }
       const access = await publisher.resolveRepositoryAccess(claimed);
-      let record = claimed;
-      if (record.state === "uploading" || record.state === "publishing") {
+      let record: PublicationRequestRecord = claimed;
+      if (!claimed.readOnly && (record.state === "uploading" || record.state === "publishing")) {
         const artifact = await this.repo.findArtifact(record.id, "candidate.bundle");
         if (artifact === null) {
           throw publicationError("bundle_missing", "Publication bundle artifact is missing", false);
@@ -1580,7 +1585,7 @@ export class PublicationService {
       }
       // An update goes directly from pushed to verification. Even after restart
       // there is no branch recreation or find/create-PR step for a child.
-      if (record.state === "pr_created" || (prior && record.state === "pushed")) {
+      if (record.state === "pr_created" || (prior && (record.state === "pushed" || record.state === "publishing"))) {
         const prNumber = prior?.prNumber ?? record.prNumber;
         if (prNumber === null) {
           throw publicationError(
@@ -1590,10 +1595,14 @@ export class PublicationService {
           );
         }
         if (prior) {
-          if (await publisher.queryRemoteBranchForRequest(record, access.token) !== record.headSha) {
+          const head = await publisher.queryRemoteBranchForRequest(record, access.token);
+          if (record.state === "publishing" && !record.failure && head === prior.headSha) {
+            throw publicationError("push_failed", "Prior head observed after interrupted push; fresh approval required");
+          }
+          if (head !== record.headSha) {
             throw publicationError("remote_head_advanced", "Updated PR branch is missing or has moved");
           }
-          if (claimed.state === "pushed" || claimed.state === "pr_created") {
+          if (claimed.readOnly) {
             const artifact = await this.repo.findArtifact(record.id, "candidate.bundle");
             if (!artifact) throw publicationError("bundle_missing", "Missing PR update bundle during recovery");
             await publisher.revalidateBundle(record, artifact, access.token);
@@ -1697,7 +1706,13 @@ export class PublicationService {
       const offline = await this.offlineFailure(current).catch(toPublicationFailure);
       const failure = redactFailure(this.deps.redactor, offline ?? toPublicationFailure(error));
       const attempts = current.publisherAttempts;
-      const canRetry = failure.retryable && attempts < this.deps.config.publisherMaxAttempts;
+      // An ambiguous write gets a read-only inspection even on the last attempt.
+      // A completed inspection never reschedules itself. Only a crash or failure
+      // to persist the disposition leaves the lease for expiry and reclamation.
+      const uncertainUpdate = current.candidate?.followup && current.state !== "uploading";
+      const canRetry = !claimed.readOnly && failure.retryable &&
+        (attempts < this.deps.config.publisherMaxAttempts || uncertainUpdate);
+      if (!canRetry) failure.retryable = false;
       if (canRetry) {
         const updated = await this.transitionWithLease(current, {
           failure, leaseOwner: null, leaseExpiresAt: null,
@@ -1736,7 +1751,6 @@ export class PublicationService {
         }
       }
     } finally {
-      if (claimed.leaseOwner) await this.repo.releaseLease(claimed.id, claimed.leaseOwner).catch(() => undefined);
       this.deps.metrics.observeDuration("publication_publish_ms", this.now() - startedAt);
     }
   }
