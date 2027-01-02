@@ -255,24 +255,29 @@ export class OrchestrationService {
       actorLogin: string;
       actorRole: string | null;
     },
-  ): Promise<{ exception: FactoryVerificationException; snapshot: RunOrchestrationSnapshot } | null> {
+  ): Promise<
+    | { exception: FactoryVerificationException; snapshot: RunOrchestrationSnapshot }
+    | { error: "FOLLOWUP_REQUIRES_VERIFICATION" | "VERIFICATION_EXCEPTION_UNAVAILABLE" }
+  > {
     const exception = await this.withRunLock(runId, async () => {
       const record = await this.deps.orchestration.ensure(runId);
-      if (record.supervisionPolicy === "factory_pr_followup_v1") return null;
+      if (record.supervisionPolicy === "factory_pr_followup_v1") return "FOLLOWUP_REQUIRES_VERIFICATION" as const;
+      if (record.supervisionPolicy !== "factory_v1") return "VERIFICATION_EXCEPTION_UNAVAILABLE" as const;
       const projection = await this.deps.events.latestWorkflowProjection(runId);
       const created = await this.deps.orchestration.createVerificationException({
         runId,
-        reason: input.reason,
+        reason: this.deps.redactor.redactText(input.reason, 500),
         actorType: input.actorType,
         actorId: input.actorId,
         actorLogin: input.actorLogin,
         actorRole: input.actorRole as FactoryVerificationException["actorRole"],
         candidateRevision: candidateRevisionFor(projection, null),
       });
+      if (!created) return "VERIFICATION_EXCEPTION_UNAVAILABLE" as const;
       await this.refreshFactoryStateLocked(runId);
       return created;
     });
-    if (exception === null) return null;
+    if (typeof exception === "string") return { error: exception };
     await this.sendPolicyToRunner(runId).catch(() => false);
     const snapshot = await this.deps.orchestration.snapshot(runId);
     if (!snapshot) throw new Error("Orchestration snapshot missing");

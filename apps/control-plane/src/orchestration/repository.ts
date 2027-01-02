@@ -539,11 +539,15 @@ export class OrchestrationRepository {
   async createVerificationException(
     input: VerificationExceptionInput,
     queryable: Queryable = this.pool,
-  ): Promise<FactoryVerificationException> {
+  ): Promise<FactoryVerificationException | null> {
+    // A cancellation or finalization can race the browser's confirmation.
     const result = await queryable.query<ExceptionRow>(
       `INSERT INTO run_verification_exceptions
          (id, run_id, reason, actor_type, actor_id, actor_login, actor_role, candidate_revision)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       SELECT $1, id, $3, $4, $5, $6, $7, $8 FROM runs
+       WHERE id = $2 AND ended_at IS NULL AND result IS NULL AND cancel_requested_at IS NULL
+         AND status NOT IN ('completed', 'cancelled', 'failed', 'checkpointed')
+       FOR UPDATE
        RETURNING *`,
       [
         randomUUID(),
@@ -557,8 +561,7 @@ export class OrchestrationRepository {
       ],
     );
     const row = result.rows[0];
-    if (!row) throw new Error("Verification exception insert returned no row");
-    return mapExceptionRow(row);
+    return row ? mapExceptionRow(row) : null;
   }
 
   async findLatestVerificationException(

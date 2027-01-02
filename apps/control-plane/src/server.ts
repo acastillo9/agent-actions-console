@@ -1526,10 +1526,6 @@ export class ControlPlaneServer {
           reply.code(404).send({ error: "RUN_NOT_FOUND" });
           return;
         }
-        if (run.endedAt !== null || run.result !== null) {
-          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
-          return;
-        }
         const role = await this.requireRole(
           request,
           reply,
@@ -1538,6 +1534,10 @@ export class ControlPlaneServer {
           run.id,
         );
         if (role === null) return;
+        if (run.endedAt !== null || run.result !== null) {
+          reply.code(409).send({ error: "RUN_ALREADY_FINISHED" });
+          return;
+        }
         const body = request.body as { reason?: unknown } | null | undefined;
         if (
           typeof body !== "object" ||
@@ -1558,16 +1558,16 @@ export class ControlPlaneServer {
           actorLogin: actor.login,
           actorRole: role,
         });
-        if (result === null) {
+        if ("error" in result) {
           await this.audit.recordBestEffort({
             actor: { type: actor.type, id: actor.userId, login: actor.login },
             runId: run.id,
             action: "verification_exception",
             target: run.id,
             result: "denied",
-            details: { reason: "followup_requires_verification", role },
+            details: { reason: result.error.toLowerCase(), role },
           });
-          reply.code(409).send({ error: "FOLLOWUP_REQUIRES_VERIFICATION" });
+          reply.code(409).send(result);
           return;
         }
         await this.audit.recordBestEffort({

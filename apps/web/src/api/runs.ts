@@ -17,6 +17,7 @@ import {
   type RunOrchestrationSnapshot,
   type RunPullRequestRef,
   type RunSourceRef,
+  type RunTimer,
   type RunUiState,
   type StartMode,
   type SupervisionPolicy,
@@ -74,6 +75,7 @@ export interface RunSummary {
 }
 
 export interface RunDetail extends RunSummary {
+  timer?: RunTimer;
   target: string | null;
   objective: string | null;
   piSessionFile: string | null;

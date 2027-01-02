@@ -1254,6 +1254,21 @@ describe("automatic factory bootstrap and durable orchestration", () => {
     expect(policy.policy.verificationException?.reason).toBe(
       "Maintainer approved flaky test exception",
     );
+    const redacted = await fetchJson<{ exception: { reason: string } }>(
+      `${ctx.url}/api/runs/${exceptionRunId}/verification-exception`, OPERATOR_TOKEN,
+      { method: "POST", body: JSON.stringify({ reason: `Fixture ${OPERATOR_TOKEN}` }) },
+    );
+    expect(redacted.status).toBe(200);
+    expect(redacted.body.exception.reason).not.toContain(OPERATOR_TOKEN);
+    expect((await ctx.server.orchestrationRepo.findLatestVerificationException(exceptionRunId))?.reason)
+      .toEqual(redacted.body.exception.reason);
+    await ctx.server.runs.markCancelRequested(exceptionRunId);
+    const rejected = await fetchJson(`${ctx.url}/api/runs/${exceptionRunId}/verification-exception`, OPERATOR_TOKEN, {
+      method: "POST", body: JSON.stringify({ reason: "Run is already cancelling" }),
+    });
+    expect(rejected.status).toBe(409);
+    expect((await ctx.server.orchestrationRepo.findLatestVerificationException(exceptionRunId))?.reason)
+      .toEqual(redacted.body.exception.reason);
   });
 });
 

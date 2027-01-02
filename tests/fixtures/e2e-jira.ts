@@ -2,8 +2,8 @@
  * Playwright fixture server for Jira-linked run list/detail, synchronization
  * states, verified publication evidence, authorization, and admin retry.
  */
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import {
   runMigrations,
   withTransaction,
 } from "../../apps/control-plane/src/index.js";
+import { RemoteRunner, createBridgeConfig, createRemoteConfig } from "../../packages/runner-bridge/src/index.js";
 import { FakeGitHubServer } from "./fake-github.js";
 import { FakeJiraServer, type FakeJiraStatus } from "./fake-jira.js";
 
@@ -471,6 +472,8 @@ async function main(): Promise<void> {
       runnerToken: "e2e-jira-runner-token-0123456789abcdefghij",
       host: "127.0.0.1",
       port: E2E_JIRA_PORT,
+      artifactStoreDir: join(tempDir, "encrypted-artifacts"),
+      artifactEncryptionKey: randomBytes(32).toString("base64"),
       publicUrl: `http://127.0.0.1:${E2E_JIRA_PORT}`,
       webDir: join(ROOT, "apps/web/dist"),
       allowedRepositories: [{ owner: "acme", name: "target", id: 42 }],
@@ -715,11 +718,36 @@ async function main(): Promise<void> {
   const server = new ControlPlaneServer({ config, pool });
   await server.listen();
 
+  // A live, standalone factory run for the repository-scoped exception controls.
+  const targetDir = join(tempDir, "verification-target");
+  cpSync(join(ROOT, "tests/fixtures/target-repo"), targetDir, { recursive: true });
+  const verificationRunId = "55555555-5555-4555-8555-555555555555";
+  const sha = "a".repeat(40);
+  await server.runs.create({
+    id: verificationRunId, repository: { owner: "acme", name: "target", id: 42 },
+    githubRunId: 70017, githubRunAttempt: 1, ref: "main", sha, status: "runner_connecting",
+  });
+  await server.orchestrationRepo.ensure(verificationRunId, { startMode: "manual", supervisionPolicy: "factory_v1" });
+  const runner = new RemoteRunner({
+    bridgeConfig: createBridgeConfig({
+      cwd: targetDir, piBin: join(ROOT, "tests/fixtures/fake-pi.ts"), sessionDir: join(tempDir, "sessions"),
+      extensions: [join(ROOT, "packages/pi-extension/src/index.ts")], port: 0,
+    }, ROOT),
+    remoteConfig: createRemoteConfig({
+      controlPlaneUrl: server.url, repositoryOwner: "acme", repositoryName: "target", repositoryId: 42,
+      githubRunId: 70017, githubRunAttempt: 1, ref: "main", sha, controlPlaneRunId: verificationRunId,
+      model: "fake-model", startMode: "manual", supervisionPolicy: "factory_v1", executionMode: "inline",
+      artifactDir: join(tempDir, "artifacts"), inactivityTimeoutMs: 240_000,
+    }, { CONTROL_PLANE_RUNNER_TOKEN: config.runnerToken }, ROOT),
+  });
+  runner.start();
+
   let cleaning = false;
   const cleanup = async (): Promise<void> => {
     if (cleaning) return;
     cleaning = true;
     process.stdout.write("e2e jira fixture shutting down\n");
+    if (runner.currentRunId) await runner.cancel("fixture shutdown").catch(() => undefined);
     await server.close().catch(() => undefined);
     await jira.close().catch(() => undefined);
     await github.close().catch(() => undefined);

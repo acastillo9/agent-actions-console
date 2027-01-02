@@ -37,6 +37,7 @@ import { RunHeader, type RunHeaderInfo } from "./RunHeader";
 import { TaskBoard } from "./TaskBoard";
 import { ThemeToggle } from "./ThemeToggle";
 import { ToolActivity } from "./ToolActivity";
+import { VerificationExceptionForm } from "./VerificationExceptionForm";
 import { VerificationPanel } from "./VerificationPanel";
 import type { RunStore, RunUiState } from "../state/run";
 
@@ -55,6 +56,7 @@ export interface RunWorkspaceProps {
   orchestration?: RunOrchestrationSnapshot | null;
   supervisionPolicy?: SupervisionPolicy;
   canApproveUpdate?: boolean;
+  onRecordException?: (reason: string) => Promise<void>;
   publication?: PublicationSnapshot | null;
   connectionLabel?: string;
   shutdownLabel?: string;
@@ -103,6 +105,7 @@ export function RunWorkspace({
   orchestration,
   supervisionPolicy,
   canApproveUpdate = false,
+  onRecordException,
   publication,
   connectionLabel = "Bridge",
   shutdownLabel = "Shutdown bridge",
@@ -110,6 +113,8 @@ export function RunWorkspace({
   const connected = state.connection.status === "connected";
   const [activeTab, setActiveTab] = useState<WorkflowTab>("artifacts");
   const [confirmShutdown, setConfirmShutdown] = useState(false);
+  const [exceptionOpen, setExceptionOpen] = useState(false);
+  const exceptionButton = useRef<HTMLButtonElement | null>(null);
   const appRef = useRef<HTMLDivElement | null>(null);
   const commandBarRef = useRef<HTMLElement | null>(null);
   const verificationTabRef = useRef<HTMLButtonElement | null>(null);
@@ -261,10 +266,16 @@ export function RunWorkspace({
         supervisionPolicy: policy, requirePublicationForPushPr: true,
       }).unmetGates, followup)
     : unavailable;
-  const verificationBlocked = !needsAction && state.run.status === "ready" && gates?.verification === "failed" &&
+  const blocked = !terminal && !needsAction && state.run.status === "ready" &&
     orchestration != null && isWorkflowBlocked(orchestration.factoryState, orchestration.factoryStateReason);
-  const showWarning = Boolean(shutdownWarning) && (confirmShutdown || verificationBlocked ||
+  const verificationBlocked = blocked && gates?.verification === "failed";
+  const allowException = blocked && policy === "factory_v1" && onRecordException !== undefined &&
+    !orchestration.verificationException && (gates?.verification === "failed" || gates?.verification === "none");
+  const showWarning = Boolean(shutdownWarning) && (confirmShutdown || blocked ||
     (state.run.status === "ready" && state.lastSettled !== null));
+  useEffect(() => {
+    setExceptionOpen(false);
+  }, [state.runId, allowException, confirmShutdown]);
   useEffect(() => {
     setConfirmShutdown(false);
   }, [connected, state.runId, state.run.status, shutdownWarning]);
@@ -340,7 +351,7 @@ export function RunWorkspace({
               <AlertTriangle size={16} aria-hidden="true" />
               <span id="shutdown-warning" role="alert">
                 {verificationBlocked && !confirmShutdown ? (
-                  <><strong>Blocked — verification failed.</strong> No PR approval is pending. Ask the agent to fix and rerun the failed checks, then request a finish decision.</>
+                  <><strong>Blocked — verification failed.</strong> No PR approval is pending. Ask the agent to resolve the failed checks and request a new finish decision.</>
                 ) : (
                   <><strong>Finishing now could mark this run as failed.</strong> {shutdownWarning}</>
                 )}
@@ -355,6 +366,18 @@ export function RunWorkspace({
                   }}
                 >
                   View verification
+                </button>
+              ) : null}
+              {allowException && !confirmShutdown ? (
+                <button
+                  ref={exceptionButton}
+                  type="button"
+                  className="btn-secondary workspace-control-btn"
+                  aria-expanded={exceptionOpen}
+                  aria-controls="verification-exception"
+                  onClick={() => setExceptionOpen(true)}
+                >
+                  Verification exception
                 </button>
               ) : null}
               {confirmShutdown ? (
@@ -438,6 +461,17 @@ export function RunWorkspace({
           </aside>
 
           <div className="main-column">
+            {exceptionOpen && allowException && onRecordException ? (
+              <VerificationExceptionForm
+                key={JSON.stringify([state.runId, orchestration.verificationFailures])}
+                failures={orchestration.verificationFailures}
+                onRecord={onRecordException}
+                onCancel={() => {
+                  setExceptionOpen(false);
+                  exceptionButton.current?.focus();
+                }}
+              />
+            ) : null}
             {!finishDialog || pendingDialogCount > 1 ? (
               <DialogHost followup={followup} dialogs={otherDialogs} connected={connected} onRespond={handleDialogResponse} />
             ) : null}

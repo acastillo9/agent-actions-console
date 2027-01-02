@@ -14,6 +14,7 @@ import {
   dispatchRun,
   getRun,
   hydrateRun,
+  recordVerificationException,
   repositoryRole,
   retryJiraSync,
   type OperatorSessionInfo,
@@ -24,6 +25,7 @@ import { ArrowLeft, BrandMark, Pause, Ticket } from "../components/Icons";
 import { JiraSyncCard } from "../components/JiraSyncCard";
 import { PrFeedback } from "../components/PrFeedback";
 import { RolloutBadge } from "../components/RolloutBadge";
+import { RunCountdown } from "../components/RunCountdown";
 import { RunResult } from "../components/RunResult";
 import { RunWorkspace } from "../components/RunWorkspace";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -354,6 +356,14 @@ export function RunDetail({
   const errorSummary = runRecord?.errorSummary ?? null;
   const canAdmin = session?.canDispatch === true;
   const role = runRecord && !pollingStopped ? repositoryRole(session, runRecord.repository) : null;
+  const canApprove = role === "approver" || role === "admin";
+  const recordException = useCallback(async (reason: string) => {
+    const { run } = await recordVerificationException(runId, reason);
+    if (run.id !== runId || !run.orchestration?.verificationException) throw new Error("Unconfirmed exception");
+    // The action response contains the new gate state. Keep live timer, Jira and publication metadata.
+    setRunRecord((current) => current?.id === runId && !current.endedAt
+      ? { ...current, orchestration: run.orchestration } : current);
+  }, [runId]);
 
   const commandBarLeft = (
     <div className="run-detail-header" data-testid="run-detail-header">
@@ -379,6 +389,10 @@ export function RunDetail({
           >
             {displayStatus}
           </span>
+          {runRecord.id === runId && runRecord.timer && runRecord.runnerConnected && !terminalStatus &&
+            !runRecord.endedAt && !runRecord.cancelRequestedAt && !pollingStopped ? (
+              <RunCountdown timer={runRecord.timer} />
+            ) : null}
           {runRecord.resumeFromRunId ? (
             <span className="workspace-meta-chip" data-testid="resumed-from">
               resumed from {runRecord.resumeFromRunId}
@@ -504,7 +518,9 @@ export function RunDetail({
       }}
       orchestration={runRecord?.orchestration ?? null}
       supervisionPolicy={runRecord?.supervisionPolicy}
-      canApproveUpdate={role === "approver" || role === "admin"}
+      canApproveUpdate={canApprove}
+      onRecordException={canApprove && runRecord?.id === runId && runRecord.runnerConnected && !runRecord.cancelRequestedAt
+        ? recordException : undefined}
       publication={runRecord?.publication ?? null}
       jiraSyncPanel={
         runRecord?.jiraSync ? (
